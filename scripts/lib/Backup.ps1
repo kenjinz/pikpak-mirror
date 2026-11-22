@@ -123,7 +123,9 @@ function ConvertTo-BackupJson {
 
 function ConvertTo-BackupDocuments {
     # The two backup files as JSON text plus the content hash that tells whether either has to be uploaded again.
-    # The readable file never carries PrivatePaths; pairs that contain an encrypted folder only get a flag.
+    # The readable file never carries PrivatePaths; pairs that contain an encrypted folder only get a flag. A pair
+    # that lies inside an encrypted folder (its Local under a PrivatePaths entry) would name that folder in plain
+    # text, so it is left out of the readable file and kept in the encrypted one under 'pairs'.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$RawConfig,
@@ -149,16 +151,31 @@ function ConvertTo-BackupDocuments {
             try { $privateKeys += , (ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$e['Path']))) } catch { $unresolved = $true }
         }
     }
+    $hiddenPairs = New-Object System.Collections.Generic.List[object]
     if ($config.ContainsKey('Pairs') -and $null -ne $config['Pairs']) {
+        $kept = New-Object System.Collections.Generic.List[object]
         foreach ($pair in @($config['Pairs'])) {
-            if ($pair -isnot [hashtable] -or -not $pair.ContainsKey('Local') -or -not $pair['Local']) { continue }
-            if ($unresolved) { $pair['holdsEncrypted'] = $true; continue }
-            try { $localKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$pair['Local'])) } catch { continue }
-            foreach ($pk in $privateKeys) {
-                if ($pk.StartsWith($localKey, [StringComparison]::Ordinal)) { $pair['holdsEncrypted'] = $true; break }
+            if ($pair -isnot [hashtable] -or -not $pair.ContainsKey('Local') -or -not $pair['Local']) { $kept.Add($pair); continue }
+            $localKey = $null
+            try { $localKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$pair['Local'])) } catch { }
+            $inside = $false
+            if ($null -ne $localKey) {
+                foreach ($pk in $privateKeys) {
+                    if ($localKey.StartsWith($pk, [StringComparison]::Ordinal)) { $inside = $true; break }
+                }
             }
+            if ($inside) { $hiddenPairs.Add($pair); continue }
+            if ($unresolved) { $pair['holdsEncrypted'] = $true }
+            elseif ($null -ne $localKey) {
+                foreach ($pk in $privateKeys) {
+                    if ($pk.StartsWith($localKey, [StringComparison]::Ordinal)) { $pair['holdsEncrypted'] = $true; break }
+                }
+            }
+            $kept.Add($pair)
         }
+        $config['Pairs'] = $kept.ToArray()
     }
+    $encryptedPairs = $hiddenPairs.ToArray()
 
     $saved = $Now.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
 
@@ -171,8 +188,9 @@ function ConvertTo-BackupDocuments {
         app = 'pikpak-mirror'; kind = 'encrypted-folder-list'; version = 1
         saved = $saved; pcName = $PcName; appVersion = $AppVersion
         privatePaths = $privatePaths
+        pairs = $encryptedPairs
     }
-    $canonical = ConvertTo-BackupJson -Value @{ config = $config; globalFilters = $GlobalFilters; privatePaths = $privatePaths } -Sorted
+    $canonical = ConvertTo-BackupJson -Value @{ config = $config; globalFilters = $GlobalFilters; privatePaths = $privatePaths; pairs = $encryptedPairs } -Sorted
     @{
         Plain     = ConvertTo-BackupJson -Value $plain -Pretty
         Encrypted = ConvertTo-BackupJson -Value $encrypted -Pretty
@@ -223,7 +241,7 @@ function ConvertFrom-BackupText {
         if ($props['globalFilters'] -is [string]) { $filters = $props['globalFilters'] }
         return @{
             Config = (ConvertTo-BackupPlainValue $props['config']); GlobalFilters = $filters
-            PrivatePaths = @(); Saved = $saved; PcName = $pc
+            PrivatePaths = @(); Pairs = @(); Saved = $saved; PcName = $pc
         }
     }
     $entries = @()
@@ -232,7 +250,14 @@ function ConvertFrom-BackupText {
             if ($e -is [System.Management.Automation.PSCustomObject]) { $entries += , (ConvertTo-BackupPlainValue $e) }
         }
     }
-    @{ Config = $null; GlobalFilters = ''; PrivatePaths = $entries; Saved = $saved; PcName = $pc }
+    # Pairs inside the encrypted folders (left out of the readable backup); a backup from before this field has none.
+    $hidden = @()
+    if ($null -ne $props['pairs']) {
+        foreach ($e in @($props['pairs'])) {
+            if ($e -is [System.Management.Automation.PSCustomObject]) { $hidden += , (ConvertTo-BackupPlainValue $e) }
+        }
+    }
+    @{ Config = $null; GlobalFilters = ''; PrivatePaths = $entries; Pairs = $hidden; Saved = $saved; PcName = $pc }
 }
 
 function Test-BackupDriveMissing {
@@ -271,12 +296,15 @@ function Resolve-RestorePath {
 function New-RestoreConfig {
     # The raw config to save after a restore: the backup's settings, the chosen folders and encrypted folders, and
     # defaults for anything missing. Machine paths (LocalHolding, StateDir) fall back to the defaults when their
-    # drive is not on this PC. holdsEncrypted is a backup-only flag and is removed.
+    # drive is not on this PC. holdsEncrypted is a backup-only flag and is removed. -EncryptedPairs are the pairs the
+    # readable backup left out because they lie inside an encrypted folder (ConvertFrom-BackupText's Pairs of the
+    # encrypted file); they are added after -Pairs so a restore with the key gets the complete list.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Settings,
         [AllowEmptyCollection()][hashtable[]]$Pairs = @(),
         [AllowEmptyCollection()][hashtable[]]$PrivatePaths = @(),
+        [AllowEmptyCollection()][hashtable[]]$EncryptedPairs = @(),
         [Parameter(Mandatory)][hashtable]$Defaults,
         [Parameter(Mandatory)][scriptblock]$PathExists
     )
@@ -295,6 +323,11 @@ function New-RestoreConfig {
 
     $pairList = New-Object System.Collections.Generic.List[object]
     foreach ($p in @($Pairs)) {
+        $copy = ConvertTo-BackupPlainValue $p
+        if ($copy.ContainsKey('holdsEncrypted')) { $copy.Remove('holdsEncrypted') }
+        $pairList.Add($copy)
+    }
+    foreach ($p in @($EncryptedPairs)) {
         $copy = ConvertTo-BackupPlainValue $p
         if ($copy.ContainsKey('holdsEncrypted')) { $copy.Remove('holdsEncrypted') }
         $pairList.Add($copy)

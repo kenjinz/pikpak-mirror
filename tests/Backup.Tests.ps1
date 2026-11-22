@@ -310,6 +310,102 @@ Describe 'Backup: New-RestoreConfig' {
     }
 }
 
+Describe 'Backup: privacy of pairs inside encrypted folders' {
+    BeforeAll {
+        function New-NestedConfig {
+            @{
+                Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'; LocalHolding = 'D:\H'; StateDir = 'D:\S'
+                PrivatePaths = @(@{ Path = 'D:\P\E'; Name = 'E'; Id = 'enc-e'; Paused = $false })
+                Pairs = @(
+                    @{ Name = 'P'; Local = 'D:\P'; Remote = 'D/P'; Priority = 3; Id = 'id-p' }
+                    @{ Name = 'B'; Local = 'D:\P\E\B'; Remote = 'D/P/E/B'; Priority = 2; Id = 'id-b' }
+                    @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 3; Id = 'id-music' }
+                )
+            }
+        }
+    }
+
+    It 'keeps a pair inside an encrypted folder and its names out of the readable backup' {
+        $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $plain = $docs.Plain | ConvertFrom-Json
+        @($plain.config.Pairs | ForEach-Object { $_.Name }) | Should -Be @('P', 'Music')
+        $docs.Plain | Should -Not -Match 'id-b'
+        $docs.Plain | Should -Not -Match 'D/P/E'
+        $docs.Plain | Should -Not -Match '\\E\\'
+        $docs.Plain | Should -Not -Match '"B"'
+        # the folder that holds the encrypted one is still flagged
+        ($plain.config.Pairs | Where-Object Name -eq 'P').holdsEncrypted | Should -BeTrue
+    }
+
+    It 'stores that pair in the encrypted backup' {
+        $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $enc = $docs.Encrypted | ConvertFrom-Json
+        @($enc.pairs).Count | Should -Be 1
+        $enc.pairs[0].Name | Should -Be 'B'
+        $enc.pairs[0].Local | Should -Be 'D:\P\E\B'
+        $enc.pairs[0].Id | Should -Be 'id-b'
+    }
+
+    It 'matches the encrypted folder by prefix key, so case and a trailing backslash do not matter' {
+        $cfg = New-NestedConfig
+        $cfg.PrivatePaths = @(@{ Path = 'd:\p\e\'; Name = 'E'; Id = 'enc-e' })
+        $docs = ConvertTo-BackupDocuments -RawConfig $cfg -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $docs.Plain | Should -Not -Match 'id-b'
+        @(($docs.Encrypted | ConvertFrom-Json).pairs).Count | Should -Be 1
+    }
+
+    It 'does not treat a sibling with the same name prefix as inside the encrypted folder' {
+        $cfg = New-NestedConfig
+        $cfg.Pairs += , @{ Name = 'Eve'; Local = 'D:\P\Eve'; Remote = 'D/P/Eve'; Priority = 3; Id = 'id-eve' }
+        $docs = ConvertTo-BackupDocuments -RawConfig $cfg -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $docs.Plain | Should -Match 'id-eve'
+    }
+
+    It 'writes an empty pairs list to the encrypted backup when nothing is hidden, and changes the hash when a hidden pair changes' {
+        $none = ConvertTo-BackupDocuments -RawConfig (New-TestConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $none.Encrypted | Should -Match '"pairs": \[\]'
+        $c = New-NestedConfig
+        $a = ConvertTo-BackupDocuments -RawConfig $c -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $c.Pairs[1].Priority = 1
+        $b = ConvertTo-BackupDocuments -RawConfig $c -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $b.Hash | Should -Not -Be $a.Hash
+    }
+
+    It 'reads the hidden pairs from the encrypted backup, and none from the readable one' {
+        $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $e = ConvertFrom-BackupText -Text $docs.Encrypted -Kind encrypted
+        @($e.Pairs).Count | Should -Be 1
+        $e.Pairs[0] | Should -BeOfType [hashtable]
+        $e.Pairs[0].Local | Should -Be 'D:\P\E\B'
+        @((ConvertFrom-BackupText -Text $docs.Plain -Kind plain).Pairs).Count | Should -Be 0
+        # a backup written before this field existed has no hidden pairs
+        $old = $docs.Encrypted | ConvertFrom-Json
+        $old.PSObject.Properties.Remove('pairs')
+        @((ConvertFrom-BackupText -Text ($old | ConvertTo-Json -Depth 6) -Kind encrypted).Pairs).Count | Should -Be 0
+    }
+
+    It 'restores the pair from the two backups, and a config built from both is complete' {
+        $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $p = ConvertFrom-BackupText -Text $docs.Plain -Kind plain
+        $e = ConvertFrom-BackupText -Text $docs.Encrypted -Kind encrypted
+        $cfg = New-RestoreConfig -Settings $p.Config -Pairs @($p.Config.Pairs) -PrivatePaths @($e.PrivatePaths) -EncryptedPairs @($e.Pairs) `
+            -Defaults @{} -PathExists { param($x) $true }
+        @($cfg.Pairs | ForEach-Object { $_.Name }) | Should -Be @('P', 'Music', 'B')
+        $b = $cfg.Pairs | Where-Object Name -eq 'B'
+        $b.Local | Should -Be 'D:\P\E\B'
+        $b.Id | Should -Be 'id-b'
+        $b.Remote | Should -Be 'D/P/E/B'
+        @($cfg.PrivatePaths).Count | Should -Be 1
+    }
+
+    It 'restores from the readable backup alone without the pair' {
+        $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
+        $p = ConvertFrom-BackupText -Text $docs.Plain -Kind plain
+        $cfg = New-RestoreConfig -Settings $p.Config -Pairs @($p.Config.Pairs) -PrivatePaths @() -Defaults @{} -PathExists { param($x) $true }
+        @($cfg.Pairs | ForEach-Object { $_.Name }) | Should -Be @('P', 'Music')
+    }
+}
+
 Describe 'Backup: status file' {
     It 'returns defaults when backup.json is missing or unreadable' {
         $dir = Join-Path $TestDrive 'st1'

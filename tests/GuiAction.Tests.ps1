@@ -3656,3 +3656,37 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
         }
     }
 }
+
+Describe 'Write-GuiEntryMarker: privacy' {
+    BeforeEach {
+        $script:Root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:Enc = Join-Path $script:Root 'E'
+        $script:Inner = Join-Path $script:Enc 'B'
+        $script:Outer = Join-Path $script:Root 'Plain'
+        New-Item -ItemType Directory -Path $script:Inner, $script:Outer -Force | Out-Null
+        $script:Cfg = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            PrivatePaths = @(@{ Path = $script:Enc; Name = 'E'; Id = 'enc-e' })
+            Pairs = @(
+                @{ Name = 'B'; Local = $script:Inner; Remote = 'X/E/B'; Priority = 2; Id = 'id-b' }
+                @{ Name = 'Plain'; Local = $script:Outer; Remote = 'X/Plain'; Priority = 3; Id = 'id-plain' }
+            )
+        }
+        function Read-TestMarkerText { param([string]$Dir) [IO.File]::ReadAllText((Join-Path $Dir '.pikpak-sync.json')) }
+    }
+
+    It 'leaves lastPath out of the ID file of a pair inside an encrypted folder' {
+        $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'B' -Local $script:Inner -Remote 'X/E/B' -Id 'id-b'
+        $text = Read-TestMarkerText $script:Inner
+        $text | Should -Not -Match 'lastPath'
+        $text | Should -Not -Match ([regex]::Escape($script:Enc.Replace('\', '\')))
+        ($text | ConvertFrom-Json).id | Should -Be 'id-b'
+    }
+
+    It 'still writes lastPath for a pair that is not inside an encrypted folder' {
+        $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'Plain' -Local $script:Outer -Remote 'X/Plain' -Id 'id-plain'
+        ($(Read-TestMarkerText $script:Outer) | ConvertFrom-Json).lastPath | Should -Be $script:Outer
+    }
+}

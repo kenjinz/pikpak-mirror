@@ -1241,7 +1241,15 @@ function Write-GuiEntryMarker {
     $cfg = $Ctx.Config
     if ($Kind -eq 'private') { $rp = Join-RemotePath ([string]$cfg.PrivateRemote) @($Name) }
     else { $rp = Join-RemotePath ([string]$cfg.Remote) @([string]$cfg.MirrorRoot, $Remote) }
-    $null = Write-FolderMarker -Folder @{ Kind = $Kind; Name = $Name; Local = $Local; RemotePath = $rp; Id = $Id } -Now $Ctx.Now -Force
+    # The ID file syncs to PikPak, so a folder inside an encrypted one must not name its local path (lastPath): true when
+    # any segment above the folder's own is encrypted. A path that cannot be placed counts as inside (fails closed).
+    $inEncrypted = $false
+    try {
+        $segs = @(Get-PlaceSegments -Config $cfg -Path $Local)
+        for ($i = 0; $i -lt $segs.Count - 1; $i++) { if ($segs[$i].Encrypted) { $inEncrypted = $true; break } }
+    }
+    catch { $inEncrypted = $true }
+    $null = Write-FolderMarker -Folder @{ Kind = $Kind; Name = $Name; Local = $Local; RemotePath = $rp; Id = $Id; InEncrypted = $inEncrypted } -Now $Ctx.Now -Force
 }
 
 # ----- folders.identify ------------------------------------------------------------------------------
