@@ -108,3 +108,46 @@ function Get-PlaceSegments {
         @{ Name = $name; Encrypted = $enc }
     }
 }
+
+$script:TreeCryptCache = @{}
+
+function ConvertTo-EncryptedNames {
+    # Plain folder names -> rclone crypt (standard) names, as a hashtable name -> encrypted name. rclone has no
+    # 'cryptencode', so the names go through `cryptdecode --reverse <PrivateRemote>:` (the key stays in rclone.conf,
+    # never on the command line). Results are cached for the life of the process; only uncached names are asked for.
+    # Throws 'crypt-names-failed: <detail>' on a non-zero exit or when a name is missing from the output.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names)
+
+    $remote = [string]$Config.PrivateRemote
+    if ([string]::IsNullOrWhiteSpace($remote)) { $remote = 'private' }
+    if ($null -eq $script:TreeCryptCache) { $script:TreeCryptCache = @{} }
+
+    $result = @{}
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $Names) {
+        $key = $remote + "`t" + $n
+        if ($script:TreeCryptCache.ContainsKey($key)) { $result[$n] = $script:TreeCryptCache[$key] }
+        elseif (-not $missing.Contains($n)) { $missing.Add($n) }
+    }
+    if ($missing.Count -eq 0) { return $result }
+
+    # '--' keeps a name that starts with '-' from being read as a flag.
+    $r = Invoke-RcloneOutput -Arguments (@('cryptdecode', '--reverse', ($remote + ':'), '--') + $missing.ToArray())
+    if ($r.ExitCode -ne 0) { throw ('crypt-names-failed: rclone cryptdecode exited with code {0}' -f $r.ExitCode) }
+
+    $parsed = @{}
+    foreach ($line in @($r.Output)) {
+        $i = ([string]$line).IndexOf("`t")
+        if ($i -lt 0) { continue }
+        $parsed[([string]$line).Substring(0, $i).Trim()] = ([string]$line).Substring($i + 1).Trim()
+    }
+    foreach ($n in $missing) {
+        if (-not $parsed.ContainsKey($n) -or [string]::IsNullOrEmpty($parsed[$n])) {
+            throw ("crypt-names-failed: no encrypted name returned for '{0}'" -f $n)
+        }
+        $script:TreeCryptCache[$remote + "`t" + $n] = $parsed[$n]
+        $result[$n] = $parsed[$n]
+    }
+    return $result
+}

@@ -87,3 +87,39 @@ Describe 'Tree model' {
         $s[0].Encrypted | Should -BeFalse
     }
 }
+
+Describe 'Tree encrypted names' {
+    It 'parses rclone cryptdecode --reverse output and caches it' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("E `t gfrb4ecf4n937h7jpge2o9evhk") } }
+        $script:TreeCryptCache = @{}
+        (ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('E'))['E'] | Should -Be 'gfrb4ecf4n937h7jpge2o9evhk'
+        $null = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('E')
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'cryptdecode' -and $Arguments[1] -eq '--reverse' -and $Arguments[2] -eq 'private:' }
+    }
+    It 'throws crypt-names-failed on an rclone error' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        $script:TreeCryptCache = @{}
+        { ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('X') } | Should -Throw 'crypt-names-failed*'
+    }
+    It 'throws crypt-names-failed when a name is missing from the output' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("A `t aaa") } }
+        $script:TreeCryptCache = @{}
+        { ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('A', 'B') } | Should -Throw 'crypt-names-failed*'
+    }
+    It 'asks rclone only for names that are not cached, and keeps names with spaces and diacritics' {
+        $name = 'Caf' + [char]0xE9 + ' [x] it''s'
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("$name `t zzz") } }
+        $script:TreeCryptCache = @{}
+        $script:TreeCryptCache['private' + "`t" + 'A'] = 'aaa'
+        $r = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('A', $name)
+        $r['A'] | Should -Be 'aaa'
+        $r[$name] | Should -Be 'zzz'
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments -contains $name -and $Arguments -notcontains 'A' }
+    }
+    It 'returns an empty table for no names without calling rclone' {
+        Mock Invoke-RcloneOutput { throw 'must not be called' }
+        $script:TreeCryptCache = @{}
+        (ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @()).Count | Should -Be 0
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+}
