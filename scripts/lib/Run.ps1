@@ -171,8 +171,9 @@ function Update-FolderFilterFile {
     # (New-RegionFilterRules, both kinds), then the global rules. The folder's region is the folder itself when it
     # has an Excludes key (a Get-SyncRegions item: what Invoke-MirrorRun passes); else (callers outside the run
     # that hold a Get-SyncFolders / New-SyncFolder item, e.g. to predict a filter hash) the Get-SyncRegions item
-    # with the same StateKey, and a folder that is no region root has no excludes. Returns Path, Hash and Excludes
-    # (the exclude rule lines only).
+    # with the same StateKey, and a folder that is no region root has no excludes. Returns Path, Hash, Excludes
+    # (the exclude rule lines only) and EncryptedExcludes (those of them that come from Encrypted exclude items: the
+    # lines a newly encrypted folder adds, never a paused or stopped plain folder's).
     # Throws 'crypt-names-failed: ...' (New-RegionFilterRules) and then writes nothing when the region's rules
     # cannot be complete.
     [CmdletBinding()]
@@ -188,11 +189,13 @@ function Update-FolderFilterFile {
     # The exclude rules come first, before the global rules.
     $nGlobal = @(Get-GlobalFilterRules -GlobalRulesPath $Config.GlobalFiltersFile).Count
     $excludes = [string[]]@($rules | Select-Object -First ($rules.Count - $nGlobal))
+    $encRegion = @{ Kind = $region['Kind']; Excludes = @(@($region['Excludes']) | Where-Object { $_ -and [bool]$_.Encrypted }) }
+    $encExcludes = [string[]]@(New-RegionFilterRules -Region $encRegion -GlobalRulesPath $Config.GlobalFiltersFile -ExcludesOnly)
     $path = Get-FolderFilterPath -Config $Config -Folder $Folder
     $dir = Split-Path -Path $path -Parent
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     [IO.File]::WriteAllLines($path, $rules, (New-Object Text.UTF8Encoding $false))
-    [pscustomobject]@{ Path = $path; Hash = (Get-TextHash -Lines $rules); Excludes = $excludes }
+    [pscustomobject]@{ Path = $path; Hash = (Get-TextHash -Lines $rules); Excludes = $excludes; EncryptedExcludes = $encExcludes }
 }
 
 function Get-FolderIdentity {
@@ -522,15 +525,16 @@ function Invoke-MirrorRun {
                 }
                 # Plain copies only exist on the plain remote: the warning is for pairs. An encrypted folder's
                 # filters change only with the global rules, which just resyncs it.
-                # The advice is only right when a folder BECAME encrypted (an exclusion was added). When encryption
-                # was removed from a folder (an exclusion went away) its plain copy is the one just uploaded on
-                # purpose, so no toast. The excludes of the last good run are kept as text in FilterExcludes;
-                # when unknown (state from before this existed) the toast stays, as it always was.
+                # The advice is only right when a folder BECAME encrypted (an encrypted folder's exclusion was added;
+                # a paused or stopped nested plain folder's exclusion does not count). When encryption was removed
+                # from a folder (an exclusion went away) its plain copy is the one just uploaded on purpose, so no
+                # toast. The excludes of the last good run are kept as text in FilterExcludes; when unknown (state
+                # from before this existed) the toast stays, as it always was.
                 if (-not $isPrivate -and $seeded -and $ps['FilterHash'] -ne $filter.Hash -and $ps['NotifiedFilterHash'] -ne $filter.Hash) {
                     $added = $true
                     if ($null -ne $ps['FilterExcludes']) {
                         $before = @(([string]$ps['FilterExcludes']) -split "`n" | Where-Object { $_ })
-                        $added = (@(@($filter.Excludes) | Where-Object { $before -notcontains $_ }).Count -gt 0)
+                        $added = (@(@($filter.EncryptedExcludes) | Where-Object { $_ -and $before -notcontains $_ }).Count -gt 0)
                     }
                     if ($added) {
                         $msg = 'Filters changed for {0}: delete any plain copy of newly encrypted folders under {1}' -f $name, $remotePath

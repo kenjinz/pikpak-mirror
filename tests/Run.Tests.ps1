@@ -70,6 +70,8 @@ BeforeAll {
 }
 
 Describe 'Invoke-MirrorRun' {
+    # names cached from the mock's 'enc-<name>' answers must not reach the next Describe
+    AfterEach { $script:TreeCryptCache = $null }
     BeforeEach {
         $script:calls = New-Object System.Collections.Generic.List[object]
         $script:toasts = New-Object System.Collections.Generic.List[string]
@@ -91,18 +93,27 @@ Describe 'Invoke-MirrorRun' {
             [pscustomobject]@{ ExitCode = $exit; Bytes = $bytes; LogFile = (Get-ArgValue $Arguments '--log-file'); NeedsResync = $nr; EmptyListing = $el; BudgetHit = $bh; StuckUploads = $su; TooManyDeletes = $tmd }
         }
         Mock Send-MirrorToast { $script:toasts.Add($Message) }
-        # rclone cat of a PikPak marker: not found (exit 3) unless $script:catResponder says otherwise.
-        # cryptdecode --reverse (encrypted names) answers 'enc-<name>' for every name unless catResponder answers it.
+        # rclone cat of a PikPak marker (catCalls): not found (exit 3) unless $script:catResponder says otherwise.
+        # cryptdecode --reverse (encrypted names, cryptCalls) answers 'enc-<name>' for every name unless
+        # $script:cryptResponder answers it. The process-wide name cache starts empty in every test.
+        $script:TreeCryptCache = $null
         $script:catCalls = New-Object System.Collections.Generic.List[object]
+        $script:cryptCalls = New-Object System.Collections.Generic.List[object]
         $script:catResponder = $null
+        $script:cryptResponder = $null
         Mock Invoke-RcloneOutput {
-            $script:catCalls.Add([string[]]$Arguments)
             $r = $null
-            if ($script:catResponder) { $r = & $script:catResponder ([string[]]$Arguments) }
-            if ($null -eq $r -and $Arguments[0] -eq 'cryptdecode') {
-                $i = [array]::IndexOf([string[]]$Arguments, '--')
-                $r = @{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+            if ($Arguments[0] -eq 'cryptdecode') {
+                $script:cryptCalls.Add([string[]]$Arguments)
+                if ($script:cryptResponder) { $r = & $script:cryptResponder ([string[]]$Arguments) }
+                if ($null -eq $r) {
+                    $i = [array]::IndexOf([string[]]$Arguments, '--')
+                    $r = @{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+                }
+                return $r
             }
+            $script:catCalls.Add([string[]]$Arguments)
+            if ($script:catResponder) { $r = & $script:catResponder ([string[]]$Arguments) }
             if ($null -eq $r) { $r = @{ ExitCode = 3; Output = [string[]]@() } }
             $r
         }
@@ -273,7 +284,7 @@ Describe 'Invoke-MirrorRun' {
         $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
         New-Item -ItemType Directory -Path $priv -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
-        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Hidden `t enchid") } }
+        $script:cryptResponder = { param($a) @{ ExitCode = 0; Output = [string[]]@("Hidden `t enchid", ".pikpak-encrypted.json `t encmarker") } }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         # the pair's bisync (Hidden itself now also runs through bisync, as an encrypted folder, before it)
@@ -352,11 +363,39 @@ Describe 'Invoke-MirrorRun' {
         $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
         New-Item -ItemType Directory -Path $priv -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
-        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Hidden `t enchid") } }
+        $script:cryptResponder = { param($a) @{ ExitCode = 0; Output = [string[]]@("Hidden `t enchid", ".pikpak-encrypted.json `t encmarker") } }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; FilterExcludes = ''; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 1
         (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be "- /Hidden/**`n- /enchid/**"
+    }
+
+    It 'filter change from a PAUSED nested synced folder resyncs but sends no "delete the plain copy" toast' {
+        # nothing became encrypted: the advice would invite deleting the paused folder's data
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $n = Join-Path $cfg.Pairs[0].Local 'N'
+        New-Item -ItemType Directory -Path $n -Force | Out-Null
+        $cfg.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = $n; Remote = (Get-PlainPlace -Path $n); Priority = 2; Paused = $true })
+        Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; FilterExcludes = ''; LastExit = 0; LastRun = $null } }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        $b.Count | Should -Be 1
+        $b[0] | Should -Contain '--resync'
+        ([IO.File]::ReadAllLines((Get-ArgValue $b[0] '--filters-file'))) | Should -Contain '- /N/**'
+        @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 0
+        (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be '- /N/**'
+    }
+
+    It 'filter change that adds an encrypted folder next to a paused nested folder still toasts' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $n = Join-Path $cfg.Pairs[0].Local 'N'
+        $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
+        New-Item -ItemType Directory -Path $n, $priv -Force | Out-Null
+        $cfg.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = $n; Remote = (Get-PlainPlace -Path $n); Priority = 2; Paused = $true })
+        $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
+        Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; FilterExcludes = '- /N/**'; LastExit = 0; LastRun = $null } }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 1
     }
 
     It 'K1: a second, different mapping change toasts again' {
@@ -1255,8 +1294,9 @@ Describe 'Invoke-MirrorRun' {
         $secret = Join-Path $cfg.Pairs[0].Local 'ZzNoNameSecret'
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $secret; Name = 'ZzNoNameSecret' })
-        Set-Confirmed $cfg { param($s) $s.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'old-hash'; FilterExcludes = ''; Identity = $null; LastExit = 0; LastRun = $null } }
-        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        # the encrypted marker name is cached from an earlier run, so Other still has it (Set-RegionEncryptedMarker)
+        Set-Confirmed $cfg { param($s) $s.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'old-hash'; FilterExcludes = ''; Identity = $null; LastExit = 0; LastRun = $null }; $s.EncryptedMarkerName = 'cached-marker' }
+        $script:cryptResponder = { param($a) @{ ExitCode = 1; Output = [string[]]@() } }
         $docsFilter = [IO.Path]::Combine($cfg.StateDir, 'filters', 'Docs.txt')
         New-Item -ItemType Directory -Path (Split-Path $docsFilter -Parent) -Force | Out-Null
         [IO.File]::WriteAllLines($docsFilter, [string[]]@('- keep-me'), (New-Object Text.UTF8Encoding $false))
@@ -1661,8 +1701,7 @@ Describe 'Invoke-MirrorRun' {
             $secret = Join-Path $cfg.Pairs[0].Local 'Secret'
             New-Item -ItemType Directory -Path $secret -Force | Out-Null
             $cfg.PrivatePaths = @(@{ Path = $secret; Name = 'Secret'; Id = $script:id2; Paused = $true })
-            # the Describe's Invoke-RcloneOutput mock answers through catResponder: also for the cryptdecode of Secret
-            $script:catResponder = { param($a) if ($a[0] -eq 'cryptdecode') { @{ ExitCode = 0; Output = [string[]]@("Secret `t encsecret") } } }
+            # the Describe's Invoke-RcloneOutput mock answers the cryptdecode of Secret (and of the marker name)
             Set-Confirmed $cfg
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
             @($r.Ran) | Should -Be @('Alpha')
@@ -1708,9 +1747,8 @@ Describe 'Invoke-MirrorRun' {
             $script:TreeCryptCache = $null
             # cryptdecode --reverse: every name after '--' gets 'enc-<name>' unless $script:cryptFail is set.
             $script:cryptFail = $false
-            $script:catResponder = {
+            $script:cryptResponder = {
                 param($a)
-                if ($a[0] -ne 'cryptdecode') { return $null }
                 if ($script:cryptFail) { return @{ ExitCode = 1; Output = [string[]]@() } }
                 $i = [array]::IndexOf($a, '--')
                 $out = @($a | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" })
@@ -1903,6 +1941,19 @@ Describe 'Update-FolderFilterFile' {
         @([IO.File]::ReadAllLines($f.Path)) | Should -Be $expected
         $f.Hash | Should -Be (Get-TextHash -Lines $expected)
         @($f.Excludes) | Should -Be @('- /Hidden/**', '- /enchid/**')
+        @($f.EncryptedExcludes) | Should -Be @('- /Hidden/**', '- /enchid/**')
+    }
+
+    It 'tells the exclude lines of encrypted folders (EncryptedExcludes) from the others' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $folder = @{ Kind = 'pair'; Name = 'Alpha'; StateKey = 'Alpha'; Excludes = @(
+                @{ PcRel = 'Paused'; EncLeaf = $null; Encrypted = $false },
+                @{ PcRel = 'x\Sec'; EncLeaf = 'encsec'; Encrypted = $true }) }
+        $f = Update-FolderFilterFile -Config $cfg -Folder $folder
+        @($f.Excludes) | Should -Be @('- /Paused/**', '- /x/Sec/**', '- /x/encsec/**')
+        @($f.EncryptedExcludes) | Should -Be @('- /x/Sec/**', '- /x/encsec/**')
+        $p = Update-FolderFilterFile -Config $cfg -Folder @{ Kind = 'pair'; Name = 'Alpha'; StateKey = 'Alpha'; Excludes = @(@{ PcRel = 'Paused'; EncLeaf = $null; Encrypted = $false }) }
+        @($p.EncryptedExcludes).Count | Should -Be 0
     }
 
     It 'takes the excludes of a folder that is already a region (Excludes key), without looking them up' {
