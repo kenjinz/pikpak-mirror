@@ -201,3 +201,32 @@ Describe 'I7: --log-level INFO on every logged builder' {
         (Test-HasPair -Args_ $a -Flag '--log-file' -Value $script:log) | Should -BeTrue
     }
 }
+
+Describe 'Split-RemoteSpec' {
+    It 'splits a plain remote path' {
+        $r = Split-RemoteSpec -Path 'pikpak:PC-Mirror/D/x'
+        $r.Remote | Should -Be 'pikpak'; $r.Path | Should -Be 'PC-Mirror/D/x'
+    }
+    It 'ignores colons inside a quoted override' {
+        $r = Split-RemoteSpec -Path "private,remote='pikpak:PC-Mirror/D':Private"
+        $r.Remote | Should -Be "private,remote='pikpak:PC-Mirror/D'"; $r.Path | Should -Be 'Private'
+    }
+    It 'handles a doubled quote inside the override' {
+        $r = Split-RemoteSpec -Path "private,remote='pikpak:PC-Mirror/D/Bob''s':A"
+        $r.Path | Should -Be 'A'
+    }
+    It 'throws on a local path' { { Split-RemoteSpec -Path 'D' } | Should -Throw '*not a remote path*' }
+    It 'throws when the remote is empty' { { Split-RemoteSpec -Path ':x' } | Should -Throw '*not a remote path*' }
+    It 'quotes and doubles single quotes' { ConvertTo-RcloneQuoted -Value "D/Bob's" | Should -Be "'D/Bob''s'" }
+}
+
+Describe 'Join-RemoteChild' {
+    It 'appends under an override' {
+        Join-RemoteChild -Base "private,remote='pikpak:PC-Mirror/D':Private" -Parts @('RCLONE_TEST') |
+            Should -Be "private,remote='pikpak:PC-Mirror/D':Private/RCLONE_TEST"
+    }
+    It 'appends under a plain remote' {
+        Join-RemoteChild -Base 'pikpak:PC-Holding' -Parts @('2026-10-24', 'Music') |
+            Should -Be 'pikpak:PC-Holding/2026-10-24/Music'
+    }
+}

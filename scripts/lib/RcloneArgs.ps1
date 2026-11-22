@@ -9,12 +9,34 @@ function Join-RemotePath {
     '{0}:{1}' -f $Remote, ($segs -join '/')
 }
 
+function Split-RemoteSpec {
+    # Splits <remote>:<path> at the first ':' that is not inside single quotes, so a remote with an override
+    # (private,remote='pikpak:PC-Mirror/D':Private) keeps its quoted colon. A doubled quote ('') inside a quoted
+    # value toggles out and straight back in, so it needs no special case.
+    param([Parameter(Mandatory)][string]$Path)
+    $inQuote = $false
+    for ($i = 0; $i -lt $Path.Length; $i++) {
+        $c = $Path[$i]
+        if ($c -eq "'") { $inQuote = -not $inQuote }
+        elseif ($c -eq ':' -and -not $inQuote) {
+            if ($i -lt 1) { break }
+            return @{ Remote = $Path.Substring(0, $i); Path = $Path.Substring($i + 1) }
+        }
+    }
+    throw ('not a remote path: ' + $Path)
+}
+
+function ConvertTo-RcloneQuoted {
+    # A value for an rclone connection-string override: single-quoted, every ' doubled.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    "'" + $Value.Replace("'", "''") + "'"
+}
+
 function Join-RemoteChild {
     # <remote>:<path> plus more parts, the same as Join-RemotePath of the remote with the path and the parts.
     param([Parameter(Mandatory)][string]$Base, [string[]]$Parts)
-    $i = $Base.IndexOf(':')
-    if ($i -lt 1) { throw ('not a remote path: ' + $Base) }
-    Join-RemotePath $Base.Substring(0, $i) (@($Base.Substring($i + 1)) + @($Parts))
+    $s = Split-RemoteSpec -Path $Base
+    Join-RemotePath $s.Remote (@($s.Path) + @($Parts))
 }
 
 function New-BisyncArgs {
