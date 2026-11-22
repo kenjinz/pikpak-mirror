@@ -86,6 +86,20 @@ Describe 'New-BisyncArgs' {
         $e = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log' -Resync)
         $e | Should -Not -Contain '--exclude-if-present'
     }
+
+    It 'also excludes by the encrypted marker name (EncryptedMarker) for a synced folder, never for an encrypted one' {
+        # PikPak stores an encrypted folder's .pikpak-encrypted.json under its encrypted name: a stale encrypted copy
+        # in a synced folder's place is only left out by that name.
+        $g = @{} + $script:folder; $g.EncryptedMarker = 'encmarker123'
+        $a = @(New-BisyncArgs -Config $script:cfg -Folder $g -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+        (Test-HasPair -Args_ $a -Flag '--exclude-if-present' -Value '.pikpak-encrypted.json') | Should -BeTrue
+        (Test-HasPair -Args_ $a -Flag '--exclude-if-present' -Value 'encmarker123') | Should -BeTrue
+        @($a | Where-Object { $_ -ceq '--exclude-if-present' }).Count | Should -Be 2
+        $f = @{} + @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq 'private' })[0]
+        $f.EncryptedMarker = 'encmarker123'
+        $e = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+        $e | Should -Not -Contain '--exclude-if-present'
+    }
 }
 
 Describe 'New-BisyncArgs for an encrypted folder' {

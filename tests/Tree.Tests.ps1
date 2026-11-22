@@ -344,3 +344,76 @@ Describe 'Tree places and regions' {
         (($r | Where-Object Name -eq 'P').Excludes | ForEach-Object PcRel) -join ';' | Should -Be 'E;N;Q'
     }
 }
+
+Describe 'Set-RegionEncryptedMarker' {
+    BeforeAll {
+        $script:mcfg = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 },
+                @{ Name = 'O'; Local = 'D:\Other'; Remote = 'D/Other'; Priority = 2 })
+            PrivatePaths = @(@{ Name = 'E'; Path = 'D:\Parent\E' })
+        }
+        $script:noPriv = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 }); PrivatePaths = @()
+        }
+    }
+    BeforeEach {
+        $script:TreeCryptCache = @{}
+        $script:mfail = $false
+        Mock Invoke-RcloneOutput {
+            if ($script:mfail) { return [pscustomobject]@{ ExitCode = 1; Output = @() } }
+            $i = [array]::IndexOf($Arguments, '--')
+            $names = @($Arguments | Select-Object -Skip ($i + 1))
+            [pscustomobject]@{ ExitCode = 0; Output = @($names | ForEach-Object { "$_ `t enc-$_" }) }
+        }
+    }
+    AfterEach { $script:TreeCryptCache = $null }
+
+    It 'gives every plain region the encrypted name of .pikpak-encrypted.json and returns it, encrypted regions nothing' {
+        $r = @(Get-SyncRegions -Config $script:mcfg)
+        Set-RegionEncryptedMarker -Config $script:mcfg -Regions $r -Cached $null | Should -BeExactly 'enc-.pikpak-encrypted.json'
+        @($r | Where-Object Kind -eq 'pair' | ForEach-Object { [string]$_.EncryptedMarker }) | Should -Be @('enc-.pikpak-encrypted.json', 'enc-.pikpak-encrypted.json')
+        ($r | Where-Object Kind -eq 'private').EncryptedMarker | Should -BeNullOrEmpty
+        @($r | Where-Object { $_.CryptError }).Count | Should -Be 0
+    }
+
+    It 'prefers the name rclone gives over a cached one' {
+        $r = @(Get-SyncRegions -Config $script:mcfg)
+        Set-RegionEncryptedMarker -Config $script:mcfg -Regions $r -Cached 'old-cached' | Should -BeExactly 'enc-.pikpak-encrypted.json'
+    }
+
+    It 'falls back to the cached name when cryptdecode fails' {
+        $r = @(Get-SyncRegions -Config $script:mcfg)   # names fetched while rclone still works
+        $script:TreeCryptCache = @{}
+        $script:mfail = $true
+        Set-RegionEncryptedMarker -Config $script:mcfg -Regions $r -Cached 'cached-marker' | Should -BeExactly 'cached-marker'
+        ($r | Where-Object Name -eq 'O').EncryptedMarker | Should -BeExactly 'cached-marker'
+        ($r | Where-Object Name -eq 'O').CryptError | Should -BeNullOrEmpty
+    }
+
+    It 'fails every plain region closed (CryptError) when nothing can be had and encrypted folders exist' {
+        $r = @(Get-SyncRegions -Config $script:mcfg)
+        $script:TreeCryptCache = @{}
+        $script:mfail = $true
+        Set-RegionEncryptedMarker -Config $script:mcfg -Regions $r -Cached '' | Should -BeNullOrEmpty
+        ($r | Where-Object Name -eq 'O').CryptError | Should -BeLike 'crypt-names-failed*'
+        ($r | Where-Object Name -eq 'P').CryptError | Should -BeLike 'crypt-names-failed*'
+        ($r | Where-Object Kind -eq 'private').CryptError | Should -BeNullOrEmpty
+    }
+
+    It 'without encrypted folders: uses a cached name and asks rclone nothing' {
+        $r = @(Get-SyncRegions -Config $script:noPriv)
+        Set-RegionEncryptedMarker -Config $script:noPriv -Regions $r -Cached 'cached-marker' | Should -BeExactly 'cached-marker'
+        $r[0].EncryptedMarker | Should -BeExactly 'cached-marker'
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+
+    It 'without encrypted folders and nothing cached: no marker name and no CryptError' {
+        $r = @(Get-SyncRegions -Config $script:noPriv)
+        Set-RegionEncryptedMarker -Config $script:noPriv -Regions $r -Cached $null | Should -BeNullOrEmpty
+        $r[0].EncryptedMarker | Should -BeNullOrEmpty
+        $r[0].CryptError | Should -BeNullOrEmpty
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+}

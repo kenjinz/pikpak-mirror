@@ -92,12 +92,17 @@ Describe 'Invoke-MirrorRun' {
         }
         Mock Send-MirrorToast { $script:toasts.Add($Message) }
         # rclone cat of a PikPak marker: not found (exit 3) unless $script:catResponder says otherwise.
+        # cryptdecode --reverse (encrypted names) answers 'enc-<name>' for every name unless catResponder answers it.
         $script:catCalls = New-Object System.Collections.Generic.List[object]
         $script:catResponder = $null
         Mock Invoke-RcloneOutput {
             $script:catCalls.Add([string[]]$Arguments)
             $r = $null
             if ($script:catResponder) { $r = & $script:catResponder ([string[]]$Arguments) }
+            if ($null -eq $r -and $Arguments[0] -eq 'cryptdecode') {
+                $i = [array]::IndexOf([string[]]$Arguments, '--')
+                $r = @{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+            }
             if ($null -eq $r) { $r = @{ ExitCode = 3; Output = [string[]]@() } }
             $r
         }
@@ -1740,16 +1745,55 @@ Describe 'Invoke-MirrorRun' {
             $e = Join-Path $cfg.Pairs[0].Local 'E'
             New-Item -ItemType Directory -Path $e -Force | Out-Null
             $cfg.PrivatePaths = @(@{ Path = $e; Name = 'E' })
-            Set-Confirmed $cfg
+            # the encrypted marker name is cached from an earlier run, so the unrelated pair still has it
+            Set-Confirmed $cfg { param($s) $s.EncryptedMarkerName = 'cached-marker' }
             $script:cryptFail = $true
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
             $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
             @($b | ForEach-Object { $_[1] }) | Should -Not -Contain $cfg.Pairs[0].Local
             @($b | ForEach-Object { $_[1] }) | Should -Contain $cfg.Pairs[1].Local
+            $beta = @($b | Where-Object { $_[1] -eq $cfg.Pairs[1].Local })[0]
+            @(for ($k = 0; $k -lt $beta.Count - 1; $k++) { if ($beta[$k] -eq '--exclude-if-present') { $beta[$k + 1] } }) |
+                Should -Be @('.pikpak-encrypted.json', 'cached-marker')
             $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
             $issue = @($i.Issues | Where-Object { $_.Kind -eq 'crypt-names-failed' -and $_.Pair -eq 'Alpha' })
             $issue.Count | Should -Be 1
             $issue[0].Message | Should -BeLike 'crypt-names-failed:*'
+        }
+
+        It 'excludes by the encrypted marker name on PikPak and caches that name in state' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $e = Join-Path $cfg.Pairs[0].Local 'E'
+            New-Item -ItemType Directory -Path $e -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $e; Name = 'E' })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+            foreach ($pl in @($cfg.Pairs[0].Local, $cfg.Pairs[1].Local)) {
+                $x = @($b | Where-Object { $_[1] -eq $pl })[0]
+                @(for ($k = 0; $k -lt $x.Count - 1; $k++) { if ($x[$k] -eq '--exclude-if-present') { $x[$k + 1] } }) |
+                    Should -Be @('.pikpak-encrypted.json', 'enc-.pikpak-encrypted.json')
+            }
+            @(@($b | Where-Object { $_[1] -eq $e })[0]) | Should -Not -Contain '--exclude-if-present'
+            (Get-MirrorState -StateDir $cfg.StateDir).EncryptedMarkerName | Should -BeExactly 'enc-.pikpak-encrypted.json'
+        }
+
+        It 'skips every plain region (crypt-names-failed) when the encrypted marker name cannot be had and none is cached' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $s = Join-Path $root 'secret'
+            New-Item -ItemType Directory -Path $s -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $s; Name = 'Secret' })
+            Set-Confirmed $cfg
+            $script:cryptFail = $true
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { $_[1] })
+            $b | Should -Be @($s)
+            @($r.Ran) | Should -Be @('private:Secret')
+            $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
+            @($i.Issues | Where-Object { $_.Kind -eq 'crypt-names-failed' } | ForEach-Object { $_.Pair } | Sort-Object) | Should -Be @('Alpha', 'Beta')
+            (Get-MirrorState -StateDir $cfg.StateDir).EncryptedMarkerName | Should -BeNullOrEmpty
         }
 
         It 'prunes no private: target, even with encrypted folders' {

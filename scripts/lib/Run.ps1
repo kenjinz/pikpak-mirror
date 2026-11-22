@@ -412,6 +412,8 @@ function Invoke-MirrorRun {
         # -AllFolders of the ID check: every configured entry (a duplicate Id is checked against all of them).
         $all = @(Get-SyncFolders -Config $Config)
         $regions = @(Get-SyncRegions -Config $Config)
+        $marker = Set-RegionEncryptedMarker -Config $Config -Regions $regions -Cached ([string]$state.EncryptedMarkerName)
+        if (-not [string]::IsNullOrEmpty([string]$marker)) { $state.EncryptedMarkerName = [string]$marker }
         $isSeeded = {
             param($f)
             $e = $state.Pairs[$f.StateKey]

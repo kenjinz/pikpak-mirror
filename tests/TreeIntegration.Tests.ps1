@@ -192,4 +192,34 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         @(Get-ChildItem -LiteralPath $script:Pc -Recurse -Force | Where-Object { $_.Name -ceq $script:EncE -or $_.Name -ceq $script:EncB -or $_.Name -ceq $script:EncEtxt }) |
             Should -BeNullOrEmpty
     }
+
+    It 'never downloads a stale encrypted folder copy left in the plain parent''s PikPak place (normal run and resync)' {
+        if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
+        # An encrypted folder whose config entry is gone left its copy in Parent's place: an encrypted directory
+        # holding its ID file under the ENCRYPTED name of .pikpak-encrypted.json, and an encrypted file.
+        $encStale = Get-EncName 'Stale'
+        $encMarker = Get-EncName '.pikpak-encrypted.json'
+        $staleDir = Join-Path $script:ParentPlace $encStale
+        New-Item -ItemType Directory -Path $staleDir -Force | Out-Null
+        Write-TestFile (Join-Path $staleDir $encMarker) 'encrypted id file'
+        Write-TestFile (Join-Path $staleDir (Get-EncName 'photo.jpg')) 'encrypted photo'
+        $pcStale = Join-Path $script:Parent $encStale
+
+        Assert-ThrowawayConfig
+        $r1 = Invoke-MirrorRun -Config $script:Cfg -Now (Get-Date)
+        @($r1.Errors) | Should -BeNullOrEmpty
+        @($r1.Ran) | Should -Contain 'Parent'
+        Test-Path -LiteralPath $pcStale | Should -BeFalse
+
+        # a resync (path2 merged into path1) leaves it out too
+        Assert-ThrowawayConfig
+        $r2 = Invoke-MirrorRun -Config $script:Cfg -Now (Get-Date) -ForceResync @('Parent')
+        @($r2.Errors) | Should -BeNullOrEmpty
+        @($r2.Ran) | Should -Contain 'Parent'
+        Test-Path -LiteralPath $pcStale | Should -BeFalse
+        Get-RelDirs $script:Pc | Should -Be $script:PcDirsBefore
+        # and it stays in PikPak untouched (nothing deletes it either)
+        [IO.File]::ReadAllText((Join-Path $staleDir $encMarker)) | Should -BeExactly 'encrypted id file'
+        (Get-MirrorState -StateDir $script:Cfg.StateDir).EncryptedMarkerName | Should -BeExactly $encMarker
+    }
 }

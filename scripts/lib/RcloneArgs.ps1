@@ -91,7 +91,14 @@ function New-BisyncArgs {
     ))
     # A synced folder never uploads an encrypted folder moved into it (one carries .pikpak-encrypted.json);
     # the path excludes in its filters file only cover the encrypted folders where the config says they are.
-    if ($Folder.Kind -eq 'pair') { $a.AddRange([string[]]@('--exclude-if-present', '.pikpak-encrypted.json')) }
+    # On PikPak that file is stored under its encrypted name (EncryptedMarker, Set-RegionEncryptedMarker): a stale
+    # encrypted copy left in the synced folder's place (its config entry removed) is never downloaded as gibberish.
+    if ($Folder.Kind -eq 'pair') {
+        $a.AddRange([string[]]@('--exclude-if-present', '.pikpak-encrypted.json'))
+        if (-not [string]::IsNullOrEmpty([string]$Folder['EncryptedMarker'])) {
+            $a.AddRange([string[]]@('--exclude-if-present', [string]$Folder['EncryptedMarker']))
+        }
+    }
     if ($Resync) { $a.Add('--resync') }
     if ($Force) { $a.Add('--force') }
     $a.ToArray()

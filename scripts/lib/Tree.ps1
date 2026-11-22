@@ -404,3 +404,38 @@ function Get-SyncRegions {
         $folder
     }
 }
+
+function Set-RegionEncryptedMarker {
+    # Gives every plain region of -Regions (Get-SyncRegions items) EncryptedMarker: the encrypted (crypt standard) name
+    # of the encrypted-folder ID file, the name it has on PikPak (New-BisyncArgs then leaves out a stale encrypted copy
+    # in the region's place by that name too). The name is constant for the key: asked of rclone when the config has
+    # encrypted folders (ConvertTo-EncryptedNames), else, or when that fails, -Cached (the last name had, from state).
+    # Fails closed: with encrypted folders configured and no name at all, every plain region without a CryptError
+    # gets one (crypt-names-failed). Without encrypted folders and nothing cached, nothing is set. Returns the name
+    # used ($null when none).
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [AllowEmptyCollection()][object[]]$Regions = @(), [string]$Cached)
+
+    $pairs = @(@($Regions) | Where-Object { $null -ne $_ -and $_.Kind -eq 'pair' })
+    $hasPrivate = @(@($Config['PrivatePaths']) | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_['Path']) }).Count -gt 0
+    $plain = Get-FolderMarkerName -Kind 'private'
+    $name = $null
+    $err = $null
+    if ($hasPrivate -and $pairs.Count -gt 0) {
+        try { $name = [string](ConvertTo-EncryptedNames -Config $Config -Names @($plain))[$plain] }
+        catch {
+            if (-not $_.Exception.Message.StartsWith('crypt-names-failed')) { throw }
+            $err = $_.Exception.Message
+        }
+    }
+    if ([string]::IsNullOrEmpty($name)) { $name = $null; if (-not [string]::IsNullOrEmpty($Cached)) { $name = $Cached } }
+    foreach ($r in $pairs) {
+        if ($null -ne $name) { $r.EncryptedMarker = $name; continue }
+        if ($hasPrivate -and [string]::IsNullOrEmpty([string]$r.CryptError)) {
+            $msg = $err
+            if (-not $msg) { $msg = "crypt-names-failed: no encrypted name for '{0}'" -f $plain }
+            $r.CryptError = $msg
+        }
+    }
+    $name
+}

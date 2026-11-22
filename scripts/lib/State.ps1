@@ -11,7 +11,9 @@
 # DayStopped ('yyyy-MM-dd') / MonthStopped ('yyyy-MM'): the period in which a run was stopped by the transfer
 # budget. rclone's cautious cutoff stops BEFORE the limit, so "bytes left" stays above 0; these fields pause
 # the rest of that day / month anyway. A new day or month makes them inert (no clearing needed),
-# LastPruneDay ('yyyy-MM-dd'): the day the holding areas were last pruned without a failure (prune runs once a day).
+# LastPruneDay ('yyyy-MM-dd'): the day the holding areas were last pruned without a failure (prune runs once a day),
+# EncryptedMarkerName: the encrypted (crypt standard) name of .pikpak-encrypted.json, kept from the last run that could
+# get it, so a run without a working cryptdecode still leaves stale encrypted copies out (Set-RegionEncryptedMarker).
 
 function New-MirrorState {
     [pscustomobject]@{
@@ -29,6 +31,7 @@ function New-MirrorState {
         DayStopped           = $null
         MonthStopped         = $null
         LastPruneDay         = $null
+        EncryptedMarkerName  = $null
     }
 }
 
@@ -78,6 +81,9 @@ function Get-MirrorState {
         else { $state.LastPruneDay = [string]$json.LastPruneDay }
     }
     if ($props -contains 'MonthStopped' -and $null -ne $json.MonthStopped) { $state.MonthStopped = [string]$json.MonthStopped }
+    if ($props -contains 'EncryptedMarkerName' -and $null -ne $json.EncryptedMarkerName) {
+        $state.EncryptedMarkerName = [string]$json.EncryptedMarkerName
+    }
     if ($props -contains 'QuotaWarned') { $state.QuotaWarned = [bool]$json.QuotaWarned }
     if ($props -contains 'BudgetPauseNotified') { $state.BudgetPauseNotified = [bool]$json.BudgetPauseNotified }
     if ($props -contains 'LastRunInfo' -and $null -ne $json.LastRunInfo) {

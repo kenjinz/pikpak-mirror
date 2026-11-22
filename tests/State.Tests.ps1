@@ -34,6 +34,17 @@ Describe 'Get-MirrorState' {
         $r.LastPruneDay | Should -Be '2026-10-23'
     }
 
+    It 'keeps the encrypted marker name (EncryptedMarkerName): empty in an old state, round-trips' {
+        $dir = Join-Path $TestDrive 'oldstate-marker'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'state.json'), '{"Month":"2026-10","TransferredBytes":5,"Pairs":{}}')
+        $s = Get-MirrorState -StateDir $dir
+        $s.EncryptedMarkerName | Should -BeNullOrEmpty
+        $s.EncryptedMarkerName = 'nkkvabcr3534bmjdl1ldtjn5ch4b6vit2312jf61qaia2qdbrntg'
+        Save-MirrorState -StateDir $dir -State $s
+        (Get-MirrorState -StateDir $dir).EncryptedMarkerName | Should -BeExactly 'nkkvabcr3534bmjdl1ldtjn5ch4b6vit2312jf61qaia2qdbrntg'
+    }
+
     It 'round-trips through disk' {
         $dir = Join-Path $TestDrive 'rt'
         $s = Get-MirrorState -StateDir $dir
