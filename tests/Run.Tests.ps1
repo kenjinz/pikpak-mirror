@@ -1760,9 +1760,18 @@ Describe 'Invoke-MirrorRun' {
         It 'does not bisync at all without Layout tree, and reports layout-migration-needed without failing' {
             $cfg = New-TestConfig -Root (New-TestRoot)
             $cfg.Remove('Layout')
+            # with an encrypted folder too, so no encrypted names are asked for either
+            $e = Join-Path $cfg.Pairs[0].Local 'E'
+            New-Item -ItemType Directory -Path $e -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $e; Name = 'E' })
             Set-Confirmed $cfg
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
-            @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be 0
+            # no rclone call of any kind (no bisync, sentinel, prune, cat or cryptdecode)
+            $script:calls.Count | Should -Be 0
+            $script:catCalls.Count | Should -Be 0
+            $script:cryptCalls.Count | Should -Be 0
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+            Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
             $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
             $issue = @($i.Issues | Where-Object { $_.Kind -eq 'layout-migration-needed' })
             $issue.Count | Should -Be 1
