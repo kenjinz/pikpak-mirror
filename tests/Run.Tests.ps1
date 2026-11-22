@@ -2107,12 +2107,11 @@ Describe 'Invoke-MirrorRun' {
         It 'a failed PikPak ID search skips the regions holding unknown IDs; the others sync' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
             $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
-            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
             Set-Confirmed $cfg
-            # the first run gives Beta its ID files but does not index them (its sync fails)
-            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = 1 } } }.GetNewClosure()
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
-            $script:responder = $null
+            # a folder whose ID file came from elsewhere (the index has never seen it)
+            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            $null = Write-DirectoryId -Path (Join-Path $b 'Sub') -Id (New-FolderId) -Kind 'pair' -Set $false
             $script:calls.Clear(); $script:catCalls.Clear()
             $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 1; Output = [string[]]@() } } }
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
@@ -2172,28 +2171,72 @@ Describe 'Invoke-MirrorRun' {
             (Get-MirrorState -StateDir $cfg.StateDir).Pairs.ContainsKey('Beta') | Should -BeFalse
         }
 
-        It '-OnlyFolders lists and reconciles only the listed regions' {
+        It '-OnlyFolders lists and ID-settles every region, but syncs only the listed ones' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
             Set-Confirmed $cfg
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('beta')
-            @($script:dirCalls | ForEach-Object { $_[$_.Count - 1] }) | Should -Be @($cfg.Pairs[1].Local)
-            Read-DirectoryId -Path $cfg.Pairs[0].Local | Should -BeNullOrEmpty
+            @($script:dirCalls | ForEach-Object { $_[$_.Count - 1] } | Sort-Object) | Should -Be @(@($cfg.Pairs[0].Local, $cfg.Pairs[1].Local) | Sort-Object)
+            Read-DirectoryId -Path $cfg.Pairs[0].Local | Should -Not -BeNullOrEmpty
             Read-DirectoryId -Path $cfg.Pairs[1].Local | Should -Not -BeNullOrEmpty
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[1].Local)
+        }
+
+        It '-OnlyFolders: a move touching an unselected region is not made, and the selected region waits' {
+            foreach ($dir in @('out', 'in')) {
+                $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+                $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+                $src = $b; $dst = $a
+                if ($dir -eq 'in') { $src = $a; $dst = $b }
+                New-Item -ItemType Directory -Path (Join-Path $src 'Sub') -Force | Out-Null
+                Set-Confirmed $cfg
+                $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+                Move-Item -LiteralPath (Join-Path $src 'Sub') -Destination (Join-Path $dst 'Sub')
+                $script:calls.Clear(); $script:catCalls.Clear()
+                $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub', 'watch/Beta/Sub')
+                $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('Beta')
+                @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+                @(Get-BisyncLocals).Count | Should -Be 0
+                $i = @(Get-Issue $cfg 'Beta')
+                $i.Count | Should -Be 1
+                $i[0].Kind | Should -Be 'move-deferred'
+                $r.Moved | Should -Be 0
+                $script:catResponder = $null
+            }
+        }
+
+        It 'IDs created by the run are never searched for in PikPak, after a failed or a budget-stopped sync' {
+            foreach ($how in @('failed', 'budget')) {
+                $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+                $b = $cfg.Pairs[1].Local
+                New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+                Set-Confirmed $cfg
+                $exit = 1; if ($how -eq 'budget') { $exit = 8 }
+                $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = $exit } } }.GetNewClosure()
+                $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+                $searched = Get-IdSearched -Config $cfg
+                foreach ($p in @($b, (Join-Path $b 'Sub'))) { $searched.Contains((Get-DirId $p)) | Should -BeTrue }
+                $script:catCalls.Clear()
+                Clear-StopPause $cfg
+                $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(1)
+                @(Get-RemoteCalls 'lsf').Count | Should -Be 0
+                @(Get-RemoteCalls 'cat').Count | Should -Be 0
+                $script:responder = $null
+            }
         }
 
         It 'an ID searched for in PikPak and not found is not searched again; it leaves the searched set once indexed' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
             $b = $cfg.Pairs[1].Local
+            # an ID file from elsewhere (not created by the run), so the index has never seen it
             New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            $null = Write-DirectoryId -Path (Join-Path $b 'Sub') -Id (New-FolderId) -Kind 'pair' -Set $false
             Set-Confirmed $cfg
             # Beta's sync keeps failing, so its directories stay unindexed
             $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = 1 } } }.GetNewClosure()
-            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
-            $ids = @((Get-DirId $b), (Get-DirId (Join-Path $b 'Sub')))
-            $script:catCalls.Clear()
             # PikPak has no ID file at all
             $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 0; Output = [string[]]@() } } }
-            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $ids = @((Get-DirId $b), (Get-DirId (Join-Path $b 'Sub')))
             @(Get-RemoteCalls 'lsf').Count | Should -Be 1
             $searched = Get-IdSearched -Config $cfg
             foreach ($id in $ids) { $searched.Contains($id) | Should -BeTrue }
@@ -2262,7 +2305,7 @@ Describe 'Invoke-MirrorRun' {
             (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Beta'].ContainsKey('ResyncPending') | Should -BeFalse
         }
 
-        It 'leaves the directories of a region skipped for an ID problem out of the plan' {
+        It 'plans over the directories of every listed region, also one skipped for an ID problem' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
             Set-Confirmed $cfg
             $script:dirsA = $cfg.Pairs[0].Local; $script:dirsB = $cfg.Pairs[1].Local
@@ -2278,8 +2321,140 @@ Describe 'Invoke-MirrorRun' {
             $script:planned = $null
             Mock Get-ReconcilePlan { $script:planned = @($Dirs); @{ Moves = @(); Unknown = @() } }
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
-            @($script:planned | ForEach-Object { $_.StateKey }) | Should -Be @('Alpha')
+            @($script:planned | ForEach-Object { $_.StateKey }) | Should -Be @('Alpha', 'Beta')
             @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+        }
+
+        It 'a folder moved into a region that is skipped is not moved; its source region waits (no delete, no re-upload)' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local; $g = $cfg.Pairs[2].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            # Beta is skipped this run: it holds a folder set up as an encrypted folder elsewhere
+            New-Item -ItemType Directory -Path (Join-Path $b 'K') -Force | Out-Null
+            $null = Write-DirectoryId -Path (Join-Path $b 'K') -Id (New-FolderId) -Kind 'private' -Set $true
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Be @($g)
+            $i = @(Get-Issue $cfg 'Alpha')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-deferred'
+            $i[0].Message | Should -BeExactly 'Some folders could not be moved in PikPak yet; Alpha will sync after they are.'
+            $i = @(Get-Issue $cfg 'Beta')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'folder-identity-mismatch'
+            $i[0].Message | Should -BeLike 'The folder * was set up as an encrypted folder elsewhere*'
+            $r.Moved | Should -Be 0
+        }
+
+        It 'a folder moved into a paused region is not moved; its source region waits' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local; $g = $cfg.Pairs[2].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            $cfg.Pairs[1].Paused = $true
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Be @($g)
+            $i = @(Get-Issue $cfg 'Alpha')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-deferred'
+            @(Get-Issue $cfg 'Beta').Count | Should -Be 0
+            # unpaused: the move is made and both resync
+            $cfg.Pairs[1].Remove('Paused')
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(2)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 1
+            $r.Moved | Should -Be 1
+        }
+
+        It 'a blocked ID holds back every region holding it, the spread and the region of its index path' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'P'; Priority = 1 }, @{ Name = 'Q'; Priority = 1 }, @{ Name = 'Z'; Priority = 1 }, @{ Name = 'W'; Priority = 1 })
+            $p = $cfg.Pairs[0].Local; $q = $cfg.Pairs[1].Local; $z = $cfg.Pairs[2].Local; $w = $cfg.Pairs[3].Local
+            New-Item -ItemType Directory -Path (Join-Path $q 'old\x') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $aId = Get-DirId (Join-Path $q 'old'); $xId = Get-DirId (Join-Path $q 'old\x')
+            # Q\old renamed to Q\a, and a copy of it in Z\b: neither is where the index has the ID (a third path)
+            Rename-Item -LiteralPath (Join-Path $q 'old') -NewName 'a'
+            New-Item -ItemType Directory -Path (Join-Path $z 'b') -Force | Out-Null
+            $null = Write-DirectoryId -Path (Join-Path $z 'b') -Id $aId -Kind 'pair' -Set $false
+            # P\o carries the ID of Q\a\x (spread)
+            New-Item -ItemType Directory -Path (Join-Path $p 'o') -Force | Out-Null
+            $null = Write-DirectoryId -Path (Join-Path $p 'o') -Id $xId -Kind 'pair' -Set $false
+            $script:calls.Clear()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-BisyncLocals) | Should -Be @($w)
+            foreach ($n in @('P', 'Q', 'Z')) {
+                $i = @(Get-Issue $cfg $n)
+                $i.Count | Should -Be 1
+                $i[0].Kind | Should -Be 'folder-duplicate-id'
+                $i[0].Message | Should -BeLike 'Two folders carry the same ID: *'
+            }
+        }
+
+        It 'a folder left at a temporary .pikpak-move- place by an earlier run holds back its region' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $a 'Gone.pikpak-move-1a2b3c4d'
+            $idx[(New-FolderId)] = @{ Path = $tmp; Flags = (Get-PlaceFlags -Config $cfg -Path $tmp); Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            Mock Write-MirrorLog { }
+            $script:calls.Clear()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-BisyncLocals) | Should -Be @($b)
+            $i = @(Get-Issue $cfg 'Alpha')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-deferred'
+            Should -Invoke Write-MirrorLog -ParameterFilter { $Message -like '*pikpak-move-1a2b3c4d*' }
+        }
+
+        It 'a folder that fails the ID check gets no ID files and no move into it (checked before the reconcile pass)' {
+            $id1 = '11111111-1111-4111-8111-111111111111'; $id2 = '22222222-2222-4222-8222-222222222222'
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $id1 }, @{ Name = 'Beta'; Priority = 2; Id = $id2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            # Beta's folder now holds another folder's marker
+            $null = Write-FolderMarker -Folder @{ Kind = 'pair'; Name = 'Other'; Local = $b; RemotePath = 'pikpak:PC-Mirror/X'; Id = '99999999-9999-4999-8999-999999999999' } -Now $script:Now -Force
+            New-Item -ItemType Directory -Path (Join-Path $b 'New') -Force | Out-Null
+            $before = @{}
+            foreach ($f in @(Get-ChildItem -LiteralPath $b -Recurse -Force -Filter '.pikpak-id')) { $before[$f.FullName] = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) }
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+            $after = @(Get-ChildItem -LiteralPath $b -Recurse -Force -Filter '.pikpak-id')
+            $after.Count | Should -Be $before.Count
+            foreach ($f in $after) { [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) | Should -Be $before[$f.FullName] }
+            Read-DirectoryId -Path (Join-Path $b 'New') | Should -BeNullOrEmpty
+            $i = @(Get-Issue $cfg 'Beta')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'folder-identity-mismatch'
+            @(Get-BisyncLocals) | Should -Not -Contain $b
+        }
+
+        It 'two entries sharing a config Id: neither folder gets an ID file' {
+            $id1 = '11111111-1111-4111-8111-111111111111'
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $id1 }, @{ Name = 'Beta'; Priority = 2; Id = $id1.ToUpperInvariant() })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Read-DirectoryId -Path $cfg.Pairs[0].Local | Should -BeNullOrEmpty
+            Read-DirectoryId -Path $cfg.Pairs[1].Local | Should -BeNullOrEmpty
+            foreach ($n in @('Alpha', 'Beta')) { @(Get-Issue $cfg $n)[0].Kind | Should -Be 'folder-duplicate-id' }
         }
     }
 }

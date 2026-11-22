@@ -225,15 +225,16 @@ function Get-UnknownPairNames {
     }
 }
 
-function Test-FolderIdBeforeSync {
-    # The PC-side ID check of a folder with an Id, just before its sync. $null when it may sync: its marker was
-    # then written or refreshed (Write-FolderMarker never changes an id) and MarkerWritten set in -PairState.
-    # Else @{ Kind; Message } of the issue it is skipped with, and nothing was written.
+function Test-FolderIdReadOnly {
+    # The read-only part of Test-FolderIdBeforeSync (nothing is written): $null when the folder with an Id may
+    # sync, else @{ Kind; Message } of the issue it is skipped with (a duplicate config Id, a marker of another ID
+    # or an invalid one, a marker missing after MarkerWritten). The run checks this before its reconcile pass, so
+    # a folder that fails it gets no ID files and no PikPak move.
     # -AllFolders: every configured folder, paused or not (a duplicate Id is checked against all of them).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Folder, [Parameter(Mandatory)][hashtable]$PairState,
-        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AllFolders, [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AllFolders
     )
     $id = [string]$Folder.Id
     $name = [string]$Folder.Name
@@ -256,6 +257,21 @@ function Test-FolderIdBeforeSync {
         $msg = '{0}: the folder at {1} has lost its ID file, so it may be a different folder. Nothing was synced. Open PikPak Sync to sort it out.' -f $name, $Folder.Local
         return @{ Kind = 'folder-marker-missing'; Message = $msg }
     }
+    $null
+}
+
+function Test-FolderIdBeforeSync {
+    # The PC-side ID check of a folder with an Id, just before its sync. $null when it may sync: its marker was
+    # then written or refreshed (Write-FolderMarker never changes an id) and MarkerWritten set in -PairState.
+    # Else @{ Kind; Message } of the issue it is skipped with (Test-FolderIdReadOnly), and nothing was written.
+    # -AllFolders: every configured folder, paused or not (a duplicate Id is checked against all of them).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Folder, [Parameter(Mandatory)][hashtable]$PairState,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AllFolders, [Parameter(Mandatory)][datetime]$Now
+    )
+    $problem = Test-FolderIdReadOnly -Folder $Folder -PairState $PairState -AllFolders $AllFolders
+    if ($null -ne $problem) { return $problem }
     $null = Write-FolderMarker -Folder $Folder -Now $Now
     $PairState['MarkerWritten'] = $true
     $null
@@ -436,18 +452,33 @@ function Invoke-MirrorRun {
         if ($partial) {
             $folders = @($folders | Where-Object { $k = [string]$_.StateKey; @($only | Where-Object { $_ -ieq $k }).Count -gt 0 })
         }
-        # Reconcile first (Invoke-RunReconcile), over the regions of this run that can sync (the loop below reports
-        # the others): every directory gets its ID file, folders moved on the PC are moved in PikPak too (server
-        # side, before any bisync), and the regions it could not settle are skipped this run (Skips). A region a
-        # move touched gets ResyncPending in its state right away (kept until a bisync of it succeeds, so a skip or
-        # a budget stop cannot lose it). After a region's bisync succeeds its directories go into the ID index.
+        # Reconcile first (Invoke-RunReconcile): every directory gets its ID file, folders moved on the PC are moved
+        # in PikPak too (server side, before any bisync), and the regions it could not settle are skipped this run
+        # (Skips). It lists every region with a place whose PC folder is there and passes the read-only ID check
+        # (Test-FolderIdReadOnly, before anything is written: a folder that fails it is reported by the loop below
+        # with that issue), paused and (in a run of some folders) unselected ones too, so a folder moved into one of
+        # them is seen; only the selected regions that are not paused sync, and a move into a region that does not
+        # sync is held back with its source region. A region a move touched gets ResyncPending in its state right
+        # away (kept until a bisync of it succeeds, so a skip or a budget stop cannot lose it). After a region's
+        # bisync succeeds its directories go into the ID index.
         $index = Get-IdIndex -Config $Config
         $searched = Get-IdSearched -Config $Config
-        $toReconcile = @($folders | Where-Object {
-                -not $_.Paused -and [string]::IsNullOrEmpty([string]$_.CryptError) -and [string]::IsNullOrEmpty([string]$_.PlaceError) -and
-                (Test-Path -LiteralPath $_.Local -PathType Container)
-            })
-        $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile -AllRegions $regions -Index $index -Searched $searched -Context $ctx
+        $idProblems = @{}
+        $toReconcile = New-Object System.Collections.Generic.List[object]
+        foreach ($rg in $regions) {
+            if (-not [string]::IsNullOrEmpty([string]$rg.CryptError) -or -not [string]::IsNullOrEmpty([string]$rg.PlaceError)) { continue }
+            if (-not (Test-Path -LiteralPath $rg.Local -PathType Container)) { continue }
+            if (-not [string]::IsNullOrEmpty([string]$rg.Id)) {
+                $rps = $state.Pairs[[string]$rg.StateKey]
+                if ($null -eq $rps) { $rps = @{} }
+                $idp = Test-FolderIdReadOnly -Folder $rg -PairState $rps -AllFolders $all
+                if ($null -ne $idp) { $idProblems[[string]$rg.StateKey] = $idp; continue }
+            }
+            $toReconcile.Add($rg)
+        }
+        $selected = $null
+        if ($partial) { $selected = [string[]]@($folders | ForEach-Object { [string]$_.StateKey }) }
+        $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile.ToArray() -AllRegions $regions -Index $index -Searched $searched -Context $ctx -Selected $selected
         foreach ($fk in @($rec.Forced)) {
             $fps = $state.Pairs[[string]$fk]
             # (No state entry: never synced, so it resyncs anyway.)
@@ -494,6 +525,16 @@ function Invoke-MirrorRun {
                 & $notify $key 'folder-missing' $msg
                 $skipped.Add($key)
                 & $addIssue $name 'folder-missing' $msg $null $isPrivate
+                continue
+            }
+            # The folder at its path is not (or may not be) the one that was set up (Test-FolderIdReadOnly, checked
+            # before the reconcile pass, which therefore left it alone): nothing is synced or deleted on either side.
+            if ($idProblems.ContainsKey($key)) {
+                $null = $attempted.Add($key)
+                $problem = $idProblems[$key]
+                & $notify $key $problem.Kind $problem.Message
+                $errors.Add($problem.Message)
+                & $addIssue $name $problem.Kind $problem.Message $null $isPrivate
                 continue
             }
             # The reconcile pass could not settle it (a listing, ID, search or move problem): no bisync this run, its
