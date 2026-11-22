@@ -54,20 +54,29 @@ function Read-FolderMarker {
     $m
 }
 
+function Get-MarkerLastPath {
+    # The lastPath a folder's marker holds: its local path, or $null for a folder inside an encrypted folder
+    # (InEncrypted, New-SyncFolder): its marker syncs to PikPak and the path would name the encrypted folder in plain text.
+    param([Parameter(Mandatory)]$Folder)
+    if ([bool]$Folder.InEncrypted) { return $null }
+    [string]$Folder.Local
+}
+
 function ConvertTo-MarkerText {
     param([Parameter(Mandatory)]$Folder, [Parameter(Mandatory)][datetime]$Now)
     $kind = 'synced'
     if ([string]$Folder.Kind -eq 'private') { $kind = 'encrypted' }
     $o = [ordered]@{
-        app      = 'pikpak-mirror'
-        version  = 1
-        id       = [string]$Folder.Id
-        kind     = $kind
-        name     = [string]$Folder.Name
-        pikpak   = [string]$Folder.RemotePath
-        lastPath = [string]$Folder.Local
-        updated  = $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        app     = 'pikpak-mirror'
+        version = 1
+        id      = [string]$Folder.Id
+        kind    = $kind
+        name    = [string]$Folder.Name
+        pikpak  = [string]$Folder.RemotePath
     }
+    $last = Get-MarkerLastPath -Folder $Folder
+    if ($null -ne $last) { $o['lastPath'] = $last }
+    $o['updated'] = $Now.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     $o | ConvertTo-Json
 }
 
@@ -91,7 +100,7 @@ function Write-FolderMarker {
         }
         if ($existing.FileKind -eq $kind -and $existing.Id -eq [string]$Folder.Id -and $existing.Kind -eq $markerKind -and
             $existing.Name -eq [string]$Folder.Name -and $existing.PikPak -eq [string]$Folder.RemotePath -and
-            $existing.LastPath -eq [string]$Folder.Local) {
+            [string]$existing.LastPath -eq [string](Get-MarkerLastPath -Folder $Folder)) {
             [IO.File]::SetAttributes($file, ([IO.File]::GetAttributes($file) -bor [IO.FileAttributes]::Hidden))
             return $false
         }

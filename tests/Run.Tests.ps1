@@ -1674,6 +1674,23 @@ Describe 'Invoke-MirrorRun' {
             Get-ArgValue $b[0] '--exclude-if-present' | Should -BeExactly '.pikpak-encrypted.json'
         }
 
+        It 'writes the ID file of a synced folder inside an encrypted folder without lastPath' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $script:id1 })
+            $q = Join-Path $root 'Q'
+            $inner = Join-Path $q 'R'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $q; Name = 'Q' })
+            $cfg.Pairs = @($cfg.Pairs) + @(@{ Name = 'R'; Local = $inner; Remote = (Get-PlainPlace -Path $inner); Priority = 2; Id = $script:id2 })
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($r.Ran) | Should -Contain 'R'
+            $text = [IO.File]::ReadAllText((Join-Path $inner '.pikpak-sync.json'))
+            ($text | ConvertFrom-Json).PSObject.Properties.Name | Should -Not -Contain 'lastPath'
+            # a top-level synced folder keeps it
+            (Read-FolderMarker -Path $cfg.Pairs[0].Local).LastPath | Should -Be $cfg.Pairs[0].Local
+        }
+
         It 'leaves a folder without Id as before' {
             $cfg = New-TestConfig -Root (New-TestRoot)
             Set-Confirmed $cfg

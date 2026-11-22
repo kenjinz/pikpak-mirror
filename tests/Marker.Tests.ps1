@@ -138,6 +138,27 @@ Describe 'Folder markers' {
         (Read-FolderMarker -Path $dir).Updated | Should -Be '2026-11-25'
     }
 
+    It 'leaves lastPath out for a folder inside an encrypted folder (InEncrypted), and still sees it as matching' {
+        # its readable ID file syncs to PikPak: a lastPath would name the encrypted folder in plain text
+        $dir = Join-Path $TestDrive 'inenc'
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $f = New-TestFolder -Local $dir
+        $f.InEncrypted = $true
+        $text = ConvertTo-MarkerText -Folder $f -Now $script:now
+        ($text | ConvertFrom-Json).PSObject.Properties.Name | Should -Not -Contain 'lastPath'
+        Write-FolderMarker -Folder $f -Now $script:now | Should -BeTrue
+        $m = Read-FolderMarker -Path $dir
+        $m.LastPath | Should -BeNullOrEmpty
+        $m.Id | Should -Be $f.Id
+        Write-FolderMarker -Folder $f -Now $script:now.AddDays(1) | Should -BeFalse
+        # a marker written before (with lastPath) is rewritten without it
+        $g = New-TestFolder -Local $dir -Id $f.Id
+        Write-FolderMarker -Folder $g -Now $script:now | Should -BeTrue
+        (Read-FolderMarker -Path $dir).LastPath | Should -Be $dir
+        Write-FolderMarker -Folder $f -Now $script:now | Should -BeTrue
+        (Read-FolderMarker -Path $dir).LastPath | Should -BeNullOrEmpty
+    }
+
     It 'M6: Write-FolderMarker writes through a temp file and leaves none behind' {
         $dir = Join-Path $TestDrive 'atomic'
         New-Item -ItemType Directory -Path $dir | Out-Null

@@ -183,6 +183,17 @@ Describe 'Tree places and regions' {
         ($p.Excludes | ForEach-Object { '{0}={1}' -f $_.PcRel, $_.Encrypted }) -join ';' | Should -Be 'E=True;Q=False'
         (($r | Where-Object Name -eq 'E').Excludes | ForEach-Object PcRel) -join ';' | Should -Be 'B'
     }
+    It 'flags a folder inside an encrypted folder (InEncrypted), not one whose own folder is encrypted' {
+        $c = $cfg.Clone()
+        $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'N2'; Path = 'D:\Parent\E\N2' })
+        $f = @(Get-SyncFolders -Config $c)
+        ($f | Where-Object Name -eq 'B').InEncrypted | Should -BeTrue
+        ($f | Where-Object Name -eq 'N2').InEncrypted | Should -BeTrue
+        ($f | Where-Object Name -eq 'P').InEncrypted | Should -BeFalse
+        ($f | Where-Object Name -eq 'E').InEncrypted | Should -BeFalse
+        ($f | Where-Object Name -eq 'T').InEncrypted | Should -BeFalse
+        (@(Get-SyncRegions -Config $c) | Where-Object Name -eq 'B').InEncrypted | Should -BeTrue
+    }
     It 'a same-kind nested folder is not its own region' {
         $c = $cfg.Clone(); $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1 })
         @(Get-SyncRegions -Config $c | Where-Object Name -eq 'N').Count | Should -Be 0

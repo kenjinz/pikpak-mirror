@@ -36,7 +36,7 @@ function New-SyncFolder {
     # Depth (number of enclosing entries), TopPriority (Priority of the top-most enclosing entry, itself when
     # top-level; 0 for an encrypted one), CryptError ($null or a crypt-names-failed message), PlaceError ($null or a
     # place-invalid message: the folder has no place at all, an encrypted folder at a drive root; RemotePath is
-    # $null then). An encrypted
+    # $null then), InEncrypted ([bool]: a folder above it in its place is encrypted). An encrypted
     # folder's state key and holding folder carry a 'private' prefix, so a synced folder and an encrypted folder
     # of the same Name never share anything.
     # Takes a Get-TreeEntries item (-TreeEntry), or a config entry (-Pair / -Private) whose tree entry is looked
@@ -87,10 +87,16 @@ function New-SyncFolder {
         else { throw }
     }
 
+    # Inside an encrypted folder: a segment of its place above its own folder is encrypted (its ID file then names no
+    # local path, see Get-MarkerLastPath).
+    $segs = @(Get-TreePlaceSegments -Entries $Entries -Path $TreeEntry.Local)
+    $inEncrypted = @($segs | Select-Object -First ([Math]::Max(0, $segs.Count - 1)) | Where-Object { $_.Encrypted }).Count -gt 0
+
     $f = @{
         Kind = $TreeEntry.Kind; Name = [string]$e['Name']; RemotePath = $place; Id = $id
         Paused = [bool]$TreeEntry.Paused; Stopped = [bool]$TreeEntry.Stopped
         Depth = $depth; TopPriority = $topPriority; CryptError = $cryptError; PlaceError = $placeError
+        InEncrypted = $inEncrypted
     }
     if ($TreeEntry.Kind -eq 'private') {
         $f.Local = [string]$e['Path']
