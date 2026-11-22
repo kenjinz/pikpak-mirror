@@ -112,6 +112,13 @@ Describe 'ConfigWriter' {
         (New-MirrorPair -Path 'F:\MUSIC' -Config $cfg).Name | Should -Be 'MUSIC (3)'
     }
 
+    It 'New-MirrorPair gives the folder''s plain place as Remote under Layout tree' {
+        $cfg = @{ Layout = 'tree'; Pairs = @() }
+        $p = Join-Path $env:USERPROFILE 'Pictures'
+        (New-MirrorPair -Path $p -Config $cfg).Remote | Should -BeExactly (Get-PlainPlace -Path $p)
+        (New-MirrorPair -Path 'D:\Holiday Photos' -Config $cfg).Remote | Should -BeExactly 'D/Holiday Photos'
+    }
+
     It 'writes RunBudgetGB as DailyBudgetGB and never writes RunBudgetGB' {
         $raw = Get-RawMirrorConfig -Path $script:Shipped
         $raw.Remove('DailyBudgetGB'); $raw['RunBudgetGB'] = 4

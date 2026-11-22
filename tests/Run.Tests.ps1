@@ -34,7 +34,7 @@ BeforeAll {
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
             StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
-            PrivatePaths = @($PrivatePaths); Pairs = $pairList
+            PrivatePaths = @($PrivatePaths); Pairs = $pairList; Layout = 'tree'
         }
     }
 
@@ -245,7 +245,7 @@ Describe 'Invoke-MirrorRun' {
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 1
         $b[0][2] | Should -Be (Get-TestPlace $cfg 'private:Secret')
-        @($script:calls | Where-Object { $_[0] -eq 'delete' }).Count | Should -Be 3
+        @($script:calls | Where-Object { $_[0] -eq 'delete' }).Count | Should -Be 2
     }
 
     It 'passes the remaining run budget to later commands' {
@@ -363,6 +363,7 @@ Describe 'Invoke-MirrorRun' {
         $moved = Join-Path (Split-Path -Path $cfg.Pairs[0].Local -Parent) 'Moved'
         New-Item -ItemType Directory -Path $moved -Force | Out-Null
         $cfg.Pairs[0].Local = $moved
+        $cfg.Pairs[0].Remote = Get-PlainPlace -Path $moved   # Layout 'tree': the Remote follows the path
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(1) | Out-Null
         @($script:toasts | Where-Object { $_ -match 'mapping changed' }).Count | Should -Be 2
     }
@@ -763,7 +764,7 @@ Describe 'Invoke-MirrorRun' {
         $order | Should -Be @(@('private:EncOld', 'PairOld', 'private:EncNew', 'PairNew') | ForEach-Object { Get-TestPlace $cfg $_ })
     }
 
-    It 'prunes all three holding areas' {
+    It 'prunes both holding areas (PikPak and local; encrypted folders have no PikPak holding)' {
         $root = New-TestRoot
         $secret = Join-Path $root 'secret'
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
@@ -771,7 +772,7 @@ Describe 'Invoke-MirrorRun' {
         Set-Confirmed $cfg
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $d = @($script:calls | Where-Object { $_[0] -eq 'delete' })
-        $d.Count | Should -Be 3
+        $d.Count | Should -Be 2
         foreach ($c in $d) {
             $c | Should -Not -Contain '--min-age'
             $ex = Get-ArgValue $c '--exclude'
@@ -781,7 +782,7 @@ Describe 'Invoke-MirrorRun' {
         $targets = @($d | ForEach-Object { $_[1] })
         $targets | Should -Contain 'pikpak:PC-Holding'
         $targets | Should -Contain $cfg.LocalHolding
-        $targets | Should -Contain 'private:_holding'
+        $targets | Should -Not -Contain 'private:_holding'
     }
 
     It 'F5: prunes once a day: not at the second run of the same day, again the next day' {
@@ -1203,12 +1204,12 @@ Describe 'Invoke-MirrorRun' {
         $root = New-TestRoot
         $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Inner'; Priority = 2 })
         Set-Confirmed $cfg
-        $items = @(Get-SyncFolders -Config $cfg)
+        $items = @(Get-SyncRegions -Config $cfg)
         $inner = @($items | Where-Object { $_.Name -eq 'Inner' })[0]
         $inner.RemotePath = $null
         $inner.CryptError = 'crypt-names-failed: rclone cryptdecode exited with code 1'
         $script:fakeFolders = $items
-        Mock Get-SyncFolders { $script:fakeFolders }
+        Mock Get-SyncRegions { $script:fakeFolders }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         @($b | Where-Object { [string]::IsNullOrEmpty($_[2]) }).Count | Should -Be 0
@@ -1225,12 +1226,12 @@ Describe 'Invoke-MirrorRun' {
         $root = New-TestRoot
         $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Inner'; Priority = 2 })
         Set-Confirmed $cfg
-        $items = @(Get-SyncFolders -Config $cfg)
+        $items = @(Get-SyncRegions -Config $cfg)
         $inner = @($items | Where-Object { $_.Name -eq 'Inner' })[0]
         $inner.RemotePath = $null
         $inner.PlaceError = "place-invalid: encrypted folder 'D:\' is a drive root and has no parent folder to place it in."
         $script:fakeFolders = $items
-        Mock Get-SyncFolders { $script:fakeFolders }
+        Mock Get-SyncRegions { $script:fakeFolders }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         @($b | Where-Object { [string]::IsNullOrEmpty($_[2]) }).Count | Should -Be 0
@@ -1677,6 +1678,99 @@ Describe 'Invoke-MirrorRun' {
             Read-FolderMarker -Path $cfg.Pairs[0].Local | Should -BeNullOrEmpty
             $script:catCalls.Count | Should -Be 0
             (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].ContainsKey('MarkerWritten') | Should -BeFalse
+        }
+    }
+
+    Context 'regions and the layout gate' {
+        BeforeEach {
+            $script:TreeCryptCache = $null
+            # cryptdecode --reverse: every name after '--' gets 'enc-<name>' unless $script:cryptFail is set.
+            $script:cryptFail = $false
+            $script:catResponder = {
+                param($a)
+                if ($a[0] -ne 'cryptdecode') { return $null }
+                if ($script:cryptFail) { return @{ ExitCode = 1; Output = [string[]]@() } }
+                $i = [array]::IndexOf($a, '--')
+                $out = @($a | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" })
+                @{ ExitCode = 0; Output = [string[]]$out }
+            }
+        }
+        AfterEach { $script:TreeCryptCache = $null }
+
+        It 'does not bisync at all without Layout tree, and reports layout-migration-needed without failing' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $cfg.Remove('Layout')
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be 0
+            $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
+            $issue = @($i.Issues | Where-Object { $_.Kind -eq 'layout-migration-needed' })
+            $issue.Count | Should -Be 1
+            $issue[0].Message | Should -BeExactly 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
+            $i.Result | Should -Not -Be 'failed'
+            @($r.Errors).Count | Should -Be 0
+            @($script:toasts | Where-Object { $_ -eq 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.' }).Count | Should -Be 1
+            # notified once: a second run the same day does not toast again
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @($script:toasts | Where-Object { $_ -like 'PikPak needs to be reorganised*' }).Count | Should -Be 1
+        }
+
+        It 'syncs a plain folder and the encrypted folder inside it as two regions, excluded on both sides' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root
+            $e = Join-Path $cfg.Pairs[0].Local 'E'
+            New-Item -ItemType Directory -Path $e -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $e; Name = 'E' })
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+            $b.Count | Should -Be 2
+            $alpha = @($b | Where-Object { $_[1] -eq $cfg.Pairs[0].Local })
+            $alpha.Count | Should -Be 1
+            $rules = [IO.File]::ReadAllLines((Get-ArgValue $alpha[0] '--filters-file'))
+            $rules | Should -Contain '- /E/**'
+            $rules | Should -Contain '- /enc-E/**'
+            @($b | Where-Object { $_[1] -eq $e }).Count | Should -Be 1
+            @($r.Ran | Sort-Object) | Should -Be @('Alpha', 'private:E')
+        }
+
+        It 'skips a region whose encrypted names fail (crypt-names-failed) and still syncs an unrelated pair' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $e = Join-Path $cfg.Pairs[0].Local 'E'
+            New-Item -ItemType Directory -Path $e -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $e; Name = 'E' })
+            Set-Confirmed $cfg
+            $script:cryptFail = $true
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+            @($b | ForEach-Object { $_[1] }) | Should -Not -Contain $cfg.Pairs[0].Local
+            @($b | ForEach-Object { $_[1] }) | Should -Contain $cfg.Pairs[1].Local
+            $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
+            $issue = @($i.Issues | Where-Object { $_.Kind -eq 'crypt-names-failed' -and $_.Pair -eq 'Alpha' })
+            $issue.Count | Should -Be 1
+            $issue[0].Message | Should -BeLike 'crypt-names-failed:*'
+        }
+
+        It 'prunes no private: target, even with encrypted folders' {
+            $root = New-TestRoot
+            $secret = Join-Path $root 'secret'
+            New-Item -ItemType Directory -Path $secret -Force | Out-Null
+            $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $targets = @($script:calls | Where-Object { $_[0] -eq 'delete' } | ForEach-Object { [string]$_[1] })
+            $targets.Count | Should -Be 2
+            @($targets | Where-Object { $_.StartsWith('private:') }).Count | Should -Be 0
+        }
+
+        It 'iterates Get-SyncRegions, not every entry: a stopped folder is not synced' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $cfg.Pairs[1].Stopped = $true
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { $_[1] }) | Should -Be @($cfg.Pairs[0].Local)
+            @($r.Ran) | Should -Be @('Alpha')
         }
     }
 }

@@ -25,7 +25,8 @@ BeforeAll {
             New-Item -ItemType Directory -Path $local -Force | Out-Null
             $prio = 1
             if ($p.ContainsKey('Priority')) { $prio = $p.Priority }
-            $pairList += @{ Name = $p.Name; Local = $local; Remote = $p.Remote; Priority = $prio }
+            # Layout 'tree': the Remote is the folder's place (derived from Local); the given Remote is not used.
+            $pairList += @{ Name = $p.Name; Local = $local; Remote = (Get-PlainPlace -Path $local); Priority = $prio }
         }
         $privList = @()
         foreach ($v in $PrivatePaths) {
@@ -39,7 +40,7 @@ BeforeAll {
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
             StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
-            PrivatePaths = $privList; Pairs = $pairList
+            PrivatePaths = $privList; Pairs = $pairList; Layout = 'tree'
         }
     }
 
@@ -650,7 +651,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
         (Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now).Changed | Should -BeTrue
         # the new pair gets a fresh remote; keep the test on the same plain remote as before
-        Mock New-MirrorPair { @{ Name = 'Docs'; Local = (ConvertTo-MirrorPath $Path); Remote = 'D/Docs'; Priority = 3 } }
+        Mock New-MirrorPair { @{ Name = 'Docs'; Local = (ConvertTo-MirrorPath $Path); Remote = (Get-PlainPlace -Path $Path); Priority = 3 } }
         $script:calls.Clear()
         # (back without deleting the encrypted old copy: deleting a crypt place waits for Part 4)
         $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -Now $script:Now

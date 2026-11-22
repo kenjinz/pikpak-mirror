@@ -163,8 +163,10 @@ function Get-FolderFilterPath {
 function Update-FolderFilterFile {
     # Writes the folder's rclone filter rules (UTF-8, no BOM) to Get-FolderFilterPath: the excludes of its region
     # (New-RegionFilterRules, both kinds), then the global rules. The folder's region is the folder itself when it
-    # has an Excludes key (a Get-SyncRegions item); else the Get-SyncRegions item with the same StateKey, and a
-    # folder that is no region root has no excludes. Returns Path, Hash and Excludes (the exclude rule lines only).
+    # has an Excludes key (a Get-SyncRegions item: what Invoke-MirrorRun passes); else (callers outside the run
+    # that hold a Get-SyncFolders / New-SyncFolder item, e.g. to predict a filter hash) the Get-SyncRegions item
+    # with the same StateKey, and a folder that is no region root has no excludes. Returns Path, Hash and Excludes
+    # (the exclude rule lines only).
     # Throws 'crypt-names-failed: ...' (New-RegionFilterRules) and then writes nothing when the region's rules
     # cannot be complete.
     [CmdletBinding()]
@@ -389,21 +391,33 @@ function Invoke-MirrorRun {
         $ctx = @{ StateDir = $Config.StateDir; Now = $Now; LogCounter = 0 }
         $stopped = $false
 
-        # 5. One bisync loop over every folder (Get-SyncFolders). Order: seeded encrypted folders (config order),
-        #    seeded pairs (Priority, Name), then the folders that are not seeded yet (a first upload, or one cut
-        #    off by the budget): encrypted ones (config order), then pairs (Priority, Name). A long seed so never
-        #    holds back a folder that is already in sync. An encrypted folder is a synced folder whose PikPak side
+        # Layout gate: a config without Layout 'tree' is still on the older flat PikPak layout; syncing it with tree
+        # places would upload everything again. Nothing is synced until the app has reorganised PikPak. Not a
+        # failure (like a missing folder): the run result stays as it would be, the issue is shown and notified.
+        if ([string]$Config['Layout'] -cne 'tree') {
+            $msg = 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
+            & $notify 'global' 'layout-migration-needed' $msg
+            $skipped.Add('layout')
+            & $addIssue $null 'layout-migration-needed' $msg $null
+            return (& $result)
+        }
+        $null = $passedGlobal.Add('layout-migration-needed')
+
+        # 5. One bisync loop over the sync regions (Get-SyncRegions: region roots only, each with its excludes;
+        #    stopped entries and same-kind nested entries are part of an enclosing region, never synced alone).
+        #    Order: the seeded regions, then the ones not seeded yet (a first upload, or one cut off by the
+        #    budget), each in Get-SyncRegions order (TopPriority, top-level name, depth). A long seed so never
+        #    holds back a region that is already in sync. An encrypted region is a synced folder whose PikPak side
         #    is the crypt remote: same flags, sentinel, resync, safety stops and state, under its own StateKey.
+        # -AllFolders of the ID check: every configured entry (a duplicate Id is checked against all of them).
         $all = @(Get-SyncFolders -Config $Config)
+        $regions = @(Get-SyncRegions -Config $Config)
         $isSeeded = {
             param($f)
             $e = $state.Pairs[$f.StateKey]
             ($null -ne $e) -and [bool]$e['Seeded']
         }
-        $priv = @($all | Where-Object { $_.Kind -eq 'private' })
-        $pairsSorted = @($all | Where-Object { $_.Kind -eq 'pair' })
-        $folders = @(@($priv | Where-Object { & $isSeeded $_ }) + @($pairsSorted | Where-Object { & $isSeeded $_ }) +
-            @($priv | Where-Object { -not (& $isSeeded $_) }) + @($pairsSorted | Where-Object { -not (& $isSeeded $_) }))
+        $folders = @(@($regions | Where-Object { & $isSeeded $_ }) + @($regions | Where-Object { -not (& $isSeeded $_) }))
         if ($partial) {
             $folders = @($folders | Where-Object { $k = [string]$_.StateKey; @($only | Where-Object { $_ -ieq $k }).Count -gt 0 })
         }
@@ -624,15 +638,12 @@ function Invoke-MirrorRun {
 
         # 6. Prune holding areas (exit 3 = directory not found yet, which is fine), then old logs: at most once a
         #    day (State.LastPruneDay), and again at the next run when a prune failed.
-        #    Without private folders there may be no private remote at all (rclone would fail on every run).
+        #    Encrypted regions have no PikPak holding (no --backup-dir2), so there is no encrypted holding to prune.
         if (-not $partial -and $state.LastPruneDay -ne (Get-DayKey -Now $Now)) {
             $targets = @(
                 (Join-RemotePath $Config.Remote @($Config.HoldingRoot)),
                 $Config.LocalHolding
             )
-            if (@(@($Config['PrivatePaths']) | Where-Object { $_ }).Count -gt 0) {
-                $targets += (Join-RemotePath $Config.PrivateRemote @('_holding'))
-            }
             $n = 0
             $pruneFailed = $false
             foreach ($target in $targets) {
@@ -720,7 +731,7 @@ function Invoke-MirrorRun {
                 $res = 'ok'
                 if ($monthPaused) { $res = 'month-paused' }
                 elseif ($dayPaused) { $res = 'day-paused' }
-                elseif (@($issues | Where-Object { $_.Kind -ne 'folder-missing' }).Count -gt 0) { $res = 'failed' }
+                elseif (@($issues | Where-Object { $_.Kind -ne 'folder-missing' -and $_.Kind -ne 'layout-migration-needed' }).Count -gt 0) { $res = 'failed' }
                 elseif ($skipped.Contains('budget')) { $res = 'budget-stopped' }
                 $state.LastRunInfo = @{ Started = $Now.ToString('o'); Finished = (Get-Date).ToString('o'); Result = $res; Issues = $issues.ToArray() }
                 Save-MirrorState -StateDir $Config.StateDir -State $state

@@ -113,6 +113,8 @@ function New-MirrorPair {
     elseif ((ConvertTo-PrefixKey $local).StartsWith((ConvertTo-PrefixKey $usersRoot)) -and $local.Length -gt $usersRoot.Length) {
         $remote = 'C-Users/' + $local.Substring($usersRoot.Length).Trim('\').Replace('\', '/')
     }
+    # Layout 'tree': a folder's place in PikPak follows its path (Test-MirrorConfig requires exactly that).
+    if ([string]$Config['Layout'] -ceq 'tree') { $remote = Get-PlainPlace -Path $local }
 
     $taken = @{}
     foreach ($p in @(@($Config['Pairs']) | Where-Object { $_ })) { $taken[([string]$p.Name).Trim().ToLowerInvariant()] = $true }
