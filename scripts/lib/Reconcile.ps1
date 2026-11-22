@@ -592,3 +592,179 @@ function Find-RemoteDirectoryIds {
     }
     $found
 }
+
+function Move-ReconcilePlace {
+    # Internal: where a PC path + flags sits once the folder at $FromPath/$FromFlags is at $ToPath/$ToFlags, as
+    # @{ Path; Flags }; $null when the path is neither $FromPath nor under it (prefix keys, case-insensitive).
+    param([string]$Path, [string]$Flags, [string]$FromPath, [string]$FromFlags, [string]$ToPath, [string]$ToFlags)
+    $key = ConvertTo-PrefixKey $Path
+    $fromKey = ConvertTo-PrefixKey $FromPath
+    if (-not $key.StartsWith($fromKey, [StringComparison]::Ordinal)) { return $null }
+    $tail = $Path.TrimEnd('\').Substring($FromPath.TrimEnd('\').Length).TrimStart('\')
+    $newPath = $ToPath.TrimEnd('\')
+    if ($tail -ne '') { $newPath = $newPath + '\' + $tail }
+    elseif ($newPath -match '\A[A-Za-z]:\z') { $newPath += '\' }
+    $tailFlags = ''
+    if ($Flags.Length -gt $FromFlags.Length) { $tailFlags = $Flags.Substring($FromFlags.Length) }
+    @{ Path = $newPath; Flags = ($ToFlags + $tailFlags) }
+}
+
+function Move-ReconcileIndexPlaces {
+    # Internal: rewrites every index entry at $FromPath or under it to the same place under $ToPath (flags too);
+    # with -Remove the entries are deleted instead. Entries are replaced, never changed in place.
+    param([hashtable]$Index, [string]$FromPath, [string]$FromFlags, [string]$ToPath, [string]$ToFlags, [switch]$Remove)
+    foreach ($id in @($Index.Keys)) {
+        $e = $Index[$id]
+        $n = Move-ReconcilePlace -Path ([string]$e.Path) -Flags ([string]$e.Flags) -FromPath $FromPath -FromFlags $FromFlags -ToPath $ToPath -ToFlags $ToFlags
+        if ($null -eq $n) { continue }
+        if ($Remove) { $Index.Remove($id); continue }
+        $Index[$id] = @{ Path = $n.Path; Flags = $n.Flags; Kind = [string]$e.Kind }
+    }
+}
+
+function Invoke-ReconcileMoves {
+    # Executes a Get-ReconcilePlan's moves on PikPak, strictly in plan order, with server-side `rclone moveto` on the
+    # plain remote (encrypted segments are moved by their encrypted names; the crypt remote is never used). Every
+    # rclone call is logged to -LogFile. -Index is updated in place.
+    # Per move (From/To = ConvertTo-RawPlace of the move's From*/To*):
+    #   1. `lsf <From> --max-depth 1` exit 3 (source missing): Dropped; the index entry and the entries under its
+    #      place are removed. The plan goes on.
+    #   2. `lsf <To> --max-depth 1` exit 0: when the place (or a folder holding it) is the From of a LATER move, that
+    #      folder is first parked at '<its place>.pikpak-move-<8 hex>' (the later moves and the index entries under
+    #      it follow it there), so swaps and chains converge in one run; otherwise Failed 'folder-identity-mismatch'.
+    #   3. `moveto <From> <To>` (CaseOnly: via '<To>.pikpak-move-<8 hex>', with the target checked once the source
+    #      has left; a different folder found there sends the source back and fails 'folder-identity-mismatch').
+    #      A failure is 'move-failed' (any parked folder is moved back first).
+    #   4. On success the index entries at FromPath or under it are rewritten to ToPath (and ToFlags).
+    # The first Failed move stops the run: the moves after it are returned as Deferred (their From may be stale).
+    # A temporary place is the raw place of the PC path '<path>.pikpak-move-<hex>' with the same flags, so an index
+    # entry left there (a move back that failed) still names where the folder is.
+    # Returns @{ Moved = @(<move>); Failed = @(@{ Move; Kind; Message }); Dropped = @(<move>); Deferred = @(<move>) }.
+    # The moves returned are copies; the plan given is not changed.
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$Plan,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [Parameter(Mandatory)][string]$LogFile
+    )
+    $moves = @(
+        foreach ($p in @($Plan.Moves)) {
+            if ($null -eq $p) { continue }
+            @{
+                Id = [string]$p.Id; FromPath = [string]$p.FromPath; FromFlags = [string]$p.FromFlags
+                ToPath = [string]$p.ToPath; ToFlags = [string]$p.ToFlags; CaseOnly = [bool]$p.CaseOnly
+            }
+        }
+    )
+    $moved = New-Object System.Collections.Generic.List[object]
+    $failed = New-Object System.Collections.Generic.List[object]
+    $dropped = New-Object System.Collections.Generic.List[object]
+    $deferred = New-Object System.Collections.Generic.List[object]
+    $logArgs = @('--log-level', 'INFO', '--log-file', $LogFile)
+    $mismatch = 'PikPak already has a folder at {0}; it was not replaced. Open PikPak Sync to sort it out.'
+    $moveFail = 'PikPak could not move {0} to {1}. See the log: {2}'
+
+    for ($k = 0; $k -lt $moves.Count; $k++) {
+        $m = $moves[$k]
+        $fail = $null
+        $park = $null
+        try {
+            $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags
+            $to = ConvertTo-RawPlace -Config $Config -Path $m.ToPath -Flags $m.ToFlags
+            $s = Invoke-RcloneOutput -Arguments (@('lsf', $from, '--max-depth', '1') + $logArgs)
+            if ([int]$s.ExitCode -eq 3) {
+                Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $m.FromPath -ToFlags $m.FromFlags -Remove
+                if ($Index.ContainsKey($m.Id)) { $Index.Remove($m.Id) }
+                $dropped.Add($m)
+                continue
+            }
+            if ([int]$s.ExitCode -ne 0) { throw ('rclone lsf exit code {0} for {1}' -f $s.ExitCode, $from) }
+            $hex = [guid]::NewGuid().ToString('N').Substring(0, 8)
+
+            if ($m.CaseOnly) {
+                $tempPath = $m.ToPath.TrimEnd('\') + '.pikpak-move-' + $hex
+                $temp = ConvertTo-RawPlace -Config $Config -Path $tempPath -Flags $m.ToFlags
+                $r = Invoke-RcloneOutput -Arguments (@('moveto', $from, $temp) + $logArgs)
+                if ([int]$r.ExitCode -ne 0) { throw ('rclone moveto exit code {0}' -f $r.ExitCode) }
+                $t = Invoke-RcloneOutput -Arguments (@('lsf', $to, '--max-depth', '1') + $logArgs)
+                $r2 = $null
+                if ([int]$t.ExitCode -eq 3) { $r2 = Invoke-RcloneOutput -Arguments (@('moveto', $temp, $to) + $logArgs) }
+                if ($null -eq $r2 -or [int]$r2.ExitCode -ne 0) {
+                    # Send the source back; when that fails too, the index follows it to the temporary place.
+                    $b = Invoke-RcloneOutput -Arguments (@('moveto', $temp, $from) + $logArgs)
+                    if ([int]$b.ExitCode -ne 0) {
+                        Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $tempPath -ToFlags $m.ToFlags
+                    }
+                    if ([int]$t.ExitCode -eq 0) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
+                    elseif ($null -eq $r2) { throw ('rclone lsf exit code {0} for {1}' -f $t.ExitCode, $to) }
+                    else { throw ('rclone moveto exit code {0}' -f $r2.ExitCode) }
+                }
+            }
+            else {
+                $t = Invoke-RcloneOutput -Arguments (@('lsf', $to, '--max-depth', '1') + $logArgs)
+                if ([int]$t.ExitCode -eq 0) {
+                    # Occupied: by a folder a later move takes away (the outermost such From)?
+                    $toKey = ConvertTo-PrefixKey $m.ToPath
+                    $occ = $null
+                    for ($j = $k + 1; $j -lt $moves.Count; $j++) {
+                        $c = $moves[$j]
+                        $cKey = ConvertTo-PrefixKey $c.FromPath
+                        if (-not $toKey.StartsWith($cKey, [StringComparison]::Ordinal)) { continue }
+                        if (-not $m.ToFlags.StartsWith($c.FromFlags, [StringComparison]::Ordinal)) { continue }
+                        if ($null -eq $occ -or $cKey.Length -lt (ConvertTo-PrefixKey $occ.FromPath).Length) { $occ = $c }
+                    }
+                    if ($null -eq $occ) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
+                    else {
+                        $park = @{ Path = $occ.FromPath; Flags = $occ.FromFlags; TempPath = ($occ.FromPath.TrimEnd('\') + '.pikpak-move-' + $hex) }
+                        $park.Raw = ConvertTo-RawPlace -Config $Config -Path $park.Path -Flags $park.Flags
+                        $park.TempRaw = ConvertTo-RawPlace -Config $Config -Path $park.TempPath -Flags $park.Flags
+                        $r = Invoke-RcloneOutput -Arguments (@('moveto', $park.Raw, $park.TempRaw) + $logArgs)
+                        if ([int]$r.ExitCode -ne 0) { $park = $null; throw ('rclone moveto exit code {0}' -f $r.ExitCode) }
+                        # The parked folder's index entries and the From of the moves still to run follow it.
+                        Move-ReconcileIndexPlaces -Index $Index -FromPath $park.Path -FromFlags $park.Flags -ToPath $park.TempPath -ToFlags $park.Flags
+                        for ($j = $k; $j -lt $moves.Count; $j++) {
+                            $n = Move-ReconcilePlace -Path $moves[$j].FromPath -Flags $moves[$j].FromFlags -FromPath $park.Path -FromFlags $park.Flags -ToPath $park.TempPath -ToFlags $park.Flags
+                            if ($null -ne $n) { $moves[$j].FromPath = $n.Path; $moves[$j].FromFlags = $n.Flags }
+                        }
+                        $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags
+                    }
+                }
+                elseif ([int]$t.ExitCode -ne 3) { throw ('rclone lsf exit code {0} for {1}' -f $t.ExitCode, $to) }
+                if ($null -eq $fail) {
+                    $r = Invoke-RcloneOutput -Arguments (@('moveto', $from, $to) + $logArgs)
+                    if ([int]$r.ExitCode -ne 0) { throw ('rclone moveto exit code {0}' -f $r.ExitCode) }
+                    $park = $null
+                }
+            }
+            if ($null -eq $fail) {
+                Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $m.ToPath -ToFlags $m.ToFlags
+                $moved.Add($m)
+                continue
+            }
+        }
+        catch {
+            $fail = @{ Kind = 'move-failed'; Message = ($moveFail -f $m.FromPath, $m.ToPath, $LogFile) }
+            try { Write-MirrorLog -Config $Config -Message ('reconcile: moving {0} to {1} failed: {2}' -f $m.FromPath, $m.ToPath, $_.Exception.Message) } catch { }
+        }
+
+        # Failed: move a parked folder back (and its entries and the later Froms with it), then stop.
+        if ($null -ne $park) {
+            $b = $null
+            try { $b = Invoke-RcloneOutput -Arguments (@('moveto', $park.TempRaw, $park.Raw) + $logArgs) } catch { $b = $null }
+            if ($null -ne $b -and [int]$b.ExitCode -eq 0) {
+                Move-ReconcileIndexPlaces -Index $Index -FromPath $park.TempPath -FromFlags $park.Flags -ToPath $park.Path -ToFlags $park.Flags
+                for ($j = $k; $j -lt $moves.Count; $j++) {
+                    $n = Move-ReconcilePlace -Path $moves[$j].FromPath -Flags $moves[$j].FromFlags -FromPath $park.TempPath -FromFlags $park.Flags -ToPath $park.Path -ToFlags $park.Flags
+                    if ($null -ne $n) { $moves[$j].FromPath = $n.Path; $moves[$j].FromFlags = $n.Flags }
+                }
+            }
+            else {
+                try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} stays parked at {1}' -f $park.Path, $park.TempPath) } catch { }
+            }
+        }
+        $failed.Add(@{ Move = $m; Kind = $fail.Kind; Message = $fail.Message })
+        for ($j = $k + 1; $j -lt $moves.Count; $j++) { $deferred.Add($moves[$j]) }
+        break
+    }
+    @{ Moved = $moved.ToArray(); Failed = $failed.ToArray(); Dropped = $dropped.ToArray(); Deferred = $deferred.ToArray() }
+}

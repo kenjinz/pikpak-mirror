@@ -996,3 +996,297 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         $r[$script:ids.Enc].Flags | Should -Be '01'
     }
 }
+
+Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+        function script:M([string]$Id, [string]$From, [string]$FromFlags, [string]$To, [string]$ToFlags, [bool]$CaseOnly = $false) {
+            @{ Id = $Id; FromPath = $From; FromFlags = $FromFlags; ToPath = $To; ToFlags = $ToFlags; CaseOnly = $CaseOnly }
+        }
+        function script:Idx([hashtable]$Map) {
+            $t = New-OrdinalTable
+            foreach ($k in $Map.Keys) { $t[$k] = $Map[$k] }
+            , $t
+        }
+        function script:E([string]$Path, [string]$Flags) { @{ Path = $Path; Flags = $Flags; Kind = 'pair' } }
+        # A fake PikPak: $script:Dirs is the set of raw directory places that exist (case-insensitive, as PikPak is).
+        # lsf answers 0 / 3 from it; moveto moves a place and everything under it. $script:FailMove decides
+        # (from, to) -> fail with exit 1. $script:Calls records every call.
+        function script:Set-Remote([string[]]$Dirs) {
+            $script:Dirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($d in $Dirs) { [void]$script:Dirs.Add($d) }
+            $script:Calls = New-Object System.Collections.Generic.List[object]
+            $script:FailMove = { param($f, $t) $false }
+        }
+        function script:Get-Calls([string]$Verb) { @($script:Calls | Where-Object { $_[0] -eq $Verb }) }
+        function script:Has([string]$Place) { $script:Dirs.Contains($Place) }
+    }
+    BeforeEach {
+        Mock Write-MirrorLog { }
+        $script:cfg = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            StateDir = (Join-Path $TestDrive ('state' + [guid]::NewGuid().ToString('N')))
+            Pairs = @(@{ Name = 'P'; Local = 'Q:\P'; Remote = 'Q/P'; Priority = 1 })
+            PrivatePaths = @()
+        }
+        $script:TreeCryptCache = $null
+        $script:log = 'C:\logs\run.log'
+        Set-Remote @()
+        Mock Invoke-RcloneOutput {
+            $a = @($Arguments)
+            $script:Calls.Add($a)
+            if ($a[0] -eq 'cryptdecode' -and $a[1] -eq '--reverse') {
+                $out = @(foreach ($s in $a[3..($a.Count - 1)]) { "$s `t enc-$s" })
+                return [pscustomobject]@{ ExitCode = 0; Output = $out }
+            }
+            $li = [array]::IndexOf($a, '--log-file')
+            if ($li -lt 0 -or $a[$li + 1] -ne $script:log -or $a -notcontains 'INFO') { throw ('not logged: ' + ($a -join ' ')) }
+            if ($a[0] -eq 'lsf') {
+                if ($script:Dirs.Contains($a[1])) { return [pscustomobject]@{ ExitCode = 0; Output = @() } }
+                return [pscustomobject]@{ ExitCode = 3; Output = @() }
+            }
+            if ($a[0] -eq 'moveto') {
+                $f = $a[1]; $t = $a[2]
+                if (& $script:FailMove $f $t) { return [pscustomobject]@{ ExitCode = 1; Output = @() } }
+                foreach ($d in @($script:Dirs)) {
+                    if ($d.Equals($f, [StringComparison]::OrdinalIgnoreCase)) { [void]$script:Dirs.Remove($d); [void]$script:Dirs.Add($t) }
+                    elseif ($d.StartsWith($f + '/', [StringComparison]::OrdinalIgnoreCase)) {
+                        [void]$script:Dirs.Remove($d); [void]$script:Dirs.Add($t + $d.Substring($f.Length))
+                    }
+                }
+                return [pscustomobject]@{ ExitCode = 0; Output = @() }
+            }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+    }
+
+    It 'moves a folder and rewrites the index entries of its subtree' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/a/b')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '00'); 'I2' = (E 'Q:\P\a\b' '000'); 'I3' = (E 'Q:\P\ab' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\a' '00' 'Q:\P\x\a' '000')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Moved).Count | Should -Be 1
+        @($r.Failed).Count | Should -Be 0
+        @($r.Dropped).Count | Should -Be 0
+        @($r.Deferred).Count | Should -Be 0
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 1
+        $m[0][1] | Should -Be 'pikpak:PC-Mirror/Q/P/a'
+        $m[0][2] | Should -Be 'pikpak:PC-Mirror/Q/P/x/a'
+        @(Get-Calls 'lsf' | ForEach-Object { $_[1] }) | Should -Be @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/x/a')
+        (@(Get-Calls 'lsf')[0] -join ' ') | Should -BeLike '*--max-depth 1*'
+        $ix['I1'].Path | Should -Be 'Q:\P\x\a'
+        $ix['I1'].Flags | Should -Be '000'
+        $ix['I2'].Path | Should -Be 'Q:\P\x\a\b'
+        $ix['I2'].Flags | Should -Be '0000'
+        $ix['I2'].Kind | Should -Be 'pair'
+        $ix['I3'].Path | Should -Be 'Q:\P\ab'
+    }
+
+    It 'moves encrypted segments by their encrypted names on the plain remote' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/enc-a')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '01') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\a' '01' 'Q:\P\x\a' '001')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Moved).Count | Should -Be 1
+        $m = @(Get-Calls 'moveto')
+        $m[0][1] | Should -Be 'pikpak:PC-Mirror/Q/P/enc-a'
+        $m[0][2] | Should -Be 'pikpak:PC-Mirror/Q/P/x/enc-a'
+        $ix['I1'].Flags | Should -Be '001'
+    }
+
+    It 'a target that already exists is a folder-identity-mismatch and nothing is moved' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/x/a')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\a' '00' 'Q:\P\x\a' '000')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Moved).Count | Should -Be 0
+        @($r.Failed).Count | Should -Be 1
+        $r.Failed[0].Kind | Should -Be 'folder-identity-mismatch'
+        $r.Failed[0].Message | Should -Be 'PikPak already has a folder at Q:\P\x\a; it was not replaced. Open PikPak Sync to sort it out.'
+        $r.Failed[0].Move.Id | Should -Be 'I1'
+        @(Get-Calls 'moveto').Count | Should -Be 0
+        $ix['I1'].Path | Should -Be 'Q:\P\a'
+    }
+
+    It 'a missing source is Dropped and its index entries are removed, and the plan goes on' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/c')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '00'); 'I2' = (E 'Q:\P\a\b' '000'); 'I3' = (E 'Q:\P\c' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\a' '00' 'Q:\P\x\a' '000'), (M 'I3' 'Q:\P\c' '00' 'Q:\P\y' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Dropped).Count | Should -Be 1
+        $r.Dropped[0].Id | Should -Be 'I1'
+        @($r.Failed).Count | Should -Be 0
+        @($r.Moved).Count | Should -Be 1
+        $r.Moved[0].Id | Should -Be 'I3'
+        $ix.ContainsKey('I1') | Should -BeFalse
+        $ix.ContainsKey('I2') | Should -BeFalse
+        $ix['I3'].Path | Should -Be 'Q:\P\y'
+        Has 'pikpak:PC-Mirror/Q/P/y' | Should -BeTrue
+    }
+
+    It 'a case-only rename goes through a temporary name with two moveto calls' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/abc')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\abc' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\abc' '00' 'Q:\P\ABC' '00' $true)); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Moved).Count | Should -Be 1
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 2
+        $m[0][1] | Should -BeExactly 'pikpak:PC-Mirror/Q/P/abc'
+        $m[0][2] | Should -MatchExactly '^pikpak:PC-Mirror/Q/P/ABC\.pikpak-move-[0-9a-f]{8}$'
+        $m[1][1] | Should -BeExactly $m[0][2]
+        $m[1][2] | Should -BeExactly 'pikpak:PC-Mirror/Q/P/ABC'
+        $ix['I1'].Path | Should -BeExactly 'Q:\P\ABC'
+        Has 'pikpak:PC-Mirror/Q/P/ABC' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 1
+    }
+
+    It 'a case-only rename onto a different folder already there is undone and is a folder-identity-mismatch' {
+        # A case-sensitive store: the fake answers the target from a separate set.
+        Set-Remote @('pikpak:PC-Mirror/Q/P/abc')
+        $script:Other = 'pikpak:PC-Mirror/Q/P/ABC'
+        Mock Invoke-RcloneOutput {
+            $a = @($Arguments)
+            $script:Calls.Add($a)
+            if ($a[0] -eq 'lsf') {
+                if ($a[1] -ceq $script:Other -or $script:Dirs.Contains($a[1])) { return [pscustomobject]@{ ExitCode = 0; Output = @() } }
+                return [pscustomobject]@{ ExitCode = 3; Output = @() }
+            }
+            if ($a[0] -eq 'moveto') { [void]$script:Dirs.Remove($a[1]); [void]$script:Dirs.Add($a[2]); return [pscustomobject]@{ ExitCode = 0; Output = @() } }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+        $ix = Idx @{ 'I1' = (E 'Q:\P\abc' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\abc' '00' 'Q:\P\ABC' '00' $true)); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'folder-identity-mismatch'
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 2
+        $m[1][1] | Should -BeExactly $m[0][2]
+        $m[1][2] | Should -BeExactly 'pikpak:PC-Mirror/Q/P/abc'
+        $ix['I1'].Path | Should -BeExactly 'Q:\P\abc'
+    }
+
+    It 'a moveto failure is move-failed with the log path, and the index is unchanged' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a')
+        $script:FailMove = { param($f, $t) $true }
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\a' '00' 'Q:\P\x\a' '000')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Failed).Count | Should -Be 1
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        $r.Failed[0].Message | Should -BeLike ('*' + $script:log + '*')
+        @($r.Moved).Count | Should -Be 0
+        $ix['I1'].Path | Should -Be 'Q:\P\a'
+    }
+
+    It 'a failed move stops the plan: the rest are Deferred and no further moveto is made' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/x/a', 'pikpak:PC-Mirror/Q/P/c', 'pikpak:PC-Mirror/Q/P/d')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\c' '00'); 'I2' = (E 'Q:\P\a' '00'); 'I3' = (E 'Q:\P\d' '00') }
+        $plan = @{
+            Moves   = @((M 'I1' 'Q:\P\c' '00' 'Q:\P\c2' '00'), (M 'I2' 'Q:\P\a' '00' 'Q:\P\x\a' '000'), (M 'I3' 'Q:\P\d' '00' 'Q:\P\d2' '00'))
+            Unknown = @()
+        }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Moved | ForEach-Object { $_.Id }) | Should -Be @('I1')
+        @($r.Failed).Count | Should -Be 1
+        $r.Failed[0].Move.Id | Should -Be 'I2'
+        @($r.Deferred | ForEach-Object { $_.Id }) | Should -Be @('I3')
+        @(Get-Calls 'moveto').Count | Should -Be 1
+        @(Get-Calls 'lsf' | Where-Object { $_[1] -like '*/d' }).Count | Should -Be 0
+        $ix['I3'].Path | Should -Be 'Q:\P\d'
+    }
+
+    It 'a moveto failure also stops the plan' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/d')
+        $script:FailMove = { param($f, $t) $f -like '*/a' }
+        $ix = Idx @{ 'I2' = (E 'Q:\P\a' '00'); 'I3' = (E 'Q:\P\d' '00') }
+        $plan = @{ Moves = @((M 'I2' 'Q:\P\a' '00' 'Q:\P\x\a' '000'), (M 'I3' 'Q:\P\d' '00' 'Q:\P\d2' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        @($r.Deferred | ForEach-Object { $_.Id }) | Should -Be @('I3')
+        @(Get-Calls 'moveto').Count | Should -Be 1
+    }
+
+    It 'a swap of a and b parks one folder at a temporary name and ends with the entries swapped' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/a/k', 'pikpak:PC-Mirror/Q/P/b')
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IK' = (E 'Q:\P\a\k' '000'); 'IB' = (E 'Q:\P\b' '00') }
+        # PC: a renamed to b and b to a. Plan (as Get-ReconcilePlan gives it): IB b->a, then IA a->b.
+        $plan = @{ Moves = @((M 'IB' 'Q:\P\b' '00' 'Q:\P\a' '00'), (M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Failed).Count | Should -Be 0
+        @($r.Deferred).Count | Should -Be 0
+        @($r.Moved | ForEach-Object { $_.Id }) | Should -Be @('IB', 'IA')
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 3
+        $m[0][1] | Should -Be 'pikpak:PC-Mirror/Q/P/a'
+        $m[0][2] | Should -Match '^pikpak:PC-Mirror/Q/P/a\.pikpak-move-[0-9a-f]{8}$'
+        $m[1][1] | Should -Be 'pikpak:PC-Mirror/Q/P/b'
+        $m[1][2] | Should -Be 'pikpak:PC-Mirror/Q/P/a'
+        $m[2][1] | Should -Be $m[0][2]
+        $m[2][2] | Should -Be 'pikpak:PC-Mirror/Q/P/b'
+        $ix['IB'].Path | Should -Be 'Q:\P\a'
+        $ix['IA'].Path | Should -Be 'Q:\P\b'
+        $ix['IK'].Path | Should -Be 'Q:\P\b\k'
+        $ix['IK'].Flags | Should -Be '000'
+        Has 'pikpak:PC-Mirror/Q/P/b/k' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 3
+    }
+
+    It 'a chain a->b, b->c in that order converges in one run' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b')
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00') }
+        $plan = @{ Moves = @((M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00'), (M 'IB' 'Q:\P\b' '00' 'Q:\P\c' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Failed).Count | Should -Be 0
+        @($r.Moved | ForEach-Object { $_.Id }) | Should -Be @('IA', 'IB')
+        $ix['IA'].Path | Should -Be 'Q:\P\b'
+        $ix['IB'].Path | Should -Be 'Q:\P\c'
+        Has 'pikpak:PC-Mirror/Q/P/b' | Should -BeTrue
+        Has 'pikpak:PC-Mirror/Q/P/c' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 2
+    }
+
+    It 'a target inside a folder that a later move takes away is cleared by parking that folder' {
+        # IA moves into b's old place b\s while b itself moves to z afterwards.
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b', 'pikpak:PC-Mirror/Q/P/b/s')
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00'); 'IS' = (E 'Q:\P\b\s' '000') }
+        $plan = @{ Moves = @((M 'IA' 'Q:\P\a' '00' 'Q:\P\b\s' '000'), (M 'IB' 'Q:\P\b' '00' 'Q:\P\z' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Failed).Count | Should -Be 0
+        $ix['IA'].Path | Should -Be 'Q:\P\b\s'
+        $ix['IB'].Path | Should -Be 'Q:\P\z'
+        $ix['IS'].Path | Should -Be 'Q:\P\z\s'
+        Has 'pikpak:PC-Mirror/Q/P/b/s' | Should -BeTrue
+        Has 'pikpak:PC-Mirror/Q/P/z/s' | Should -BeTrue
+    }
+
+    It 'a parked folder is moved back when the move it made room for fails' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b')
+        $script:FailMove = { param($f, $t) $f -like '*/P/b' }
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00') }
+        $plan = @{ Moves = @((M 'IB' 'Q:\P\b' '00' 'Q:\P\a' '00'), (M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        @($r.Deferred | ForEach-Object { $_.Id }) | Should -Be @('IA')
+        $r.Deferred[0].FromPath | Should -Be 'Q:\P\a'
+        $ix['IA'].Path | Should -Be 'Q:\P\a'
+        $ix['IB'].Path | Should -Be 'Q:\P\b'
+        Has 'pikpak:PC-Mirror/Q/P/a' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 2
+    }
+
+    It 'does not change the plan moves it was given' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b')
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00') }
+        $plan = @{ Moves = @((M 'IB' 'Q:\P\b' '00' 'Q:\P\a' '00'), (M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00')); Unknown = @() }
+        $null = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $plan.Moves[1].FromPath | Should -Be 'Q:\P\a'
+    }
+
+    It 'an empty plan makes no rclone call' {
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan @{ Moves = @(); Unknown = @() } -Index (New-OrdinalTable) -LogFile $script:log
+        @($r.Moved).Count | Should -Be 0
+        $script:Calls.Count | Should -Be 0
+    }
+}
