@@ -165,6 +165,8 @@ Describe 'Reconcile: ID index and places' {
         $got = Get-IdIndex -Config $script:cfg
         $got.Count | Should -Be 1
         $got[$a].Path | Should -Be 'D:\ok'
+        # The dropped entries are logged once, with their count and IDs.
+        Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Message -like '*dropped 2 malformed entries*bad1*bad2*' }
     }
 
     It 'Get-PlaceFlags marks the encrypted segments after the drive' {
@@ -185,11 +187,19 @@ Describe 'Reconcile: ID index and places' {
         Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
     }
 
-    It 'ConvertTo-RawPlace with all-zero flags makes no rclone call and spells the path as given' {
+    It 'ConvertTo-RawPlace with all-zero flags makes no rclone call and spells the path as the tree does' {
         Mock Invoke-RcloneOutput { throw 'must not be called' }
-        ConvertTo-RawPlace -Config $script:cfg -Path 'd:\Parent\Some Dir\' -Flags '00' | Should -Be 'pikpak:PC-Mirror/d/Parent/Some Dir'
+        # 'd:\Parent' is covered by the configured pair 'D:\Parent', so it takes that spelling; 'Some Dir' does not
+        # exist on disk, so it stays as given.
+        ConvertTo-RawPlace -Config $script:cfg -Path 'd:\parent\Some Dir\' -Flags '00' | Should -Be 'pikpak:PC-Mirror/D/Parent/Some Dir'
         ConvertTo-RawPlace -Config $script:cfg -Path 'D:\' -Flags '' | Should -Be 'pikpak:PC-Mirror/D'
         Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+
+    It 'ConvertTo-RawPlace takes the configured spelling of a mis-cased encrypted segment' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("E `t enc-E") } }
+        ConvertTo-RawPlace -Config $script:cfg -Path 'd:\parent\e\B' -Flags '010' | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments -ccontains 'E' -and $Arguments -cnotcontains 'e' }
     }
 
     It 'ConvertTo-RawPlace lets a crypt-names-failed throw propagate' {

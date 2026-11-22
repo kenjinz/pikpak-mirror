@@ -41,9 +41,10 @@ function Get-IdIndex {
     # Where each directory ID was last seen on the PC: an ordinal hashtable ID -> @{ Path; Flags; Kind }, read from
     # <StateDir>\id-index.json. Path is the PC path; Flags one '0'/'1' per segment after the drive ('1' = that
     # segment is stored encrypted on PikPak); Kind 'pair'|'private'. An empty table when the file is missing; also
-    # when it is unreadable (logged). Malformed entries are dropped. Never throws.
+    # when it is unreadable (logged). Malformed entries are dropped and logged (count and IDs). Never throws.
     param([Parameter(Mandatory)]$Config)
     $index = New-OrdinalTable
+    $dropped = New-Object System.Collections.Generic.List[string]
     $file = Get-IdIndexPath -Config $Config
     if (-not [IO.File]::Exists($file)) { return $index }
     try {
@@ -52,22 +53,30 @@ function Get-IdIndex {
         if ($null -eq $j) { throw 'the index file is empty' }
         foreach ($p in $j.PSObject.Properties) {
             $v = $p.Value
-            if ($null -eq $v -or $v -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            if ($null -eq $v -or $v -isnot [System.Management.Automation.PSCustomObject]) { $dropped.Add([string]$p.Name); continue }
             $path = $v.PSObject.Properties['path']
             $flags = $v.PSObject.Properties['flags']
             $kind = $v.PSObject.Properties['kind']
-            if ($null -eq $path -or $null -eq $flags -or $null -eq $kind) { continue }
-            if ($null -eq $path.Value -or $null -eq $flags.Value -or $null -eq $kind.Value) { continue }
+            if ($null -eq $path -or $null -eq $flags -or $null -eq $kind) { $dropped.Add([string]$p.Name); continue }
+            if ($null -eq $path.Value -or $null -eq $flags.Value -or $null -eq $kind.Value) { $dropped.Add([string]$p.Name); continue }
             $k = [string]$kind.Value
             $f = [string]$flags.Value
-            if ($k -ne 'pair' -and $k -ne 'private') { continue }
-            if ($f -notmatch '^[01]*$' -or [string]::IsNullOrWhiteSpace([string]$path.Value)) { continue }
+            if ($k -ne 'pair' -and $k -ne 'private') { $dropped.Add([string]$p.Name); continue }
+            if ($f -notmatch '^[01]*$' -or [string]::IsNullOrWhiteSpace([string]$path.Value)) { $dropped.Add([string]$p.Name); continue }
             $index[[string]$p.Name] = @{ Path = [string]$path.Value; Flags = $f; Kind = $k }
         }
     }
     catch {
         try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty: ' + $_.Exception.Message) } catch { }
         return (New-OrdinalTable)
+    }
+    if ($dropped.Count -gt 0) {
+        # A dropped entry looks like a never-seen folder (it would be searched for or re-uploaded), so say so.
+        try {
+            Write-MirrorLog -Config $Config -Message ('id-index: dropped {0} malformed entr{1}: {2}' -f
+                $dropped.Count, $(if ($dropped.Count -eq 1) { 'y' } else { 'ies' }), ($dropped -join ', '))
+        }
+        catch { }
     }
     $index
 }
@@ -111,15 +120,15 @@ function Get-PlaceFlags {
 function ConvertTo-RawPlace {
     # The raw PikPak place of a PC path: '<Remote>:<MirrorRoot>/<drive>/<seg>/...', each segment whose flag is '1'
     # replaced by its encrypted name (one ConvertTo-EncryptedNames call for all of them; its 'crypt-names-failed'
-    # throw propagates). Segments are spelled from -Path as given.
+    # throw propagates). Segments are spelled the way the sync's places are (Get-TreeSpelledSegments: the configured
+    # entry's spelling, else the folder's on-disk spelling, else as given), because encrypted names are case-sensitive
+    # and a mis-cased stored path must still give the name the sync created.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Flags
     )
-    $p = ConvertTo-MirrorPath $Path
-    if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
-    $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
+    $segs = @(Get-TreeSpelledSegments -Entries @(Get-TreeEntries -Config $Config) -Path $Path)
     if ($Flags.Length -ne $segs.Count - 1) {
         throw ("flags '{0}' do not match the {1} folder segments of '{2}'" -f $Flags, ($segs.Count - 1), $Path)
     }
