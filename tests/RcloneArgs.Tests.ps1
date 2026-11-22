@@ -113,6 +113,24 @@ Describe 'New-BisyncArgs for an encrypted folder' {
     }
 }
 
+Describe 'New-BisyncArgs holding by region kind' {
+    It 'gives a pair region its PikPak holding and a private region none, both keep the local holding' {
+        $day = '2026-11-15'
+        $pa = @(New-BisyncArgs -Config $script:cfg -Folder $script:folder -FiltersFile 'f.txt' -Date ([datetime]$day) -BudgetBytes 1 -LogFile 'l.log')
+        (Get-ArgValue $pa '--backup-dir2') | Should -BeExactly "pikpak:PC-Holding/$day/Music"
+        (Get-ArgValue $pa '--backup-dir1') | Should -Not -BeNullOrEmpty
+        (Test-HasPair -Args_ $pa -Flag '--exclude-if-present' -Value '.pikpak-encrypted.json') | Should -BeTrue
+        $f = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq 'private' })[0]
+        $ea = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date ([datetime]$day) -BudgetBytes 1 -LogFile 'l.log')
+        $ea | Should -Not -Contain '--backup-dir2'
+        (Get-ArgValue $ea '--backup-dir1') | Should -Not -BeNullOrEmpty
+        $ea[2] | Should -BeExactly ([string]$f.RemotePath)
+        # even a folder that names a holding root loses --backup-dir2 once its HoldRemote is $null
+        $g = @{} + $script:folder; $g.HoldRemote = $null
+        @(New-BisyncArgs -Config $script:cfg -Folder $g -FiltersFile 'f.txt' -Date ([datetime]$day) -BudgetBytes 1 -LogFile 'l.log') | Should -Not -Contain '--backup-dir2'
+    }
+}
+
 Describe 'New-BisyncArgs keeps a pair unchanged' {
     It 'keeps a pair''s arguments exactly as before' {
         # The literal list the old -Pair builder produced; any change would force a resync of the live pairs.
@@ -125,7 +143,7 @@ Describe 'New-BisyncArgs keeps a pair unchanged' {
             '--filters-file', 'C:\State\filters\Music.txt', '--ignore-case', '--workdir', 'C:\State\PikPakMirror\bisync',
             '--max-lock', '2h', '--check-access', '--resilient', '--recover', '--use-json-log', '--stats', '30s',
             '--stats-log-level', 'NOTICE', '--log-level', 'INFO', '--log-file', 'C:\logs\run.log',
-            # Added on purpose for every synced folder (no resync needed: Get-FolderIdentity and the filters file stay).
+            # Added on purpose for every synced folder (a pair's identity now hashes its RemotePath, see Get-FolderIdentity).
             '--exclude-if-present', '.pikpak-encrypted.json', '--resync')
         $a.Count | Should -Be $expected.Count
         for ($i = 0; $i -lt $expected.Count; $i++) { $a[$i] | Should -BeExactly $expected[$i] -Because "argument $i" }

@@ -284,7 +284,7 @@ Describe 'Invoke-MirrorRun' {
     It 'I6: a changed folder mapping forces a resync, toasts, and records the new identity' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $f = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
-        $old = Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = $cfg.Pairs[0].Local; Remote = 'D/OldPlace' }
+        $old = Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = $cfg.Pairs[0].Local; RemotePath = 'pikpak:PC-Mirror/D/OldPlace' }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = $f.Hash; Identity = $old; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
@@ -1674,13 +1674,22 @@ Describe 'Get-FolderIdentity' {
 
     It 'changes when either side of the mapping changes' {
         $a = Get-PairId 'D:\Music' 'D/Music'
-        Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music'; Remote = 'D/Musik' } | Should -Not -Be $a
+        Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music'; RemotePath = 'pikpak:PC-Mirror/D/Musik' } | Should -Not -Be $a
         Get-PairId 'E:\Music' 'D/Music' | Should -Not -Be $a
     }
 
-    It 'keeps the identity hash of an existing pair' {
-        # The hash the old Get-PairIdentity gave for D:\Music <-> D/Music; a different one would resync live pairs.
-        Get-PairId 'D:\Music' 'D/Music' | Should -BeExactly 'a9d5e3599475a06ddd423bb37d5d53bbca5f97f1b459fdba6f1e5b45e307cb8d'
+    It 'hashes a pair from its local path and its place, the same way as an encrypted folder' {
+        $a = Get-PairId 'D:\Music' 'D/Music'
+        $a | Should -BeExactly (Get-TextHash -Lines @('d:\music|pikpak:pc-mirror/d/music'))
+        Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music'; RemotePath = 'pikpak:PC-Mirror/D/Music' } | Should -BeExactly $a
+        Get-FolderIdentity -Folder @{ Kind = 'private'; Local = 'D:\Music'; RemotePath = 'pikpak:PC-Mirror/D/Music' } | Should -BeExactly $a
+    }
+
+    It 'gives two pairs whose place differs only by an encrypted segment different identities' {
+        $x = Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music\Sub'; RemotePath = 'pikpak:PC-Mirror/D/Music/aaaa1111' }
+        $y = Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music\Sub'; RemotePath = 'pikpak:PC-Mirror/D/Music/bbbb2222' }
+        $x | Should -Not -Be $y
+        $x | Should -BeExactly (Get-TextHash -Lines @('d:\music\sub|pikpak:pc-mirror/d/music/aaaa1111'))
     }
 
     It 'gives an encrypted folder its own identity, from its local path and its place' {

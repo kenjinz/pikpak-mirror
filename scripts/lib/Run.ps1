@@ -179,16 +179,17 @@ function Update-FolderFilterFile {
 }
 
 function Get-FolderIdentity {
-    # Hash of the folder's mapping (<local>|<remote>, canonical spelling, lower-case). When it changes for a
-    # seeded folder, the bisync listings describe a different pair of folders and a resync is needed.
-    # A pair keeps hashing its relative remote (ConvertTo-RemoteKey), exactly as before, so live pairs keep
-    # their identity; an encrypted folder hashes its remote path (private:<Name>).
+    # Hash of the folder's mapping (<local>|<place>, canonical spelling, lower-case): its local path and its
+    # RemotePath (the bisync path2, Get-RemotePlace: a pair's plain place or an encrypted folder's override
+    # string, encrypted segments spelled with their encrypted names), the same for both kinds. When it changes
+    # for a seeded folder, the bisync listings describe a different pair of folders and a resync is needed.
+    # A folder without a RemotePath (its encrypted names could not be had) has no identity: it throws.
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Folder)
+    $place = [string]$Folder.RemotePath
+    if ([string]::IsNullOrWhiteSpace($place)) { throw 'the folder has no remote place' }
     $local = (ConvertTo-MirrorPath ([string]$Folder.Local)).TrimEnd('\').ToLowerInvariant()
-    if ($Folder.Kind -eq 'pair') { $remote = ConvertTo-RemoteKey ([string]$Folder.Remote) }
-    else { $remote = ([string]$Folder.RemotePath).ToLowerInvariant() }
-    Get-TextHash -Lines @(('{0}|{1}' -f $local, $remote))
+    Get-TextHash -Lines @(('{0}|{1}' -f $local, $place.ToLowerInvariant()))
 }
 
 function Get-UnknownPairNames {
