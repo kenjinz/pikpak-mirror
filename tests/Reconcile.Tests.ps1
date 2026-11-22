@@ -212,20 +212,30 @@ Describe 'Reconcile: ID index and places' {
     }
 }
 
-Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied folders' {
+Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders over the whole run' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
         function script:New-Dirs([string]$Root, [string[]]$Rels) {
             New-Item -ItemType Directory -Path $Root -Force | Out-Null
             foreach ($r in $Rels) { if ($r -ne '') { New-Item -ItemType Directory -Path (Join-Path $Root $r) -Force | Out-Null } }
         }
-        function script:Get-IdBytes([string]$Dir) { [IO.File]::ReadAllBytes((Join-Path $Dir '.pikpak-id')) }
+        function script:Get-IdB64([string]$Dir) { [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $Dir '.pikpak-id'))) }
         function script:Set-Ids([string]$Root, [string[]]$Rels, [string]$Id) {
-            foreach ($p in $Rels) { Write-DirectoryId -Path (Join-Path $Root $p) -Id $Id -Kind pair -Set $false | Out-Null }
+            foreach ($p in $Rels) {
+                $d = $Root
+                if ($p -ne '') { $d = Join-Path $Root $p }
+                Write-DirectoryId -Path $d -Id $Id -Kind pair -Set $false | Out-Null
+            }
+        }
+        function script:New-Root([string]$Prefix) { Join-Path $TestDrive ($Prefix + [guid]::NewGuid().ToString('N').Substring(0, 8)) }
+        function script:Assert-UniqueIds($Dirs) {
+            $ids = @($Dirs | ForEach-Object { $_.Id })
+            @($ids | Sort-Object -Unique).Count | Should -Be $ids.Count
         }
     }
     BeforeEach {
-        $script:root = Join-Path $TestDrive ('R' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        Mock Write-MirrorLog { }
+        $script:root = New-Root 'R'
         $script:cfgId = [guid]::NewGuid().ToString()
         $script:cfg = @{
             Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'
@@ -233,21 +243,22 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
             Pairs = @(@{ Name = 'P'; Local = $script:root; Remote = 'x'; Priority = 1; Id = $script:cfgId })
             PrivatePaths = @()
         }
-        $script:region = @{ Kind = 'pair'; Local = $script:root; StateKey = 'k'; Id = $script:cfgId }
+        $script:region = @{ Kind = 'pair'; Local = $script:root; StateKey = 'kR'; Id = $script:cfgId }
         $script:TreeCryptCache = $null
     }
 
-    It 'has a mandatory -Seen parameter' {
-        $p = (Get-Command Update-RegionDirectoryIds).Parameters['Seen']
-        $p | Should -Not -BeNullOrEmpty
-        @($p.Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory }).Count | Should -Be 1
+    It 'takes -Config, -Listings and -Index (mandatory), and no -Seen' {
+        $c = Get-Command Update-DirectoryIds
+        foreach ($n in @('Config', 'Listings', 'Index')) {
+            @($c.Parameters[$n].Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory }).Count | Should -Be 1
+        }
+        $c.Parameters.ContainsKey('Seen') | Should -BeFalse
     }
 
     It 'gives new directories IDs (New), and the root the config Id with Set' {
         $rels = @('', 'a', 'a\b')
         New-Dirs $script:root $rels
-        $seen = New-OrdinalTable
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index (New-OrdinalTable) -Seen $seen
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
         @($r.Problems).Count | Should -Be 0
         $d = @($r.Dirs)
         $d.Count | Should -Be 3
@@ -263,15 +274,15 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         $d[1].New | Should -BeTrue
         $d[2].New | Should -BeTrue
         foreach ($e in $d) {
+            $e.StateKey | Should -Be 'kR'
             $e.Kind | Should -Be 'pair'
             $e.Flags | Should -Be (Get-PlaceFlags -Config $script:cfg -Path $e.Path)
             $f = Read-DirectoryId -Path $e.Path
             $f.Id | Should -Be $e.Id
             $f.Kind | Should -Be 'pair'
             $f.Set | Should -Be $e.Set
-            $seen[$e.Id] | Should -Be $e.Path
         }
-        @($d | ForEach-Object { $_.Id } | Sort-Object -Unique).Count | Should -Be 3
+        Assert-UniqueIds $d
     }
 
     It 'rewrites a different root ID to the config Id and keeps the other directories IDs' {
@@ -280,7 +291,7 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         $old = [guid]::NewGuid().ToString(); $aId = [guid]::NewGuid().ToString()
         Write-DirectoryId -Path $script:root -Id $old -Kind pair -Set $true | Out-Null
         Write-DirectoryId -Path (Join-Path $script:root 'a') -Id $aId -Kind private -Set $false | Out-Null
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index (New-OrdinalTable) -Seen (New-OrdinalTable)
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
         $d = @($r.Dirs)
         $d[0].Id | Should -Be $script:cfgId
         $d[0].New | Should -BeFalse
@@ -293,8 +304,9 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
 
     It 'a root without a config Id keeps or gets its own ID' {
         $script:region.Id = $null
+        $script:cfg.Pairs[0].Id = $null
         New-Dirs $script:root @('')
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories @('') -Index (New-OrdinalTable) -Seen (New-OrdinalTable)
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = @('') }) -Index (New-OrdinalTable)
         (Test-FolderId @($r.Dirs)[0].Id) | Should -BeTrue
         @($r.Dirs)[0].Set | Should -BeTrue
         @($r.Dirs)[0].New | Should -BeTrue
@@ -308,8 +320,7 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         Set-Ids $script:root @('a\x', 'a2\x') $xId
         $idx = New-OrdinalTable
         $idx[$aId] = @{ Path = (Join-Path $script:root 'a'); Flags = '0'; Kind = 'pair' }
-        $seen = New-OrdinalTable
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index $idx -Seen $seen
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
         @($r.Problems).Count | Should -Be 0
         $d = @($r.Dirs)
         $d[1].Id | Should -Be $aId; $d[1].New | Should -BeFalse
@@ -319,9 +330,7 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         (Read-DirectoryId -Path (Join-Path $script:root 'a2')).Id | Should -Be $d[3].Id
         (Read-DirectoryId -Path (Join-Path $script:root 'a2\x')).Id | Should -Be $d[4].Id
         (Read-DirectoryId -Path (Join-Path $script:root 'a')).Id | Should -Be $aId
-        $seen[$aId] | Should -Be (Join-Path $script:root 'a')
-        $seen[$xId] | Should -Be (Join-Path $script:root 'a\x')
-        $seen[$d[3].Id] | Should -Be (Join-Path $script:root 'a2')
+        Assert-UniqueIds $d
     }
 
     It 'a copy listed before the original (index has the original): the copy and its children are renewed' {
@@ -333,7 +342,7 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         $idx = New-OrdinalTable
         # Mis-cased: compared case-insensitively.
         $idx[$aId] = @{ Path = (Join-Path $script:root 'a').ToUpperInvariant(); Flags = '0'; Kind = 'pair' }
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index $idx -Seen (New-OrdinalTable)
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
         $d = @($r.Dirs)
         $d[1].Id | Should -Not -Be $aId; $d[1].New | Should -BeTrue
         $d[2].Id | Should -Not -Be $xId; $d[2].New | Should -BeTrue
@@ -347,7 +356,7 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         $aId = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
         Set-Ids $script:root @('a', 'b') $aId
         Set-Ids $script:root @('a\x', 'b\x') $xId
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index (New-OrdinalTable) -Seen (New-OrdinalTable)
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
         @($r.Problems).Count | Should -Be 0
         $d = @($r.Dirs)
         $d[1].Id | Should -Be $aId
@@ -357,40 +366,85 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         (Read-DirectoryId -Path (Join-Path $script:root 'b\x')).Id | Should -Be $d[4].Id
     }
 
-    It 'a duplicate seen in an earlier region of the run (unindexed) is renewed here' {
-        $rels = @('', 'a')
-        New-Dirs $script:root $rels
+    It 'a duplicate across regions (unindexed): the earlier region keeps it, no two Dirs share an ID' {
+        $other = New-Root 'O'
+        New-Dirs $other @('', 'a')
+        New-Dirs $script:root @('', 'a')
         $aId = [guid]::NewGuid().ToString()
+        Set-Ids $other @('a') $aId
         Set-Ids $script:root @('a') $aId
-        $seen = New-OrdinalTable
-        $seen[$aId] = 'Z:\elsewhere\a'
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index (New-OrdinalTable) -Seen $seen
-        @($r.Dirs)[1].Id | Should -Not -Be $aId
-        @($r.Dirs)[1].New | Should -BeTrue
-        $seen[$aId] | Should -Be 'Z:\elsewhere\a'
+        $oRegion = @{ Kind = 'private'; Local = $other; StateKey = 'kO'; Id = $null }
+        $r = Update-DirectoryIds -Config $script:cfg -Index (New-OrdinalTable) -Listings @(
+            @{ Region = $oRegion; Directories = @('', 'a') }, @{ Region = $script:region; Directories = @('', 'a') })
+        $d = @($r.Dirs)
+        $d.Count | Should -Be 4
+        $d[1].StateKey | Should -Be 'kO'
+        $d[1].Id | Should -Be $aId
+        $d[3].StateKey | Should -Be 'kR'
+        $d[3].Id | Should -Not -Be $aId
+        $d[3].New | Should -BeTrue
+        Assert-UniqueIds $d
     }
 
-    It 'an earlier region''s holder gives up the ID when the index has it here (its file is rewritten)' {
-        Mock Write-MirrorLog { }
-        $rels = @('', 'a')
-        New-Dirs $script:root $rels
-        $other = Join-Path $TestDrive ('O' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    It 'an earlier region''s holder gives up the ID when the index has it in a later region, and Dirs agree' {
+        $other = New-Root 'O'
         New-Dirs $other @('')
+        New-Dirs $script:root @('', 'a')
         $aId = [guid]::NewGuid().ToString()
         Set-Ids $script:root @('a') $aId
-        Write-DirectoryId -Path $other -Id $aId -Kind private -Set $false | Out-Null
-        $seen = New-OrdinalTable
-        $seen[$aId] = $other
+        Write-DirectoryId -Path $other -Id $aId -Kind private -Set $true | Out-Null
+        $oRegion = @{ Kind = 'private'; Local = $other; StateKey = 'kO'; Id = $null }
         $idx = New-OrdinalTable
         $idx[$aId] = @{ Path = (Join-Path $script:root 'a'); Flags = '0'; Kind = 'pair' }
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index $idx -Seen $seen
-        @($r.Dirs)[1].Id | Should -Be $aId
-        @($r.Dirs)[1].New | Should -BeFalse
-        $o = Read-DirectoryId -Path $other
-        $o.Id | Should -Not -Be $aId
-        $o.Kind | Should -Be 'private'
-        $seen[$aId] | Should -Be (Join-Path $script:root 'a')
-        $seen[$o.Id] | Should -Be $other
+        $r = Update-DirectoryIds -Config $script:cfg -Index $idx -Listings @(
+            @{ Region = $oRegion; Directories = @('') }, @{ Region = $script:region; Directories = @('', 'a') })
+        $d = @($r.Dirs)
+        $d[0].Path | Should -Be $other
+        $d[0].Id | Should -Not -Be $aId
+        $d[0].New | Should -BeTrue
+        (Read-DirectoryId -Path $other).Id | Should -Be $d[0].Id
+        (Read-DirectoryId -Path $other).Kind | Should -Be 'private'
+        $d[2].Id | Should -Be $aId
+        $d[2].New | Should -BeFalse
+        Assert-UniqueIds $d
+    }
+
+    It 'a set-up root copied into another region (unindexed, both orders) keeps its config Id; the copy is renewed' {
+        foreach ($order in @('copy-first', 'root-first')) {
+            $rA = New-Root 'A'; $rB = New-Root 'B'
+            $idA = [guid]::NewGuid().ToString(); $idB = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
+            New-Dirs $rA @('', 'x')
+            New-Dirs $rB @('', 'A2', 'A2\x')
+            Write-DirectoryId -Path $rA -Id $idA -Kind pair -Set $true | Out-Null
+            Write-DirectoryId -Path $rB -Id $idB -Kind pair -Set $true | Out-Null
+            Write-DirectoryId -Path (Join-Path $rB 'A2') -Id $idA -Kind pair -Set $true | Out-Null
+            Set-Ids $rA @('x') $xId
+            Set-Ids $rB @('A2\x') $xId
+            $script:cfg.Pairs = @(
+                @{ Name = 'A'; Local = $rA; Remote = 'a'; Priority = 1; Id = $idA },
+                @{ Name = 'B'; Local = $rB; Remote = 'b'; Priority = 1; Id = $idB })
+            $la = @{ Region = @{ Kind = 'pair'; Local = $rA; StateKey = 'kA'; Id = $idA }; Directories = @('', 'x') }
+            $lb = @{ Region = @{ Kind = 'pair'; Local = $rB; StateKey = 'kB'; Id = $idB }; Directories = @('', 'A2', 'A2\x') }
+            $listings = @($la, $lb)
+            if ($order -eq 'copy-first') { $listings = @($lb, $la) }
+            $r = Update-DirectoryIds -Config $script:cfg -Listings $listings -Index (New-OrdinalTable)
+            @($r.Problems).Count | Should -Be 0
+            $d = @($r.Dirs)
+            $byPath = @{}
+            foreach ($e in $d) { $byPath[$e.Path] = $e }
+            $byPath[$rA].Id | Should -Be $idA
+            $byPath[$rA].Set | Should -BeTrue
+            (Read-DirectoryId -Path $rA).Id | Should -Be $idA
+            $byPath[(Join-Path $rA 'x')].Id | Should -Be $xId
+            $a2 = $byPath[(Join-Path $rB 'A2')]
+            $a2.Id | Should -Not -Be $idA
+            $a2.Set | Should -BeFalse
+            $a2.New | Should -BeTrue
+            (Read-DirectoryId -Path (Join-Path $rB 'A2')).Id | Should -Be $a2.Id
+            (Read-DirectoryId -Path (Join-Path $rB 'A2')).Set | Should -BeFalse
+            $byPath[(Join-Path $rB 'A2\x')].Id | Should -Not -Be $xId
+            Assert-UniqueIds $d
+        }
     }
 
     It 'the index at a third path: one Problem for the top-most directory, files untouched' {
@@ -400,20 +454,52 @@ Describe 'Reconcile: Update-RegionDirectoryIds ensures IDs and settles copied fo
         Set-Ids $script:root @('a', 'b') $aId
         Set-Ids $script:root @('a\x', 'b\x') $xId
         $before = @{}
-        foreach ($p in @('a', 'a\x', 'b', 'b\x')) { $before[$p] = [Convert]::ToBase64String((Get-IdBytes (Join-Path $script:root $p))) }
+        foreach ($p in @('a', 'a\x', 'b', 'b\x')) { $before[$p] = Get-IdB64 (Join-Path $script:root $p) }
         $idx = New-OrdinalTable
         $idx[$aId] = @{ Path = (Join-Path $script:root 'old'); Flags = '0'; Kind = 'pair' }
         $idx[$xId] = @{ Path = (Join-Path $script:root 'old\x'); Flags = '00'; Kind = 'pair' }
-        $r = Update-RegionDirectoryIds -Config $script:cfg -Region $script:region -Directories $rels -Index $idx -Seen (New-OrdinalTable)
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
         $pr = @($r.Problems)
         $pr.Count | Should -Be 1
+        $pr[0].StateKey | Should -Be 'kR'
         $pr[0].Path | Should -Be (Join-Path $script:root 'b')
         $pr[0].Id | Should -Be $aId
         $pr[0].Message | Should -Be ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f (Join-Path $script:root 'a'), (Join-Path $script:root 'b'))
-        foreach ($p in @('a', 'a\x', 'b', 'b\x')) {
-            [Convert]::ToBase64String((Get-IdBytes (Join-Path $script:root $p))) | Should -Be $before[$p]
-        }
-        # The problem folder and the folders under it are left out of Dirs.
+        foreach ($p in @('a', 'a\x', 'b', 'b\x')) { Get-IdB64 (Join-Path $script:root $p) | Should -Be $before[$p] }
+        # The problem folder and the folders under it are left out of Dirs; the first holder stays.
         @($r.Dirs | ForEach-Object { $_.Rel }) | Should -Be @('', 'a', 'a\x')
+        Assert-UniqueIds @($r.Dirs)
+    }
+
+    It 'CASE3: a child ID indexed at the later copy does not rewrite anything under the unsettled pair' {
+        $rels = @('', 'a', 'a\x', 'b', 'b\x')
+        New-Dirs $script:root $rels
+        $aId = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
+        Set-Ids $script:root @('a', 'b') $aId
+        Set-Ids $script:root @('a\x', 'b\x') $xId
+        $before = @{}
+        foreach ($p in @('a', 'a\x', 'b', 'b\x')) { $before[$p] = Get-IdB64 (Join-Path $script:root $p) }
+        $idx = New-OrdinalTable
+        $idx[$aId] = @{ Path = (Join-Path $script:root 'old'); Flags = '0'; Kind = 'pair' }
+        $idx[$xId] = @{ Path = (Join-Path $script:root 'b\x'); Flags = '00'; Kind = 'pair' }
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
+        @($r.Problems).Count | Should -Be 1
+        @($r.Problems)[0].Path | Should -Be (Join-Path $script:root 'b')
+        foreach ($p in @('a', 'a\x', 'b', 'b\x')) { Get-IdB64 (Join-Path $script:root $p) | Should -Be $before[$p] }
+        Assert-UniqueIds @($r.Dirs)
+    }
+
+    It 'a directory whose ID cannot be written is a Problem, not an abort' {
+        $rels = @('', 'a', 'gone')
+        New-Dirs $script:root @('', 'a')
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
+        $gone = Join-Path $script:root 'gone'
+        $pr = @($r.Problems)
+        $pr.Count | Should -Be 1
+        $pr[0].Path | Should -Be $gone
+        $pr[0].StateKey | Should -Be 'kR'
+        $pr[0].Message | Should -Be ('Could not write the folder ID in {0}.' -f $gone)
+        @($r.Dirs | ForEach-Object { $_.Rel }) | Should -Be @('', 'a')
     }
 }
+

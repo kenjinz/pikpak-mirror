@@ -127,129 +127,204 @@ function Test-ReconcileUnder {
     $false
 }
 
-function Update-RegionDirectoryIds {
-    # Gives every listed directory of a region an ID file and settles IDs carried by two PC folders (a copied folder).
-    #   Dirs:     @{ Rel; Path; Id; Kind; Set; Flags; New } per directory, in listing order. Kind is the region's; Set
-    #             only for the root, whose ID is the config entry's Id when it has one. New = the directory had no ID
-    #             file before this call, or it was given a new ID because its folder is a copy.
-    #   Problems: @{ Path; Id; Message } for a duplicate this call cannot settle.
-    # -Seen is the run-wide ordinal table ID -> PC path of every directory handled so far (all regions); it is updated.
-    # A duplicate ID (seen at two PC paths) is kept by the folder at the index's path for it; every other holder gets a
-    # new ID, and so does every duplicated directory under it. When no holder is at the index's path, the first holder
-    # in listing order keeps it, except when the index has it at a third path and the holders carry it from before this
-    # call: then one Problem for the top-most duplicated directory, which is left untouched and left out of Dirs, with
-    # the directories under it. A holder from an earlier region of the run that must give up its ID has its ID file
-    # rewritten here (its region's Dirs were already returned; -Seen gets its new ID).
+function Get-ReconcileParentKey {
+    # Internal: the prefix key of the parent folder ('c:\a\b\' -> 'c:\a\'), or $null for a drive root.
+    param([string]$Key)
+    $t = $Key.TrimEnd('\')
+    $i = $t.LastIndexOf('\')
+    if ($i -lt 0) { return $null }
+    $t.Substring(0, $i + 1)
+}
+
+function Update-DirectoryIds {
+    # Gives every listed directory of the run an ID file, and settles IDs carried by two PC folders (a copied folder),
+    # deciding over all regions at once: every ID file is read first, each ID is decided over all its holders, then
+    # the files are written.
+    #   -Listings: @(@{ Region = <region>; Directories = <relative dirs from Get-RegionDirectories> }), in run order.
+    #   Dirs:      @{ StateKey; Rel; Path; Id; Kind; Set; Flags; New } in listing order. Kind is the region's; Set only
+    #              for a region root, whose ID is its config entry's Id when it has one. New = the directory had no
+    #              ID file before, or it got a new ID because it is a copy. No two Dirs entries of different folders
+    #              share an ID.
+    #   Problems:  @{ StateKey; Path; Id; Message }.
+    # Keeper of an ID held by two or more folders: (a) the configured folder whose config Id it is; (b) else the
+    # folder at the index's path for it; (c) else the first holder in listing order. Every other holder gets a new
+    # ID, and so does every duplicated directory under it. Exception (decided before any keeper): when no folder is
+    # pinned or indexed for the ID, the index has it at a third path, and all holders carried it from before this
+    # run, nothing is written in any holder or under it; one Problem names the top-most later holder (left out of
+    # Dirs with its subtree); the first holder stays in Dirs. A failed write is a Problem for that directory.
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)]$Region,
-        [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Directories,
-        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
-        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Seen
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Listings,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
     )
-    $kind = [string]$Region.Kind
-    $local = [string]$Region.Local
-    $cfgId = [string]$Region.Id
-    if (-not (Test-FolderId $cfgId)) { $cfgId = $null }
-
-    # Pass 1: what every directory carries now, and every holder of each ID (an earlier region's first).
-    $items = New-Object System.Collections.Generic.List[object]
-    $holders = New-OrdinalTable
-    foreach ($rel in $Directories) {
-        $path = $local
-        if ($rel -ne '') { $path = [IO.Path]::Combine($local, $rel) }
-        $file = Read-DirectoryId -Path $path
-        $pre = $null
-        if ($null -ne $file) { $pre = [string]$file.Id }
-        $isRoot = ($rel -eq '')
-        $id = $pre
-        if ($isRoot -and $null -ne $cfgId) { $id = $cfgId }
-        $item = @{
-            Rel = [string]$rel; Path = $path; Key = (ConvertTo-PrefixKey $path); Id = $id; IsRoot = $isRoot
-            Existed = ($null -ne $file); Carried = ($null -ne $pre -and $pre -ceq $id); Earlier = $false
-        }
-        $items.Add($item)
-        if ($null -eq $id) { continue }
-        if (-not $holders.ContainsKey($id)) {
-            $holders[$id] = New-Object System.Collections.Generic.List[object]
-            if ($Seen.ContainsKey($id)) {
-                $sp = [string]$Seen[$id]
-                $holders[$id].Add(@{ Path = $sp; Key = (ConvertTo-PrefixKey $sp); Carried = $true; Earlier = $true })
-            }
-        }
-        $dupSelf = $false
-        foreach ($h in $holders[$id]) { if ($h.Key -ceq $item.Key) { $dupSelf = $true } }
-        if (-not $dupSelf) { $holders[$id].Add($item) }
+    # Config pins: an entry's config Id belongs to its configured folder.
+    $pins = New-OrdinalTable
+    foreach ($e in @(Get-TreeEntries -Config $Config)) {
+        $eid = [string]$e.Entry['Id']
+        if ((Test-FolderId $eid) -and -not $pins.ContainsKey($eid)) { $pins[$eid] = $e.Key }
+    }
+    foreach ($l in $Listings) {
+        $rid = [string]$l.Region.Id
+        if ((Test-FolderId $rid) -and -not $pins.ContainsKey($rid)) { $pins[$rid] = ConvertTo-PrefixKey ([string]$l.Region.Local) }
     }
 
-    # Pass 2: in listing order (parents first), so a copied folder is settled before the directories under it.
-    $renewed = New-Object System.Collections.Generic.List[string]
+    # Read every ID file of the run.
+    $items = New-Object System.Collections.Generic.List[object]
+    $byKey = New-OrdinalTable
+    $holders = New-OrdinalTable
+    $holderOrder = New-Object System.Collections.Generic.List[string]
+    foreach ($l in $Listings) {
+        $region = $l.Region
+        $local = [string]$region.Local
+        $rid = [string]$region.Id
+        if (-not (Test-FolderId $rid)) { $rid = $null }
+        foreach ($rel in @($l.Directories)) {
+            $rel = [string]$rel
+            $path = $local
+            if ($rel -ne '') { $path = [IO.Path]::Combine($local, $rel) }
+            $key = ConvertTo-PrefixKey $path
+            $file = Read-DirectoryId -Path $path
+            $pre = $null
+            if ($null -ne $file) { $pre = [string]$file.Id }
+            $isRoot = ($rel -eq '')
+            $id = $pre
+            if ($isRoot -and $null -ne $rid) { $id = $rid }
+            $item = @{
+                StateKey = [string]$region.StateKey; Rel = $rel; Path = $path; Key = $key; Kind = [string]$region.Kind
+                IsRoot = $isRoot; Pre = $pre; Id = $id; Existed = ($null -ne $file)
+                Carried = ($null -ne $pre -and $pre -ceq $id); Renew = $false; Alias = $null
+            }
+            $items.Add($item)
+            if ($byKey.ContainsKey($key)) { $item.Alias = $byKey[$key]; continue }
+            $byKey[$key] = $item
+            if ($null -eq $id) { continue }
+            if (-not $holders.ContainsKey($id)) {
+                $holders[$id] = New-Object System.Collections.Generic.List[object]
+                $holderOrder.Add($id)
+            }
+            $holders[$id].Add($item)
+        }
+    }
+
+    # Pre-pass: the duplicates nobody can settle, before any keeper is chosen.
     $blocked = New-Object System.Collections.Generic.List[string]
-    $decided = New-OrdinalTable
-    $dirs = New-Object System.Collections.Generic.List[object]
+    $firstKeys = New-Object System.Collections.Generic.List[string]
+    $laterKeys = New-Object System.Collections.Generic.List[string]
+    $candidateProblems = New-Object System.Collections.Generic.List[object]
+    foreach ($id in $holderOrder) {
+        if ($holders[$id].Count -lt 2) { continue }
+        $hs = @($holders[$id] | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
+        if ($hs.Count -lt 2) { continue }
+        if ($pins.ContainsKey($id) -and @($hs | Where-Object { $_.Key -ceq $pins[$id] }).Count -gt 0) { continue }
+        if (-not $Index.ContainsKey($id)) { continue }
+        $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
+        if (@($hs | Where-Object { $_.Key -ceq $ik }).Count -gt 0) { continue }
+        if (@($hs | Where-Object { -not $_.Carried }).Count -gt 0) { continue }
+        foreach ($h in $hs) { $blocked.Add($h.Key) }
+        $firstKeys.Add($hs[0].Key)
+        for ($i = 1; $i -lt $hs.Count; $i++) {
+            $laterKeys.Add($hs[$i].Key)
+            $candidateProblems.Add(@{ Item = $hs[$i]; First = $hs[0]; Id = $id })
+        }
+    }
     $problems = New-Object System.Collections.Generic.List[object]
-    foreach ($it in $items) {
-        if (Test-ReconcileUnder -Key $it.Key -Roots $blocked -OrSelf) { continue }
+    foreach ($c in $candidateProblems) {
+        # Only the top-most: a later holder inside another blocked folder is covered by that folder's Problem.
+        if (Test-ReconcileUnder -Key $c.Item.Key -Roots $blocked) { continue }
+        $problems.Add(@{
+                StateKey = $c.Item.StateKey; Path = $c.Item.Path; Id = $c.Id
+                Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $c.First.Path, $c.Item.Path)
+            })
+    }
+
+    # Keepers: an ID is decided after the IDs of its holders' ancestors, so a copied folder is settled before the
+    # directories under it.
+    $renewed = New-Object System.Collections.Generic.List[string]
+    $state = New-OrdinalTable   # ID -> 'deciding' | 'done'
+    $decide = $null
+    $decide = {
+        param([string]$Id)
+        if ($state.ContainsKey($Id)) { return }
+        $state[$Id] = 'deciding'
+        $hs = @($holders[$Id] | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
+        foreach ($h in $hs) {
+            $pk = Get-ReconcileParentKey $h.Key
+            while ($null -ne $pk) {
+                if ($byKey.ContainsKey($pk)) {
+                    $aid = $byKey[$pk].Id
+                    if ($null -ne $aid -and $holders[$aid].Count -gt 1) { & $decide $aid }
+                }
+                $pk = Get-ReconcileParentKey $pk
+            }
+        }
+        $keeper = $null
+        if ($pins.ContainsKey($Id)) {
+            foreach ($h in $hs) { if ($h.Key -ceq $pins[$Id]) { $keeper = $h } }
+        }
+        if ($null -eq $keeper) {
+            $cands = @($hs | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $renewed) })
+            if ($Index.ContainsKey($Id)) {
+                $ik = ConvertTo-PrefixKey ([string]$Index[$Id].Path)
+                foreach ($c in $cands) { if ($c.Key -ceq $ik) { $keeper = $c } }
+            }
+            if ($null -eq $keeper -and $cands.Count -gt 0) { $keeper = $cands[0] }
+        }
+        foreach ($h in $hs) {
+            if ([object]::ReferenceEquals($h, $keeper)) { continue }
+            $h.Renew = $true
+            $renewed.Add($h.Key)
+        }
+        $state[$Id] = 'done'
+    }
+    foreach ($id in $holderOrder) {
+        if ($holders[$id].Count -gt 1) { & $decide $id }
+    }
+
+    # Write, then build Dirs.
+    $entries = @{}
+    $used = New-OrdinalTable
+    $failed = New-OrdinalTable
+    for ($n = 0; $n -lt $items.Count; $n++) {
+        $it = $items[$n]
+        if ($null -ne $it.Alias -or (Test-ReconcileUnder -Key $it.Key -Roots $blocked -OrSelf)) { continue }
         $id = $it.Id
         $new = (-not $it.Existed)
-        $untouched = $false
-        if ($null -eq $id) { $id = New-FolderId; $new = $true }
-        elseif ($holders[$id].Count -gt 1) {
-            $renew = $false
-            if (Test-ReconcileUnder -Key $it.Key -Roots $renewed) { $renew = $true }
-            else {
-                if (-not $decided.ContainsKey($id)) {
-                    $cands = @($holders[$id] | Where-Object {
-                            -not (Test-ReconcileUnder -Key $_.Key -Roots $renewed -OrSelf) -and
-                            -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
-                    $dec = @{ KeeperKey = $null; Problem = $false; First = $null }
-                    $indexed = $Index.ContainsKey($id)
-                    $keeper = $null
-                    if ($indexed) {
-                        $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
-                        foreach ($c in $cands) { if ($c.Key -ceq $ik) { $keeper = $c } }
-                    }
-                    $allCarried = $true
-                    foreach ($c in $cands) { if (-not $c.Carried) { $allCarried = $false } }
-                    if ($null -ne $keeper) { $dec.KeeperKey = $keeper.Key }
-                    elseif ($indexed -and $cands.Count -ge 2 -and $allCarried) { $dec.Problem = $true; $dec.First = $cands[0] }
-                    elseif ($cands.Count -gt 0) { $dec.KeeperKey = $cands[0].Key }
-                    # A holder from an earlier region that must give up the ID: its file is rewritten here.
-                    foreach ($h in $holders[$id]) {
-                        if (-not $h.Earlier -or $dec.Problem -or $h.Key -ceq $dec.KeeperKey) { continue }
-                        $hf = Read-DirectoryId -Path $h.Path
-                        if ($null -eq $hf -or $hf.Id -cne $id) { continue }
-                        $hk = 'pair'
-                        if ($hf.Kind -eq 'private') { $hk = 'private' }
-                        $nid = New-FolderId
-                        Write-DirectoryId -Path $h.Path -Id $nid -Kind $hk -Set ([bool]$hf.Set) | Out-Null
-                        $Seen[$nid] = $h.Path
-                        $renewed.Add($h.Key)
-                        try { Write-MirrorLog -Config $Config -Message ('ids: {0} carried the ID of {1}; it got a new ID' -f $h.Path, $it.Path) } catch { }
-                    }
-                    $decided[$id] = $dec
-                }
-                $dec = $decided[$id]
-                if ($dec.Problem) {
-                    if ($it.Key -cne $dec.First.Key) {
-                        $problems.Add(@{
-                                Path = $it.Path; Id = $id
-                                Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $dec.First.Path, $it.Path)
-                            })
-                        $blocked.Add($it.Key)
-                        continue
-                    }
-                    $untouched = $true
-                }
-                elseif ($it.Key -cne $dec.KeeperKey) { $renew = $true; $renewed.Add($it.Key) }
-            }
-            if ($renew) { $id = New-FolderId; $new = $true }
+        if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true }
+        try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.IsRoot | Out-Null }
+        catch {
+            $failed[$it.Key] = $true
+            $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
+            continue
         }
-        if (-not $untouched) { Write-DirectoryId -Path $it.Path -Id $id -Kind $kind -Set $it.IsRoot | Out-Null }
-        $Seen[$id] = $it.Path
+        $it.Final = $id
+        $used[$id] = $true
+        $entries[$n] = @{ Id = $id; New = [bool]$new }
+    }
+    for ($n = 0; $n -lt $items.Count; $n++) {
+        $it = $items[$n]
+        if ($null -ne $it.Alias) {
+            # The same folder listed by a second region: it shares the first listing's result.
+            $src = $it.Alias
+            if ($null -ne $src.Final) { $entries[$n] = @{ Id = $src.Final; New = $false } }
+            continue
+        }
+        if ($entries.ContainsKey($n) -or $failed.ContainsKey($it.Key)) { continue }
+        # Untouched (blocked): a first holder and the folders under it stay in Dirs with the ID they carry, unless
+        # they are also inside a later holder, or their ID is already used by another Dirs entry.
+        if ($null -eq $it.Pre) { continue }
+        if (-not (Test-ReconcileUnder -Key $it.Key -Roots $firstKeys -OrSelf)) { continue }
+        if (Test-ReconcileUnder -Key $it.Key -Roots $laterKeys -OrSelf) { continue }
+        if ($used.ContainsKey($it.Pre)) { continue }
+        $used[$it.Pre] = $true
+        $entries[$n] = @{ Id = $it.Pre; New = $false }
+    }
+    $dirs = New-Object System.Collections.Generic.List[object]
+    for ($n = 0; $n -lt $items.Count; $n++) {
+        if (-not $entries.ContainsKey($n)) { continue }
+        $it = $items[$n]
         $dirs.Add(@{
-                Rel = $it.Rel; Path = $it.Path; Id = $id; Kind = $kind; Set = [bool]$it.IsRoot
-                Flags = (Get-PlaceFlags -Config $Config -Path $it.Path); New = [bool]$new
+                StateKey = $it.StateKey; Rel = $it.Rel; Path = $it.Path; Id = $entries[$n].Id; Kind = $it.Kind
+                Set = [bool]$it.IsRoot; Flags = (Get-PlaceFlags -Config $Config -Path $it.Path); New = $entries[$n].New
             })
     }
     @{ Dirs = $dirs.ToArray(); Problems = $problems.ToArray() }
