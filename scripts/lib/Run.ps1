@@ -320,7 +320,9 @@ function Invoke-MirrorRun {
     $addIssue = { param($Pair, $Kind, $Message, $Log, $Private) $issues.Add(@{ Pair = $Pair; Kind = $Kind; Message = $Message; Log = $Log; Private = [bool]$Private }) }
     $monthPaused = $false
     $dayPaused = $false
-    $result = { [pscustomobject]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray() } }
+    # Moved: folders moved in PikPak by the reconcile pass (5.) to match the PC.
+    $movedCount = 0
+    $result = { [pscustomobject]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray(); Moved = $movedCount } }
     # Notification memory: keys raised in this run, folders attempted, and global checks passed (see 9.).
     $raised = New-Object 'System.Collections.Generic.HashSet[string]'
     $attempted = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -340,6 +342,7 @@ function Invoke-MirrorRun {
     if ($null -eq $lock) { $skipped.Add('locked'); return (& $result) }
 
     $state = $null
+    $index = $null
     try {
         # A *.lck left in the bisync workdir is from an interrupted run: we hold the only lock.
         $null = Clear-StaleBisyncLocks -Config $Config
@@ -432,6 +435,22 @@ function Invoke-MirrorRun {
         if ($partial) {
             $folders = @($folders | Where-Object { $k = [string]$_.StateKey; @($only | Where-Object { $_ -ieq $k }).Count -gt 0 })
         }
+        # Reconcile first (Invoke-RunReconcile), over the regions of this run that can sync (the loop below reports
+        # the others): every directory gets its ID file, folders moved on the PC are moved in PikPak too (server
+        # side, before any bisync), and the regions it could not settle are skipped this run (Skips). A region a
+        # move touched resyncs (Forced). After a region's bisync succeeds its directories go into the ID index.
+        $index = Get-IdIndex -Config $Config
+        $toReconcile = @($folders | Where-Object {
+                -not $_.Paused -and [string]::IsNullOrEmpty([string]$_.CryptError) -and [string]::IsNullOrEmpty([string]$_.PlaceError) -and
+                (Test-Path -LiteralPath $_.Local -PathType Container)
+            })
+        $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile -AllRegions $regions -Index $index -Context $ctx
+        if ([int]$rec.Moved -gt 0) {
+            $movedCount = [int]$rec.Moved
+            $msg = 'Moved {0} folder(s) in PikPak to match your PC.' -f $movedCount
+            Write-MirrorLog -Config $Config -Message $msg
+            Send-MirrorToast -Title $title -Message $msg -Config $Config
+        }
         foreach ($folder in $folders) {
             if ($stopped) { break }
             $key = [string]$folder.StateKey
@@ -469,12 +488,28 @@ function Invoke-MirrorRun {
                 & $addIssue $name 'folder-missing' $msg $null $isPrivate
                 continue
             }
+            # The reconcile pass could not settle it (a listing, ID, search or move problem): no bisync this run, its
+            # state stays as it is.
+            if ($rec.Skips.ContainsKey($key)) {
+                $null = $attempted.Add($key)
+                $s = $rec.Skips[$key]
+                & $notify $key $s.Kind $s.Message
+                $skipped.Add($key)
+                if ($s.Kind -ne 'crypt-names-failed') {
+                    if ([string]::IsNullOrEmpty([string]$s.Log)) { $errors.Add([string]$s.Message) }
+                    else { $errors.Add(('{0} ({1})' -f $s.Message, $s.Log)) }
+                }
+                & $addIssue $name $s.Kind $s.Message $s.Log $isPrivate
+                continue
+            }
             if ($remaining -le 0) { $stopped = $true; break }
             $null = $attempted.Add($key)
             try {
                 # First, before any state is touched: a folder whose filter rules cannot be complete (encrypted
                 # names missing for an excluded encrypted folder) throws crypt-names-failed and is skipped below.
-                $filter = Update-FolderFilterFile -Config $Config -Folder $folder
+                # (Written by the reconcile pass already; the listing used it.)
+                if ($rec.Filters.ContainsKey($key)) { $filter = $rec.Filters[$key] }
+                else { $filter = Update-FolderFilterFile -Config $Config -Folder $folder }
                 $ps = $state.Pairs[$key]
                 if ($null -eq $ps) { $ps = @{ Seeded = $false; FilterHash = $null; Identity = $null; LastExit = $null; LastRun = $null }; $state.Pairs[$key] = $ps }
                 # The folder ID (an entry without Id skips this, as before): is the folder at this path still the
@@ -494,6 +529,8 @@ function Invoke-MirrorRun {
                 # A missing identity (state from before identities existed) is adopted silently on the next success.
                 $identityChanged = (-not [string]::IsNullOrEmpty([string]$ps['Identity'])) -and ($ps['Identity'] -ne $identity)
                 $forced = @(@($ForceResync) | Where-Object { $_ -and ([string]$_ -ieq $key) }).Count -gt 0
+                # A folder moved in PikPak into or out of it: its bisync listings no longer describe either side.
+                if ($rec.Forced.Contains($key)) { $forced = $true }
                 $resync = (-not $seeded) -or ($ps['FilterHash'] -ne $filter.Hash) -or $identityChanged -or $forced
                 $remotePath = [string]$folder.RemotePath
                 # AcceptRemoteId: the owner chose "Use this folder anyway", so this resync (path1 wins) overwrites the
@@ -572,6 +609,10 @@ function Invoke-MirrorRun {
                     $ps['FilterHash'] = $filter.Hash
                     $ps['FilterExcludes'] = (@($filter.Excludes) -join "`n")
                     $ps['Identity'] = $identity
+                    # PikPak now holds its directories where the PC has them (the listing's own spelling and flags).
+                    if ($rec.Dirs.ContainsKey($key)) {
+                        foreach ($d in $rec.Dirs[$key]) { $index[[string]$d.Id] = @{ Path = [string]$d.Path; Flags = [string]$d.Flags; Kind = [string]$d.Kind } }
+                    }
                     $ran.Add($key)
                 }
                 elseif ($r.ExitCode -eq 8 -or $r.BudgetHit) {
@@ -702,8 +743,12 @@ function Invoke-MirrorRun {
         throw
     }
     finally {
-        # 9. Always persist state and release the lock.
+        # 9. Always persist the ID index and state, and release the lock.
         try {
+            if ($null -ne $index) {
+                try { Save-IdIndex -Config $Config -Index $index }
+                catch { try { Write-MirrorLog -Config $Config -Message ('saving the ID index failed: ' + $_.Exception.Message) } catch { } }
+            }
             if ($null -ne $state) {
                 # Forget solved problems: a folder that was attempted and did not raise a kind this run, a global
                 # check that was passed without raising. Not after a crash (unknown outcome); untouched keys stay.

@@ -804,3 +804,175 @@ function Invoke-ReconcileMoves {
     }
     @{ Moved = $moved.ToArray(); Failed = $failed.ToArray(); Dropped = $dropped.ToArray(); Deferred = $deferred.ToArray() }
 }
+
+function Get-RegionForPath {
+    # The region of -Regions that holds the PC path -Path: the one whose Local is the path or its closest ancestor
+    # (prefix keys, OrdinalIgnoreCase), so a nested region root wins over the region around it. $null when none.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Regions,
+        [Parameter(Mandatory)][string]$Path
+    )
+    $key = ConvertTo-PrefixKey $Path
+    $best = $null
+    $bestLen = -1
+    foreach ($r in $Regions) {
+        if ($null -eq $r -or [string]::IsNullOrEmpty([string]$r.Local)) { continue }
+        $rk = ConvertTo-PrefixKey ([string]$r.Local)
+        if ($rk.Length -gt $bestLen -and $key.StartsWith($rk, [StringComparison]::OrdinalIgnoreCase)) { $best = $r; $bestLen = $rk.Length }
+    }
+    $best
+}
+
+function Invoke-RunReconcile {
+    # The reconcile pass of a run (Invoke-MirrorRun), before any sync: PikPak is brought to the PC's folder tree by
+    # server-side moves, so a folder moved or renamed on the PC is not uploaded again.
+    #   -Regions:    the regions to reconcile, in run order (not paused, with a place, the PC folder there).
+    #   -AllRegions: every region of the config (Get-SyncRegions), to tell which region holds a path.
+    #   -Index:      Get-IdIndex; updated in place (search results, moves) and saved once the moves are done.
+    #   -Context:    the run's log context (New-RunLogFile).
+    # 1. Per region: Update-FolderFilterFile, then Get-RegionDirectories through that filter file. A throw skips
+    #    the region: 'crypt-names-failed' (its message), 'dir-list-failed', else 'other'.
+    # 2. Update-DirectoryIds once over every listing. A Problem skips its region ('folder-duplicate-id').
+    # 3. Get-ReconcilePlan. Unknown IDs are searched in PikPak (Find-RemoteDirectoryIds), the results merged into
+    #    the index and the plan made again. When the search fails, the regions holding an unknown ID are skipped
+    #    ('id-search-failed'; never uploaded as new folders) and it is tried again at the next run.
+    # 4. Invoke-ReconcileMoves. A Failed move skips the regions holding its From and To places (its Kind and
+    #    Message); a Deferred one those of its From and To ('move-deferred'); so does a temporary .pikpak-move-
+    #    place the index newly points to after a failure (a folder left parked). A Moved or Dropped move forces a
+    #    resync of the regions holding its From and To places.
+    # 5. Save-IdIndex when the search or the moves changed the index (a failed save is logged).
+    # Returns @{ Skips = @{ <StateKey> = @{ Kind; Message; Log } } (the first reason per region); Forced =
+    # HashSet of StateKeys (OrdinalIgnoreCase); Dirs = @{ <StateKey> = List of Update-DirectoryIds Dirs };
+    # Filters = @{ <StateKey> = Update-FolderFilterFile result }; Moved = <count of moves made> }.
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Regions,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AllRegions,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [Parameter(Mandatory)][hashtable]$Context
+    )
+    $skips = @{}
+    $forced = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $dirsBy = @{}
+    $filters = @{}
+    $moved = 0
+    $skip = {
+        param($Key, $Kind, $Message, $Log)
+        if (-not $skips.ContainsKey([string]$Key)) { $skips[[string]$Key] = @{ Kind = $Kind; Message = $Message; Log = $Log } }
+    }
+    $newLog = {
+        param($Label)
+        $p = New-RunLogFile -Context $Context -Label $Label
+        $d = [IO.Path]::GetDirectoryName($p)
+        if (-not [IO.Directory]::Exists($d)) { [void][IO.Directory]::CreateDirectory($d) }
+        $p
+    }
+    $log = { param($Message) try { Write-MirrorLog -Config $Config -Message ('reconcile: ' + $Message) } catch { } }
+
+    # 1. Listings.
+    $listings = New-Object System.Collections.Generic.List[object]
+    foreach ($r in $Regions) {
+        $key = [string]$r.StateKey
+        try {
+            $f = Update-FolderFilterFile -Config $Config -Folder $r
+            $filters[$key] = $f
+            $listings.Add(@{ Region = $r; Directories = @(Get-RegionDirectories -Region $r -FilterFile $f.Path) })
+        }
+        catch {
+            $msg = [string]$_.Exception.Message
+            if ($msg.StartsWith('crypt-names-failed')) { & $skip $key 'crypt-names-failed' $msg $null; continue }
+            & $log ('listing {0} failed: {1}' -f $r.Local, $msg)
+            if ($msg.StartsWith('dir-list-failed')) {
+                & $skip $key 'dir-list-failed' ('{0}: its folders could not be listed, so nothing was synced. It is tried again at the next sync. ({1})' -f $r.Name, $msg) $null
+            }
+            else { & $skip $key 'other' ('Sync {0} failed: {1}' -f $r.Name, $msg) $null }
+        }
+    }
+
+    $changed = $false
+    if ($listings.Count -gt 0) {
+        # 2. IDs.
+        $ud = Update-DirectoryIds -Config $Config -Listings $listings.ToArray() -Index $Index
+        foreach ($p in @($ud.Problems)) { & $skip ([string]$p.StateKey) 'folder-duplicate-id' ([string]$p.Message) $null }
+        $dirs = @($ud.Dirs)
+        foreach ($d in $dirs) {
+            $k = [string]$d.StateKey
+            if (-not $dirsBy.ContainsKey($k)) { $dirsBy[$k] = New-Object System.Collections.Generic.List[object] }
+            $dirsBy[$k].Add($d)
+        }
+        $names = @{}
+        foreach ($r in @(@($Regions) + @($AllRegions))) {
+            if ($null -ne $r -and -not $names.ContainsKey([string]$r.StateKey)) { $names[[string]$r.StateKey] = [string]$r.Name }
+        }
+
+        # 3. Plan, with a PikPak search for the IDs the index has never seen.
+        $plan = Get-ReconcilePlan -Dirs $dirs -Index $Index
+        if (@($plan.Unknown).Count -gt 0) {
+            $slog = & $newLog 'id-search'
+            try {
+                $found = Find-RemoteDirectoryIds -Config $Config -Ids @($plan.Unknown) -LogFile $slog
+                foreach ($id in @($found.Keys)) { $Index[[string]$id] = $found[$id]; $changed = $true }
+                if ($changed) { $plan = Get-ReconcilePlan -Dirs $dirs -Index $Index }
+            }
+            catch {
+                & $log ('the PikPak ID search failed; the folders holding {0} unknown ID(s) wait for the next sync: {1}' -f @($plan.Unknown).Count, $_.Exception.Message)
+                $unknown = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                foreach ($u in @($plan.Unknown)) { [void]$unknown.Add([string]$u) }
+                foreach ($d in $dirs) {
+                    if (-not $unknown.Contains([string]$d.Id)) { continue }
+                    $k = [string]$d.StateKey
+                    $n = $k
+                    if ($names.ContainsKey($k)) { $n = $names[$k] }
+                    & $skip $k 'id-search-failed' ('{0}: some of its folders could not be looked up in PikPak, so nothing was synced. It is tried again at the next sync.' -f $n) $slog
+                }
+            }
+        }
+
+        # 4. Moves.
+        if (@($plan.Moves).Count -gt 0) {
+            $mlog = & $newLog 'reconcile'
+            $before = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($e in @($Index.Values)) { [void]$before.Add([string]$e.Path) }
+            $res = Invoke-ReconcileMoves -Config $Config -Plan $plan -Index $Index -LogFile $mlog
+            $changed = $true
+            $deferredMsg = 'Some folders could not be moved in PikPak yet; {0} will sync after they are.'
+            foreach ($f in @($res.Failed)) {
+                foreach ($p in @([string]$f.Move.FromPath, [string]$f.Move.ToPath)) {
+                    $o = Get-RegionForPath -Regions $AllRegions -Path $p
+                    if ($null -ne $o) { & $skip ([string]$o.StateKey) ([string]$f.Kind) ([string]$f.Message) $mlog }
+                }
+            }
+            foreach ($m in @($res.Deferred)) {
+                foreach ($p in @([string]$m.FromPath, [string]$m.ToPath)) {
+                    $o = Get-RegionForPath -Regions $AllRegions -Path $p
+                    if ($null -ne $o) { & $skip ([string]$o.StateKey) 'move-deferred' ($deferredMsg -f $o.Name) $mlog }
+                }
+            }
+            if (@($res.Failed).Count -gt 0) {
+                # A folder left at a temporary place: the sync of the region around it would delete it there.
+                foreach ($e in @($Index.Values)) {
+                    $p = [string]$e.Path
+                    if ($p.IndexOf('.pikpak-move-', [StringComparison]::OrdinalIgnoreCase) -lt 0 -or $before.Contains($p)) { continue }
+                    $o = Get-RegionForPath -Regions $AllRegions -Path $p
+                    if ($null -ne $o) { & $skip ([string]$o.StateKey) 'move-deferred' ($deferredMsg -f $o.Name) $mlog }
+                }
+            }
+            foreach ($m in @(@($res.Moved) + @($res.Dropped))) {
+                if ($null -eq $m) { continue }
+                foreach ($p in @([string]$m.FromPath, [string]$m.ToPath)) {
+                    $o = Get-RegionForPath -Regions $AllRegions -Path $p
+                    if ($null -ne $o) { [void]$forced.Add([string]$o.StateKey) }
+                }
+            }
+            $moved = @($res.Moved).Count
+            & $log ('{0} moved, {1} dropped, {2} failed, {3} deferred (see {4})' -f $moved, @($res.Dropped).Count, @($res.Failed).Count, @($res.Deferred).Count, $mlog)
+        }
+    }
+
+    # 5. The index, before any sync runs.
+    if ($changed) {
+        try { Save-IdIndex -Config $Config -Index $Index }
+        catch { & $log ('saving the ID index failed: ' + $_.Exception.Message) }
+    }
+    @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved }
+}

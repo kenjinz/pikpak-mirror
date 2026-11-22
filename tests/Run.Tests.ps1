@@ -67,6 +67,43 @@ BeforeAll {
     }
 
     function Get-NonSentinel { @($script:calls | Where-Object { $_[0] -ne 'copyto' }) }
+
+    function Test-DirListing {
+        # True for the region directory listing (Get-RegionDirectories): `rclone lsf -R --dirs-only ...`.
+        param([string[]]$A)
+        $A[0] -eq 'lsf' -and @($A) -contains '--dirs-only'
+    }
+
+    function Get-FakeDirListing {
+        # What `rclone lsf -R --dirs-only --filter-from <f> [--exclude-if-present <n>] <dir>` lists, for the tests:
+        # every directory under <dir> as 'a/b/', leaving out the filter file's '- /<rel>/**' excludes and folders
+        # holding the --exclude-if-present file (with everything under them). Exit 3 when <dir> is missing.
+        param([string[]]$A)
+        $dir = $A[$A.Count - 1]
+        if (-not [IO.Directory]::Exists($dir)) { return @{ ExitCode = 3; Output = [string[]]@() } }
+        $filter = Get-ArgValue $A '--filter-from'
+        $ex = New-Object System.Collections.Generic.List[string]
+        if ($filter -and [IO.File]::Exists($filter)) {
+            foreach ($l in [IO.File]::ReadAllLines($filter)) { if ($l -match '^- /(.+)/\*\*$') { $ex.Add($Matches[1].Replace('/', '\')) } }
+        }
+        $present = Get-ArgValue $A '--exclude-if-present'
+        $out = New-Object System.Collections.Generic.List[string]
+        $walk = $null
+        $walk = {
+            param($abs, $rel)
+            foreach ($d in @([IO.Directory]::GetDirectories($abs) | Sort-Object)) {
+                $name = [IO.Path]::GetFileName($d)
+                $r = $name
+                if ($rel) { $r = $rel + '\' + $name }
+                if (@($ex | Where-Object { $_ -ieq $r }).Count -gt 0) { continue }
+                if ($present -and [IO.File]::Exists([IO.Path]::Combine($d, $present))) { continue }
+                $out.Add($r.Replace('\', '/') + '/')
+                & $walk $d $r
+            }
+        }
+        & $walk $dir ''
+        @{ ExitCode = 0; Output = $out.ToArray() }
+    }
 }
 
 Describe 'Invoke-MirrorRun' {
@@ -76,8 +113,10 @@ Describe 'Invoke-MirrorRun' {
         $script:calls = New-Object System.Collections.Generic.List[object]
         $script:toasts = New-Object System.Collections.Generic.List[string]
         $script:responder = $null
+        $script:seq = New-Object System.Collections.Generic.List[string]
         Mock Invoke-Rclone {
             $script:calls.Add([string[]]$Arguments)
+            $script:seq.Add([string]$Arguments[0])
             $r = $null
             if ($script:responder) { $r = & $script:responder ([string[]]$Arguments) }
             if ($null -eq $r) { $r = @{} }
@@ -101,6 +140,8 @@ Describe 'Invoke-MirrorRun' {
         $script:cryptCalls = New-Object System.Collections.Generic.List[object]
         $script:catResponder = $null
         $script:cryptResponder = $null
+        $script:dirCalls = New-Object System.Collections.Generic.List[object]
+        $script:dirResponder = $null
         Mock Invoke-RcloneOutput {
             $r = $null
             if ($Arguments[0] -eq 'cryptdecode') {
@@ -112,7 +153,16 @@ Describe 'Invoke-MirrorRun' {
                 }
                 return $r
             }
+            if (Test-DirListing ([string[]]$Arguments)) {
+                # the region directory listing of the PC folder (dirCalls): a fake of rclone's, unless
+                # $script:dirResponder answers it
+                $script:dirCalls.Add([string[]]$Arguments)
+                if ($script:dirResponder) { $r = & $script:dirResponder ([string[]]$Arguments) }
+                if ($null -eq $r) { $r = Get-FakeDirListing ([string[]]$Arguments) }
+                return $r
+            }
             $script:catCalls.Add([string[]]$Arguments)
+            $script:seq.Add('out:' + [string]$Arguments[0])
             if ($script:catResponder) { $r = & $script:catResponder ([string[]]$Arguments) }
             if ($null -eq $r) { $r = @{ ExitCode = 3; Output = [string[]]@() } }
             $r
@@ -1881,6 +1931,255 @@ Describe 'Invoke-MirrorRun' {
             @($r.Ran) | Should -Be @('Alpha')
         }
     }
+
+    Context 'reconcile before syncing' {
+        BeforeAll {
+            function Get-DirId { param([string]$Path) [string](Read-DirectoryId -Path $Path).Id }
+            function Get-Issue {
+                param($Config, [string]$Pair)
+                @((Get-MirrorState -StateDir $Config.StateDir).LastRunInfo.Issues | Where-Object { $_.Pair -eq $Pair })
+            }
+            function Get-BisyncLocals { @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { [string]$_[1] }) }
+            function Get-Bisync {
+                # the arguments of the first bisync of -Local
+                param([string]$Local)
+                foreach ($c in $script:calls) { if ($c[0] -eq 'bisync' -and $c[1] -eq $Local) { return $c } }
+            }
+            function Get-RemoteCalls { param([string]$Verb) @($script:catCalls | Where-Object { $_[0] -eq $Verb }) }
+            function New-MoveResponder {
+                # PikPak as the moves see it: the source of a move (a place ending in one of -Sources) is there, every
+                # other place is free; moveto exits 0, or -MovetoExit for a source matching -FailFrom.
+                param([string[]]$Sources, [string]$FailFrom, [int]$MovetoExit = 1)
+                $src = $Sources; $ff = $FailFrom; $mx = $MovetoExit
+                {
+                    param($a)
+                    if ($a[0] -eq 'lsf' -and @($a) -contains '--max-depth') {
+                        foreach ($s in $src) { if ($a[1] -like ('*/' + $s)) { return @{ ExitCode = 0; Output = [string[]]@() } } }
+                        return @{ ExitCode = 3; Output = [string[]]@() }
+                    }
+                    if ($a[0] -eq 'moveto') {
+                        if ($ff -and $a[1] -like ('*/' + $ff)) { return @{ ExitCode = $mx; Output = [string[]]@() } }
+                        return @{ ExitCode = 0; Output = [string[]]@() }
+                    }
+                    $null
+                }.GetNewClosure()
+            }
+        }
+
+        It 'an unchanged tree makes no PikPak request (no lsf, no moveto) and indexes every directory after the sync' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $sub = Join-Path $cfg.Pairs[0].Local 'Sub\Deep'
+            New-Item -ItemType Directory -Path $sub -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $script:catCalls.Clear(); $script:calls.Clear()
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'lsf').Count | Should -Be 0
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+            Get-Bisync $cfg.Pairs[0].Local | Should -Not -Contain '--resync'
+            $r.Moved | Should -Be 0
+            $index = Get-IdIndex -Config $cfg
+            foreach ($p in @($cfg.Pairs[0].Local, (Join-Path $cfg.Pairs[0].Local 'Sub'), $sub)) {
+                $id = Get-DirId $p
+                $id | Should -Not -BeNullOrEmpty
+                $index[$id].Path | Should -BeExactly $p
+                $index[$id].Kind | Should -Be 'pair'
+            }
+        }
+
+        It 'moves a moved subdirectory in PikPak before any bisync, saves the index first, and resyncs both regions' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub\Deep') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $subId = Get-DirId (Join-Path $a 'Sub')
+            $deepId = Get-DirId (Join-Path $a 'Sub\Deep')
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            $script:catCalls.Clear(); $script:calls.Clear(); $script:seq.Clear(); $script:toasts.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            $script:atBisync = $null
+            $script:rcfg = $cfg
+            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $null -eq $script:atBisync) { $script:atBisync = Get-IdIndex -Config $script:rcfg }; $null }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $mv = @(Get-RemoteCalls 'moveto')
+            $mv.Count | Should -Be 1
+            $mv[0][1] | Should -BeLike '*/watch/Alpha/Sub'
+            $mv[0][2] | Should -BeLike '*/watch/Beta/Sub'
+            $script:seq.IndexOf('out:moveto') | Should -BeLessThan $script:seq.IndexOf('bisync')
+            $script:seq.IndexOf('out:moveto') | Should -BeGreaterOrEqual 0
+            # the index was saved after the move phase, before the first bisync
+            $script:atBisync[$subId].Path | Should -BeExactly (Join-Path $b 'Sub')
+            $script:atBisync[$deepId].Path | Should -BeExactly (Join-Path $b 'Sub\Deep')
+            Get-Bisync $a | Should -Contain '--resync'
+            Get-Bisync $b | Should -Contain '--resync'
+            $r.Moved | Should -Be 1
+            @($r.Ran | Sort-Object) | Should -Be @('Alpha', 'Beta')
+            $script:toasts | Should -Contain 'Moved 1 folder(s) in PikPak to match your PC.'
+            (Get-IdIndex -Config $cfg)[$subId].Path | Should -BeExactly (Join-Path $b 'Sub')
+        }
+
+        It 'a failed move skips the regions it touches with its issue; the others still sync, their state unchanged' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local; $g = $cfg.Pairs[2].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $before = (Get-MirrorState -StateDir $cfg.StateDir).Pairs
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            $script:calls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub') -FailFrom 'watch/Alpha/Sub'
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-BisyncLocals) | Should -Be @($g)
+            foreach ($n in @('Alpha', 'Beta')) {
+                $i = @(Get-Issue $cfg $n)
+                $i.Count | Should -Be 1
+                $i[0].Kind | Should -Be 'move-failed'
+                $i[0].Message | Should -BeLike 'PikPak could not move *'
+                $i[0].Log | Should -Not -BeNullOrEmpty
+                $s = (Get-MirrorState -StateDir $cfg.StateDir).Pairs[$n]
+                $s.LastRun | Should -Be $before[$n].LastRun
+            }
+            @($r.Skipped) | Should -Contain 'Alpha'
+            @($r.Errors).Count | Should -Be 2
+            @($r.Ran) | Should -Be @('Gamma')
+            $r.Moved | Should -Be 0
+        }
+
+        It 'moves after a failed one are deferred: the regions they touch are skipped with move-deferred' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 1 },
+                @{ Name = 'Delta'; Priority = 1 }, @{ Name = 'Gamma'; Priority = 1 }, @{ Name = 'Omega'; Priority = 1 })
+            $loc = @{}; foreach ($p in $cfg.Pairs) { $loc[$p.Name] = $p.Local }
+            New-Item -ItemType Directory -Path (Join-Path $loc.Alpha 'S1') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $loc.Gamma 'S2') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $loc.Alpha 'S1') -Destination (Join-Path $loc.Beta 'S1')
+            Move-Item -LiteralPath (Join-Path $loc.Gamma 'S2') -Destination (Join-Path $loc.Delta 'S2')
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/S1', 'watch/Gamma/S2') -FailFrom 'watch/Alpha/S1'
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 1
+            @(Get-BisyncLocals) | Should -Be @($loc.Omega)
+            foreach ($n in @('Delta', 'Gamma')) {
+                $i = @(Get-Issue $cfg $n)
+                $i.Count | Should -Be 1
+                $i[0].Kind | Should -Be 'move-deferred'
+                $i[0].Message | Should -BeExactly ('Some folders could not be moved in PikPak yet; {0} will sync after they are.' -f $n)
+            }
+            $i = @(Get-Issue $cfg 'Alpha')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-failed'
+        }
+
+        It 'a duplicate-ID problem skips its region with folder-duplicate-id' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            Set-Confirmed $cfg
+            $msg = 'Two folders carry the same ID: X and Y. Open PikPak Sync to choose.'
+            Mock Update-DirectoryIds { @{ Dirs = @(); Problems = @(@{ StateKey = 'Beta'; Path = 'X'; Id = [guid]::NewGuid().ToString(); Message = 'Two folders carry the same ID: X and Y. Open PikPak Sync to choose.' }) } }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+            $i = @(Get-Issue $cfg 'Beta')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'folder-duplicate-id'
+            $i[0].Message | Should -BeExactly $msg
+            (Get-MirrorState -StateDir $cfg.StateDir).Pairs.ContainsKey('Beta') | Should -BeFalse
+        }
+
+        It 'indexes a region''s directories after its successful bisync, not after a failed one' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = 1 } } }.GetNewClosure()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $index = Get-IdIndex -Config $cfg
+            $index[(Get-DirId $a)].Path | Should -BeExactly $a
+            $index[(Get-DirId (Join-Path $a 'Sub'))].Path | Should -BeExactly (Join-Path $a 'Sub')
+            $index.ContainsKey((Get-DirId $b)) | Should -BeFalse
+            $index.ContainsKey((Get-DirId (Join-Path $b 'Sub'))) | Should -BeFalse
+            $index.Count | Should -Be 2
+        }
+
+        It 'a failed PikPak ID search skips the regions holding unknown IDs; the others sync' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            # the first run gives Beta its ID files but does not index them (its sync fails)
+            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = 1 } } }.GetNewClosure()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $script:responder = $null
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 1; Output = [string[]]@() } } }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'lsf').Count | Should -Be 1
+            $script:catCalls[0] | Should -Contain '-R'
+            @(Get-BisyncLocals) | Should -Be @($a)
+            $i = @(Get-Issue $cfg 'Beta')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'id-search-failed'
+            @($r.Ran) | Should -Be @('Alpha')
+        }
+
+        It 'a found unknown ID is merged into the index and planned again: its folder is moved' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $a = $cfg.Pairs[0].Local
+            $sub = Join-Path $a 'Sub'
+            New-Item -ItemType Directory -Path $sub -Force | Out-Null
+            $id = New-FolderId
+            $null = Write-DirectoryId -Path $sub -Id $id -Kind 'pair' -Set $false
+            Set-Confirmed $cfg
+            # PikPak has that ID file at <Alpha>\Old (the index has never seen it: a new PC)
+            $oldRaw = (ConvertTo-RawPlace -Config $cfg -Path (Join-Path $a 'Old') -Flags ('0' * @((Join-Path $a 'Old').Split('\') | Select-Object -Skip 1).Count)).Substring('pikpak:PC-Mirror/'.Length)
+            $script:catResponder = {
+                param($x)
+                if ($x[0] -eq 'lsf' -and @($x) -contains '-R') { return @{ ExitCode = 0; Output = [string[]]@($oldRaw + '/.pikpak-id') } }
+                if ($x[0] -eq 'cat') { return @{ ExitCode = 0; Output = [string[]]@(('{{"id":"{0}","kind":"pair","set":false}}' -f $id)) } }
+                if ($x[0] -eq 'lsf' -and $x[1] -like '*/watch/Alpha/Old') { return @{ ExitCode = 0; Output = [string[]]@() } }
+                if ($x[0] -eq 'lsf') { return @{ ExitCode = 3; Output = [string[]]@() } }
+                if ($x[0] -eq 'moveto') { return @{ ExitCode = 0; Output = [string[]]@() } }
+            }.GetNewClosure()
+            # decoding a PikPak path: every segment is plain ('Failed to decrypt')
+            $script:cryptResponder = {
+                param($x)
+                if (@($x) -contains '--reverse') { return $null }
+                $i = [array]::IndexOf($x, '--')
+                @{ ExitCode = 0; Output = [string[]]@($x | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tFailed to decrypt" }) }
+            }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $mv = @(Get-RemoteCalls 'moveto')
+            $mv.Count | Should -Be 1
+            $mv[0][1] | Should -BeLike '*/watch/Alpha/Old'
+            $mv[0][2] | Should -BeLike '*/watch/Alpha/Sub'
+            $r.Moved | Should -Be 1
+            (Get-IdIndex -Config $cfg)[$id].Path | Should -BeExactly $sub
+        }
+
+        It 'a region whose directories cannot be listed is skipped with dir-list-failed' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $b = $cfg.Pairs[1].Local
+            Set-Confirmed $cfg
+            $script:dirResponder = { param($x) if ($x[$x.Count - 1] -eq $b) { @{ ExitCode = 1; Output = [string[]]@() } } }.GetNewClosure()
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+            $i = @(Get-Issue $cfg 'Beta')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'dir-list-failed'
+            (Get-MirrorState -StateDir $cfg.StateDir).Pairs.ContainsKey('Beta') | Should -BeFalse
+        }
+
+        It '-OnlyFolders lists and reconciles only the listed regions' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('beta')
+            @($script:dirCalls | ForEach-Object { $_[$_.Count - 1] }) | Should -Be @($cfg.Pairs[1].Local)
+            Read-DirectoryId -Path $cfg.Pairs[0].Local | Should -BeNullOrEmpty
+            Read-DirectoryId -Path $cfg.Pairs[1].Local | Should -Not -BeNullOrEmpty
+        }
+    }
 }
 
 Describe 'Get-FolderIdentity' {
@@ -2072,6 +2371,9 @@ Describe 'Invoke-MirrorRun notifies once per problem' {
             [pscustomobject]@{ ExitCode = $exit; Bytes = $bytes; LogFile = (Get-ArgValue $Arguments '--log-file'); NeedsResync = $false; EmptyListing = $null; BudgetHit = $false; StuckUploads = [string[]]@(); TooManyDeletes = $tmd }
         }
         Mock Send-MirrorToast { $script:toasts.Add($Message) }
+        # never a real rclone call to PikPak: the region listing is faked, anything else but cryptdecode is "not found"
+        Mock Invoke-RcloneOutput { Get-FakeDirListing ([string[]]$Arguments) } -ParameterFilter { Test-DirListing ([string[]]$Arguments) }
+        Mock Invoke-RcloneOutput { @{ ExitCode = 3; Output = [string[]]@() } } -ParameterFilter { $Arguments[0] -ne 'cryptdecode' -and -not (Test-DirListing ([string[]]$Arguments)) }
         $script:bytesFor = $null
     }
 

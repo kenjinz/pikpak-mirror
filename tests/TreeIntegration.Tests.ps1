@@ -158,7 +158,10 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         [IO.File]::ReadAllText((Join-Path $script:ParentPlace 's2.txt')) | Should -BeExactly 'plain two'
         # its top level: the plain files, one encrypted directory (E), bisync's sentinel, nothing else
         $top = @(Get-ChildItem -LiteralPath $script:ParentPlace -Force | ForEach-Object { $_.Name } | Sort-Object)
-        $top | Should -Be @(@('RCLONE_TEST', 's1.txt', 's2.txt', $script:EncE) | Sort-Object)
+        # (and its directory ID file, which the PikPak ID search reads)
+        $top | Should -Be @(@('.pikpak-id', 'RCLONE_TEST', 's1.txt', 's2.txt', $script:EncE) | Sort-Object)
+        (ConvertFrom-DirectoryIdText -Text ([IO.File]::ReadAllText((Join-Path $script:ParentPlace '.pikpak-id')))).Id |
+            Should -BeExactly (Read-DirectoryId -Path $script:Parent).Id
         Test-Path -LiteralPath (Join-Path $script:ParentPlace $script:EncE) -PathType Container | Should -BeTrue
 
         # inside enc(E): the encrypted e.txt (and sentinel), and the nested plain folder B, readable
@@ -167,7 +170,7 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         $inE | Should -Contain $script:EncEtxt
         $inE | Should -Contain 'B'
         $inE | Should -Not -Contain 'e.txt'
-        @($inE | Where-Object { $_ -notin @($script:EncEtxt, 'B', (Get-EncName 'RCLONE_TEST')) }) | Should -BeNullOrEmpty
+        @($inE | Where-Object { $_ -notin @($script:EncEtxt, 'B', (Get-EncName 'RCLONE_TEST'), (Get-EncName '.pikpak-id')) }) | Should -BeNullOrEmpty
         [IO.File]::ReadAllText((Join-Path $encDir 'B\b.txt')) | Should -BeExactly 'plain b'
         # e.txt decrypts back through the crypt remote
         $r = Invoke-TestRclone @('cat', ("private,remote='pikpak:PC-Mirror/{0}':E/e.txt" -f (Get-PlainPlace -Path $script:Parent)))
@@ -221,5 +224,34 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         # and it stays in PikPak untouched (nothing deletes it either)
         [IO.File]::ReadAllText((Join-Path $staleDir $encMarker)) | Should -BeExactly 'encrypted id file'
         (Get-MirrorState -StateDir $script:Cfg.StateDir).EncryptedMarkerName | Should -BeExactly $encMarker
+    }
+
+    It 'moves a folder renamed on the PC in PikPak too (server side, not uploaded again)' {
+        if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
+        $docs = Join-Path $script:Parent 'Docs'
+        New-Item -ItemType Directory -Path $docs -Force | Out-Null
+        Write-TestFile (Join-Path $docs 'd.txt') 'doc'
+        Assert-ThrowawayConfig
+        $r1 = Invoke-MirrorRun -Config $script:Cfg -Now (Get-Date)
+        @($r1.Errors) | Should -BeNullOrEmpty
+        $id = (Read-DirectoryId -Path $docs).Id
+        $docsPlace = Join-Path $script:ParentPlace 'Docs'
+        [IO.File]::ReadAllText((Join-Path $docsPlace 'd.txt')) | Should -BeExactly 'doc'
+        # a file only PikPak has: it can only reach the new place by a move
+        Write-TestFile (Join-Path $docsPlace 'cloud-only.txt') 'cloud'
+
+        Rename-Item -LiteralPath $docs -NewName 'Papers'
+        Assert-ThrowawayConfig
+        $r2 = Invoke-MirrorRun -Config $script:Cfg -Now (Get-Date)
+        @($r2.Errors) | Should -BeNullOrEmpty
+        $r2.Moved | Should -Be 1
+        @($r2.Ran) | Should -Contain 'Parent'
+        $papersPlace = Join-Path $script:ParentPlace 'Papers'
+        Test-Path -LiteralPath $docsPlace | Should -BeFalse
+        [IO.File]::ReadAllText((Join-Path $papersPlace 'cloud-only.txt')) | Should -BeExactly 'cloud'
+        [IO.File]::ReadAllText((Join-Path $papersPlace 'd.txt')) | Should -BeExactly 'doc'
+        # the resync after the move brought the PikPak-only file down to the moved folder on the PC
+        [IO.File]::ReadAllText((Join-Path $script:Parent 'Papers\cloud-only.txt')) | Should -BeExactly 'cloud'
+        (Get-IdIndex -Config $script:Cfg)[$id].Path | Should -BeExactly (Join-Path $script:Parent 'Papers')
     }
 }

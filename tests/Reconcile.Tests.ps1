@@ -1408,3 +1408,42 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
         $script:Calls.Count | Should -Be 0
     }
 }
+
+Describe 'Reconcile: Get-RegionForPath finds the region that holds a PC path' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+        $script:regs = @(
+            @{ StateKey = 'Outer'; Local = 'Q:\Data' },
+            @{ StateKey = 'private:Inner'; Local = 'Q:\Data\Vault' },
+            @{ StateKey = 'Other'; Local = 'Q:\DataX' }
+        )
+        function Get-Owner { param([string]$Path) $r = Get-RegionForPath -Regions $script:regs -Path $Path; if ($null -ne $r) { $r.StateKey } }
+    }
+
+    It 'the region root itself and a path under it belong to that region' {
+        Get-Owner 'Q:\Data' | Should -Be 'Outer'
+        Get-Owner 'Q:\Data\a\b' | Should -Be 'Outer'
+    }
+
+    It 'a nested region root is the closer ancestor' {
+        Get-Owner 'Q:\Data\Vault' | Should -Be 'private:Inner'
+        Get-Owner 'Q:\Data\Vault\deep\er' | Should -Be 'private:Inner'
+        Get-Owner 'Q:\Data\Vault2' | Should -Be 'Outer'
+    }
+
+    It 'compares by prefix keys, case-insensitively, and not by a bare string prefix' {
+        Get-Owner 'q:\data\VAULT\x\' | Should -Be 'private:Inner'
+        Get-Owner 'Q:\DataX\y' | Should -Be 'Other'
+        Get-Owner 'Q:\Dat' | Should -BeNullOrEmpty
+        Get-Owner 'R:\Data' | Should -BeNullOrEmpty
+    }
+
+    It 'a temporary .pikpak-move- place belongs to the region around it' {
+        Get-Owner 'Q:\Data\a.pikpak-move-0123abcd' | Should -Be 'Outer'
+        Get-Owner 'Q:\Data\Vault.pikpak-move-0123abcd' | Should -Be 'Outer'
+    }
+
+    It 'no regions: $null' {
+        Get-RegionForPath -Regions @() -Path 'Q:\Data' | Should -BeNullOrEmpty
+    }
+}

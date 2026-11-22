@@ -80,6 +80,43 @@ BeforeAll {
 
     function Get-Bisyncs { @($script:calls | Where-Object { $_[0] -eq 'bisync' }) }
     function Get-Purges { @($script:calls | Where-Object { $_[0] -eq 'purge' }) }
+
+    function Test-DirListing {
+        # True for the region directory listing (Get-RegionDirectories): `rclone lsf -R --dirs-only ...`.
+        param([string[]]$A)
+        $A[0] -eq 'lsf' -and @($A) -contains '--dirs-only'
+    }
+
+    function Get-FakeDirListing {
+        # What `rclone lsf -R --dirs-only --filter-from <f> [--exclude-if-present <n>] <dir>` lists, for the tests:
+        # every directory under <dir> as 'a/b/', leaving out the filter file's '- /<rel>/**' excludes and folders
+        # holding the --exclude-if-present file (with everything under them). Exit 3 when <dir> is missing.
+        param([string[]]$A)
+        $dir = $A[$A.Count - 1]
+        if (-not [IO.Directory]::Exists($dir)) { return @{ ExitCode = 3; Output = [string[]]@() } }
+        $filter = Get-ArgValue $A '--filter-from'
+        $ex = New-Object System.Collections.Generic.List[string]
+        if ($filter -and [IO.File]::Exists($filter)) {
+            foreach ($l in [IO.File]::ReadAllLines($filter)) { if ($l -match '^- /(.+)/\*\*$') { $ex.Add($Matches[1].Replace('/', '\')) } }
+        }
+        $present = Get-ArgValue $A '--exclude-if-present'
+        $out = New-Object System.Collections.Generic.List[string]
+        $walk = $null
+        $walk = {
+            param($abs, $rel)
+            foreach ($d in @([IO.Directory]::GetDirectories($abs) | Sort-Object)) {
+                $name = [IO.Path]::GetFileName($d)
+                $r = $name
+                if ($rel) { $r = $rel + '\' + $name }
+                if (@($ex | Where-Object { $_ -ieq $r }).Count -gt 0) { continue }
+                if ($present -and [IO.File]::Exists([IO.Path]::Combine($d, $present))) { continue }
+                $out.Add($r.Replace('\', '/') + '/')
+                & $walk $d $r
+            }
+        }
+        & $walk $dir ''
+        @{ ExitCode = 0; Output = $out.ToArray() }
+    }
 }
 
 Describe 'Get-BisyncSessionName' {
@@ -330,6 +367,10 @@ Describe 'Invoke-MirrorFolderConversion' {
             [pscustomobject]@{ ExitCode = $exit; Bytes = [long]0; LogFile = (Get-ArgValue $Arguments '--log-file'); NeedsResync = $false; EmptyListing = $null; BudgetHit = $bh; StuckUploads = [string[]]@(); TooManyDeletes = [bool]$r['TooManyDeletes'] }
         }
         Mock Send-MirrorToast { $script:toasts.Add($Message) }
+        # never a real rclone call to PikPak from the sync's reconcile pass: the region listing is faked, a PikPak
+        # listing, read or move is "not found"
+        Mock Invoke-RcloneOutput { Get-FakeDirListing ([string[]]$Arguments) } -ParameterFilter { Test-DirListing ([string[]]$Arguments) }
+        Mock Invoke-RcloneOutput { @{ ExitCode = 3; Output = [string[]]@() } } -ParameterFilter { $Arguments[0] -ne 'cryptdecode' -and -not (Test-DirListing ([string[]]$Arguments)) }
         $script:root = New-TestRoot
         $script:docs = Join-Path $script:root 'watch\Docs'
     }

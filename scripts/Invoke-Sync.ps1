@@ -36,6 +36,7 @@ catch {
 
 $summary = 'Sync finished. Ran: {0}. Skipped: {1}. Errors: {2}.' -f `
     (@($result.Ran) -join ', '), (@($result.Skipped) -join ', '), (@($result.Errors) -join ' | ')
+if ([int]$result.Moved -gt 0) { $summary += ' Moved {0} folder(s) in PikPak to match your PC.' -f [int]$result.Moved }
 try { Write-MirrorLog -Config $config -Message $summary } catch { }
 Write-Output $summary
 
