@@ -361,7 +361,7 @@ async function checkUseKey() {
   settings.noKey = false;
   const rows = d.source === 'backup' ? asList(d.folders).map(encRow).filter(Boolean) : [];
   if (!rows.length) { await keyAcceptedWithoutList(); return; }
-  showFound(rows);
+  showFound(rows, asList(d.pairs));
 }
 
 /** The key works but PikPak has no usable list: the folders are connected one by one (Reconnect). */
@@ -371,14 +371,14 @@ async function keyAcceptedWithoutList() {
   await loadRemote();
 }
 
-function showFound(rows) {
+function showFound(rows, pairsOfFound) {
   const mine = new Set(privatePaths(settings.config).map(p => String(p.Name || '').toLowerCase()));
   for (const r of rows) {
     if (mine.has(r.name.toLowerCase())) { r.locked = true; r.note = 'Already set up on this PC.'; }
   }
   tickDefaults(rows);
   const waiting = pausedForKey();
-  settings.found = { rows, waiting };
+  settings.found = { rows, waiting, pairs: pairsOfFound };
   settings.keyPhase = 'found';
   renderFound();
 }
@@ -420,7 +420,12 @@ function renderFound() {
 /** The ticked rows as raw PrivatePaths entries (the backup's own fields kept) with the place chosen for this PC. */
 function restoreEntries() {
   return settings.found.rows.filter(r => r.on && r.path && !r.locked).map(r => {
-    if (r.src.entry) return { ...r.src.entry, Path: r.path };
+    if (r.src.entry) {
+      // FromPath: where the backup had the folder, so the pairs inside it move with it.
+      const moved = { ...r.src.entry, Path: r.path };
+      if (r.src.entry.Path) moved.FromPath = String(r.src.entry.Path);
+      return moved;
+    }
     const e = { Path: r.path, Name: r.name };
     if (r.src.id) e.Id = String(r.src.id);
     return e;
@@ -438,7 +443,7 @@ async function restoreFound() {
   say('setFoundMsg', 'Restoring' + ELLIPSIS, 'busy');
   let r;
   try {
-    r = await call('private.restore', { entries });
+    r = await call('private.restore', { entries, encryptedPairs: asList(settings.found.pairs) });
   } catch (e) {
     settings.keyBusy = false;
     $('#setFoundCancel').disabled = false;

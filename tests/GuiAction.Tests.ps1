@@ -3052,6 +3052,28 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             $state.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $script:S.Path))
         }
 
+        It 'private.restore adds the synced folders inside a restored folder, moved with it, and not twice' {
+            $elsewhere = Join-Path $script:S.Root 'Moved\Vault'
+            $hp = @{ Name = 'Inner'; Local = (Join-Path $script:Vault 'Inner'); Remote = 'D/Docs/Vault/Inner'; Priority = 2; Id = '33333333-aaaa-4bbb-8ccc-000000000009' }
+            $stray = @{ Name = 'Stray'; Local = (Join-Path $script:S.Root 'Elsewhere\Stray'); Remote = 'D/Elsewhere/Stray'; Priority = 3 }
+            $e = @(@{ Path = $elsewhere; FromPath = $script:Vault; Name = 'Vault'; Id = $script:GidV })
+            $r = Invoke-Req (New-Req 'private.restore' @{ entries = $e; encryptedPairs = @($hp, $stray) }) $script:S.Path
+            $r.ok | Should -BeTrue
+            (@($r.data.addedPairs) -join ',') | Should -Be 'Inner'
+            $raw = Get-RawMirrorConfig -Path $script:S.Path
+            $inner = @($raw.Pairs) | Where-Object { $_.Name -eq 'Inner' }
+            $inner.Local | Should -Be (Join-Path $elsewhere 'Inner')
+            $inner.Id | Should -Be $hp.Id
+            $inner.ContainsKey('holdsEncrypted') | Should -BeFalse
+            (@($raw.Pairs) | Where-Object { $_.Name -eq 'Stray' }) | Should -BeNullOrEmpty
+            @($raw.PrivatePaths)[0].ContainsKey('FromPath') | Should -BeFalse
+            @($raw.PrivatePaths)[0].Path | Should -Be $elsewhere
+            # a second restore of the same folder adds nothing again
+            $again = Invoke-Req (New-Req 'private.restore' @{ entries = $e; encryptedPairs = @($hp) }) $script:S.Path
+            $again.ok | Should -BeTrue
+            @((Get-RawMirrorConfig -Path $script:S.Path).Pairs | Where-Object { $_.Name -eq 'Inner' }).Count | Should -Be 1
+        }
+
         It 'private.restore leaves pairs the owner paused alone' {
             $e = @(@{ Path = $script:Vault; Name = 'Vault'; Id = $script:GidV })
             $r = Invoke-Req (New-Req 'private.restore' @{ entries = $e }) $script:S.Path
@@ -3655,38 +3677,142 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             @($r.data.restored.problems).Count | Should -Be 0
         }
     }
+    Context 'pairs inside encrypted folders' {
+        BeforeEach {
+            $script:Gid9 = '11111111-aaaa-4bbb-8ccc-000000000009'
+            $script:Remotes = @('pikpak:', 'private:')
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('{"total":6442450944,"used":0}') } -ParameterFilter { $RcloneArgs[0] -eq 'about' }
+            Mock Register-MirrorTasks { New-StepResult 'registered' }
+            Mock New-MirrorLocalFolders { New-StepResult 'folders' }
+            Mock Publish-ConfigBackup { @{ Uploaded = $true; Skipped = $false; Error = $null } }
+            Mock Get-GuiBestDrive { $TestDrive + [string][char]92 }
+        }
+
+        It 'finish with restore puts back a synced folder that lay inside the restored encrypted folder' {
+            $c = New-RestoreCase -WithKey
+            $c.Restore['encryptedPairs'] = @(@{ Name = 'Inner'; Local = (Join-Path $c.Vault 'Inner'); Remote = 'D/Docs/Vault/Inner'; Priority = 2; Id = $script:Gid9; holdsEncrypted = $true })
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            @($raw.Pairs | ForEach-Object { $_.Name }) | Should -Be @('Docs', 'Music', 'Inner')
+            $inner = @($raw.Pairs) | Where-Object { $_.Name -eq 'Inner' }
+            $inner.Local | Should -Be (Join-Path $c.Vault 'Inner')
+            $inner.Id | Should -Be $script:Gid9
+            $inner.ContainsKey('holdsEncrypted') | Should -BeFalse
+        }
+
+        It 'finish with restore moves that folder with its encrypted folder when it was placed elsewhere' {
+            $c = New-RestoreCase -WithKey
+            $moved = Join-Path (Split-Path -Parent $c.Docs) 'Elsewhere\Vault'
+            $c.Restore.privatePaths[0]['FromPath'] = $c.Vault
+            $c.Restore.privatePaths[0]['Path'] = $moved
+            $c.Restore['encryptedPairs'] = @(
+                @{ Name = 'Inner'; Local = (Join-Path $c.Vault 'Inner\Deep'); Remote = 'x'; Priority = 2; Id = $script:Gid9 }
+                @{ Name = 'Unrelated'; Local = (Join-Path (Split-Path -Parent $c.Docs) 'Nowhere\Else'); Remote = 'y'; Priority = 3 }
+            )
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            (@($raw.Pairs) | Where-Object { $_.Name -eq 'Inner' }).Local | Should -Be (Join-Path $moved 'Inner\Deep')
+            (@($raw.Pairs) | Where-Object { $_.Name -eq 'Unrelated' }) | Should -BeNullOrEmpty
+            @($raw.PrivatePaths)[0].Path | Should -Be $moved
+            @($raw.PrivatePaths)[0].ContainsKey('FromPath') | Should -BeFalse
+        }
+
+        It 'finish with restore leaves those folders out when the key was skipped' {
+            $c = New-RestoreCase -KeySkipped
+            $c.Restore['encryptedPairs'] = @(@{ Name = 'Inner'; Local = (Join-Path $c.Vault 'Inner'); Remote = 'x'; Priority = 2; Id = $script:Gid9 })
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            @((Get-RawMirrorConfig -Path $c.ConfigPath).Pairs | ForEach-Object { $_.Name }) | Should -Be @('Docs', 'Music')
+        }
+
+        It 'finish with restore leaves them out when their encrypted folder was not ticked' {
+            $c = New-RestoreCase -WithKey
+            $c.Restore['encryptedPairs'] = @(@{ Name = 'Inner'; Local = 'D:\NotRestored\Inner'; Remote = 'x'; Priority = 2 })
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            @((Get-RawMirrorConfig -Path $c.ConfigPath).Pairs | ForEach-Object { $_.Name }) | Should -Be @('Docs', 'Music')
+        }
+
+        It 'setup.usekey returns the pairs of the encrypted backup' {
+            $raw = @{
+                Remote = 'pikpak'; Pairs = @(@{ Name = 'Inner'; Local = 'D:\P\E\Inner'; Remote = 'D/P/E/Inner'; Priority = 2; Id = $script:Gid9 })
+                PrivatePaths = @(@{ Path = 'D:\P\E'; Name = 'E'; Id = $script:Gid3 })
+            }
+            $docs = ConvertTo-BackupDocuments -RawConfig $raw -Now ([datetime]'2026-11-20T09:00:00Z').ToUniversalTime() -PcName 'OLD-PC'
+            $script:EncText = $docs.Encrypted
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:EncText -split "`n") } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq 'private:.pikpak-sync-encrypted.json' }
+            $res = Get-GuiEncryptedRestoreList -Ctx @{ Config = $null }
+            $res.source | Should -Be 'backup'
+            @($res.pairs).Count | Should -Be 1
+            $res.pairs[0].Id | Should -Be $script:Gid9
+            $res.pairs[0].Local | Should -Be 'D:\P\E\Inner'
+        }
+    }
 }
 
 Describe 'Write-GuiEntryMarker: privacy' {
     BeforeEach {
         $script:Root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        $script:Enc = Join-Path $script:Root 'E'
-        $script:Inner = Join-Path $script:Enc 'B'
+        $script:Enc = Join-Path $script:Root 'SecretVaultX7'
+        $script:Inner = Join-Path $script:Enc 'BinsideX7'
         $script:Outer = Join-Path $script:Root 'Plain'
         New-Item -ItemType Directory -Path $script:Inner, $script:Outer -Force | Out-Null
         $script:Cfg = @{
-            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
-            PrivatePaths = @(@{ Path = $script:Enc; Name = 'E'; Id = 'enc-e' })
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            PrivatePaths = @(@{ Path = $script:Enc; Name = 'SecretVaultX7'; Id = 'enc-e' })
             Pairs = @(
-                @{ Name = 'B'; Local = $script:Inner; Remote = 'X/E/B'; Priority = 2; Id = 'id-b' }
+                @{ Name = 'BinsideX7'; Local = $script:Inner; Remote = 'X/SecretVaultX7/BinsideX7'; Priority = 2; Id = '44444444-aaaa-4bbb-8ccc-00000000000b' }
                 @{ Name = 'Plain'; Local = $script:Outer; Remote = 'X/Plain'; Priority = 3; Id = 'id-plain' }
             )
+        }
+        $script:CryptOk = $true
+        $script:TreeCryptCache = $null
+        Mock Invoke-RcloneOutput {
+            if (-not $script:CryptOk) { return [pscustomobject]@{ ExitCode = 1; Output = @(); Errors = @('boom') } }
+            $names = @($Arguments | Select-Object -Skip 4)
+            [pscustomobject]@{ ExitCode = 0; Errors = @(); Output = @($names | ForEach-Object { $_ + "`t" + 'zq' + $_.ToLowerInvariant().Replace('x7', '9k') }) }
         }
         function Read-TestMarkerText { param([string]$Dir) [IO.File]::ReadAllText((Join-Path $Dir '.pikpak-sync.json')) }
     }
 
     It 'leaves lastPath out of the ID file of a pair inside an encrypted folder' {
         $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
-        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'B' -Local $script:Inner -Remote 'X/E/B' -Id 'id-b'
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'BinsideX7' -Local $script:Inner -Remote 'X/SecretVaultX7/BinsideX7' -Id '44444444-aaaa-4bbb-8ccc-00000000000b'
         $text = Read-TestMarkerText $script:Inner
         $text | Should -Not -Match 'lastPath'
-        $text | Should -Not -Match ([regex]::Escape($script:Enc.Replace('\', '\')))
-        ($text | ConvertFrom-Json).id | Should -Be 'id-b'
+        $text | Should -Not -Match ([regex]::Escape($script:Enc.Replace('\', '\\')))
+        ($text | ConvertFrom-Json).id | Should -Be '44444444-aaaa-4bbb-8ccc-00000000000b'
     }
 
-    It 'still writes lastPath for a pair that is not inside an encrypted folder' {
+    It 'names the tree place with encrypted names, never the encrypted folder plain name' {
         $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
-        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'Plain' -Local $script:Outer -Remote 'X/Plain' -Id 'id-plain'
-        ($(Read-TestMarkerText $script:Outer) | ConvertFrom-Json).lastPath | Should -Be $script:Outer
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'BinsideX7' -Local $script:Inner -Remote 'X/SecretVaultX7/BinsideX7' -Id '44444444-aaaa-4bbb-8ccc-00000000000b'
+        $pk = [string](Read-TestMarkerText $script:Inner | ConvertFrom-Json).pikpak
+        $pk | Should -Match '^pikpak:PC-Mirror/'
+        # the encrypted folder is spelled with its encrypted name; the synced folder itself keeps its own plain name
+        $pk | Should -Match 'zqsecretvault9k/BinsideX7$'
+        $pk | Should -Not -Match 'SecretVaultX7'
+    }
+
+    It 'writes an empty pikpak value when the encrypted names cannot be had' {
+        $script:CryptOk = $false
+        $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'BinsideX7' -Local $script:Inner -Remote 'X/SecretVaultX7/BinsideX7' -Id '44444444-aaaa-4bbb-8ccc-00000000000b'
+        $m = Read-FolderMarker -Path $script:Inner
+        $m.Invalid | Should -BeNullOrEmpty
+        $m.Id | Should -Be '44444444-aaaa-4bbb-8ccc-00000000000b'
+        [string]$m.PikPak | Should -Be ''
+        $m.LastPath | Should -BeNullOrEmpty
+        Read-TestMarkerText $script:Inner | Should -Not -Match 'SecretVault'
+    }
+
+    It 'still writes lastPath and the plain place for a pair that is not inside an encrypted folder' {
+        $ctx = @{ Config = $script:Cfg; Now = [datetime]'2026-11-22T10:00:00' }
+        Write-GuiEntryMarker -Ctx $ctx -Kind 'pair' -Name 'Plain' -Local $script:Outer -Remote 'X/Plain' -Id '44444444-aaaa-4bbb-8ccc-00000000000c'
+        $j = Read-TestMarkerText $script:Outer | ConvertFrom-Json
+        $j.lastPath | Should -Be $script:Outer
+        $j.pikpak | Should -Be 'pikpak:PC-Mirror/X/Plain'
     }
 }

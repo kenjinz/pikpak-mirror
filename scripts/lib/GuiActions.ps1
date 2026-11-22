@@ -1249,6 +1249,26 @@ function Write-GuiEntryMarker {
         for ($i = 0; $i -lt $segs.Count - 1; $i++) { if ($segs[$i].Encrypted) { $inEncrypted = $true; break } }
     }
     catch { $inEncrypted = $true }
+    if ($inEncrypted) {
+        # The place of a folder inside an encrypted one comes from the tree (encrypted names), never from its plain
+        # Remote, which spells the encrypted folder's name. An encrypted folder inside another one has a place that
+        # spells its plain names, and when the names cannot be had there is none: the ID file then holds an empty
+        # pikpak value, which Get-GuiMarkerPlace treats as no place.
+        $rp = ''
+        if ($Kind -ne 'private') {
+            try {
+                $lkey = ConvertTo-PrefixKey (ConvertTo-MirrorPath $Local)
+                $entry = $null
+                foreach ($x in @(@($cfg['Pairs']) | Where-Object { $_ })) {
+                    if ((ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$x['Local']))) -ceq $lkey) { $entry = $x; break }
+                }
+                if ($null -eq $entry) { $entry = @{ Local = $Local; Name = $Name; Id = $Id; Remote = $Remote; Priority = 3 } }
+                $sf = New-SyncFolder -Config $cfg -Pair $entry
+                if (-not [string]::IsNullOrEmpty([string]$sf.RemotePath)) { $rp = [string]$sf.RemotePath }
+            }
+            catch { $rp = '' }
+        }
+    }
     $null = Write-FolderMarker -Folder @{ Kind = $Kind; Name = $Name; Local = $Local; RemotePath = $rp; Id = $Id; InEncrypted = $inEncrypted } -Now $Ctx.Now -Force
 }
 

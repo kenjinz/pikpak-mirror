@@ -633,14 +633,19 @@ export function restoreArg() {
       delete p.Resolved;
       pairs.push(p);
     } else if (r.src.entry) {
-      privatePaths.push({ ...r.src.entry, Path: r.path });
+      // FromPath: where the backup had the folder, so the pairs inside it move with it when it is placed elsewhere.
+      const e = { ...r.src.entry, Path: r.path };
+      if (r.src.entry.Path) e.FromPath = String(r.src.entry.Path);
+      privatePaths.push(e);
     } else {
       const e = { Path: r.path, Name: r.name };
       if (r.src.id) e.Id = String(r.src.id);
       privatePaths.push(e);
     }
   }
-  const arg = { pairs, privatePaths, globalFilters: (b && !rs.fromScan && typeof b.GlobalFilters === 'string') ? b.GlobalFilters : '', keySkipped: rs.keySkipped };
+  // Synced folders inside the encrypted folders (only in the encrypted backup); the app keeps those under ticked folders.
+  const encryptedPairs = rs.encrypted && !rs.keySkipped ? asList(rs.encrypted.pairs) : [];
+  const arg = { pairs, privatePaths, encryptedPairs, globalFilters: (b && !rs.fromScan && typeof b.GlobalFilters === 'string') ? b.GlobalFilters : '', keySkipped: rs.keySkipped };
   if (b && !rs.fromScan && b.Config) arg.settings = b.Config;
   if (b && !rs.fromScan) arg.saved = String(b.Saved || '');
   return arg;

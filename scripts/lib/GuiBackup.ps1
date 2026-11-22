@@ -72,7 +72,8 @@ function Get-GuiEncryptedRestoreList {
     # The encrypted folders the key opens: @{ source = 'backup'|'idfiles'; folders = @(@{ name; id; lastPath; paused;
     # entry; resolved }) } (resolved: where lastPath goes on this PC, as a Pair's Resolved). From the companion file in the encrypted remote when it is a valid backup that lists at least one
     # folder (entry = the raw entry of the config); otherwise one row per folder in the remote with its ID file
-    # (entry = $null).
+    # (entry = $null). pairs: from the backup, the synced folders that lie inside the encrypted folders (the readable
+    # backup leaves them out); none for the ID-file list.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $names = Get-GuiKeyRemotes -Ctx $Ctx
     $remote = $names.Private + ':'
@@ -88,7 +89,7 @@ function Get-GuiEncryptedRestoreList {
                 $rows.Add(@{ name = [string]$e['Name']; id = $id; lastPath = $last; paused = ($e['Paused'] -eq $true); entry = $e; resolved = (Get-GuiRestorePathInfo -Path $last) })
             }
             # A companion file that lists no encrypted folder says nothing about what PikPak holds.
-            if ($rows.Count -gt 0) { return @{ source = 'backup'; folders = $rows.ToArray() } }
+            if ($rows.Count -gt 0) { return @{ source = 'backup'; folders = $rows.ToArray(); pairs = @(@($doc.Pairs) | Where-Object { $_ -is [hashtable] }) } }
         }
     }
     # No usable companion file: what PikPak itself holds. Get-GuiRemotePrivateNames needs a config for the remote
@@ -110,7 +111,7 @@ function Get-GuiEncryptedRestoreList {
         }
         $rows.Add(@{ name = $n; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last) })
     }
-    @{ source = 'idfiles'; folders = $rows.ToArray() }
+    @{ source = 'idfiles'; folders = $rows.ToArray(); pairs = @() }
 }
 
 function Get-GuiExistingKeyState {
@@ -258,6 +259,59 @@ function Test-GuiPairHoldsPrivate {
     $false
 }
 
+function Get-GuiEncryptedPairRows {
+    # args.encryptedPairs (setup.finish restore / private.restore), checked: one hashtable per synced folder that lies
+    # inside an encrypted folder, plain values only, with a Local. The backup-only fields are dropped. Emitted unrolled; callers wrap in @().
+    param([AllowNull()][object[]]$Rows)
+    $out = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        if ($row -isnot [hashtable]) { throw (New-GuiException 'bad-request' 'The folder list is not valid.') }
+        $p = @{}
+        foreach ($k in @($row.Keys)) {
+            $v = $row[$k]
+            if ($v -is [string] -or $v -is [bool] -or $v -is [int] -or $v -is [long] -or $v -is [double]) { $p[[string]$k] = $v }
+        }
+        foreach ($k in @('Resolved', 'holdsEncrypted')) { if ($p.ContainsKey($k)) { $p.Remove($k) } }
+        if ([string]::IsNullOrWhiteSpace([string]$p['Local'])) { throw (New-GuiException 'bad-request' 'The folder list is not valid.') }
+        $out.Add($p)
+    }
+    $out.ToArray()
+}
+
+function ConvertTo-GuiRestoredEncryptedPairs {
+    # The pairs inside restored encrypted folders, ready for the config: only a pair whose Local lies under one of
+    # -Entries (restored PrivatePaths entries) is kept, with that part of its path moved to the entry's new Path (the
+    # owner may place the folder elsewhere on this PC). An entry's FromPath is where the backup had it; without one
+    # the entry was not moved. The deepest matching entry wins. Emitted unrolled; callers wrap in @().
+    param([AllowNull()][object[]]$Pairs, [AllowNull()][object[]]$Entries)
+    $targets = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($e in @($Entries)) {
+        if ($null -eq $e) { continue }
+        $from = [string]$e['FromPath']
+        if ([string]::IsNullOrWhiteSpace($from)) { $from = [string]$e['Path'] }
+        try {
+            $fromPath = ConvertTo-MirrorPath $from
+            $toPath = ConvertTo-MirrorPath ([string]$e['Path'])
+            $targets.Add(@{ FromPath = $fromPath; FromKey = (ConvertTo-PrefixKey $fromPath); ToPath = $toPath; ToKey = (ConvertTo-PrefixKey $toPath) })
+        }
+        catch { }
+    }
+    foreach ($p in @($Pairs)) {
+        if ($p -isnot [hashtable]) { continue }
+        $local = $null; $key = $null
+        try { $local = ConvertTo-MirrorPath ([string]$p['Local']); $key = ConvertTo-PrefixKey $local } catch { continue }
+        $best = $null
+        foreach ($t in $targets) {
+            if ($key.StartsWith($t.FromKey, [StringComparison]::Ordinal) -and ($null -eq $best -or $t.FromKey.Length -gt $best.FromKey.Length)) { $best = $t }
+        }
+        if ($null -eq $best) { continue }
+        $copy = @{} + $p
+        if ($best.FromKey -cne $best.ToKey) { $copy['Local'] = $best.ToPath + $local.Substring($best.FromPath.Length) }
+        $copy
+    }
+}
+
 function Get-GuiRestoreEntries {
     # args.entries of private.restore, checked: one hashtable per encrypted folder (Path in canonical spelling, Name,
     # Id when given and valid, Paused and any other plain per-folder field the backup carried). Anything that is not a
@@ -333,7 +387,28 @@ function Invoke-GuiActionPrivateRestore {
     }
 
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + @($added.ToArray())
+    # FromPath (where the backup had the folder) only steers the pairs below; it is not a config field.
+    $addedClean = @($added.ToArray() | ForEach-Object { $c = @{} + $_; if ($c.ContainsKey('FromPath')) { $c.Remove('FromPath') }; $c })
+    $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + $addedClean
+    # Synced folders that lie inside the folders just restored (the readable backup left them out), moved with them.
+    # One that is already configured (same name, ID or place) is not added again.
+    $addedPairs = New-Object System.Collections.Generic.List[string]
+    $pairList = New-Object System.Collections.Generic.List[object]
+    foreach ($x in @(@($raw['Pairs']) | Where-Object { $_ })) { $pairList.Add($x) }
+    $hiddenPairs = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs @(Get-GuiEncryptedPairRows -Rows @(Get-GuiArg $Ctx 'encryptedPairs' @())) -Entries $added.ToArray())
+    foreach ($hp in $hiddenPairs) {
+        $dup = $false
+        $hpKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$hp['Local']))
+        foreach ($x in $pairList) {
+            $sameId = (-not [string]::IsNullOrEmpty([string]$hp['Id'])) -and ([string]$x['Id'] -ieq [string]$hp['Id'])
+            $xKey = $null; try { $xKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$x['Local'])) } catch { }
+            if ($sameId -or [string]$x['Name'] -ieq [string]$hp['Name'] -or $xKey -ceq $hpKey) { $dup = $true; break }
+        }
+        if ($dup) { continue }
+        $pairList.Add($hp)
+        $addedPairs.Add([string]$hp['Name'])
+    }
+    $raw['Pairs'] = $pairList.ToArray()
     $privKeys = @(Get-GuiPrivateKeys -Entries @($raw['PrivatePaths']))
     $resumed = New-Object System.Collections.Generic.List[string]
     $still = New-Object System.Collections.Generic.List[string]
@@ -361,7 +436,7 @@ function Invoke-GuiActionPrivateRestore {
         return @{ saved = $false; added = @($added | ForEach-Object { [string]$_.Name }); skipped = $skipped.ToArray(); resumed = $resumed.ToArray(); stillPaused = $still.ToArray(); preview = $lines.ToArray() }
     }
     Save-GuiPrivateConfirmation $Ctx
-    @{ saved = $true; added = @($added | ForEach-Object { [string]$_.Name }); skipped = $skipped.ToArray(); resumed = $resumed.ToArray(); stillPaused = $still.ToArray()
+    @{ saved = $true; added = @($added | ForEach-Object { [string]$_.Name }); addedPairs = $addedPairs.ToArray(); skipped = $skipped.ToArray(); resumed = $resumed.ToArray(); stillPaused = $still.ToArray()
         privatePaths = @(@((Get-RawMirrorConfig -Path $Ctx.ConfigPath)['PrivatePaths']) | Where-Object { $_ }) }
 }
 
@@ -474,12 +549,12 @@ function Invoke-GuiActionSetupSizes {
 
 function Get-GuiRestoreArg {
     # args.restore of setup.finish, checked: @{ settings; pairs; privatePaths; globalFilters; keySkipped; saved } with
-    # hashtable rows, or $null when the setup chose folders instead.
+    # hashtable rows (encryptedPairs too: the pairs inside encrypted folders), or $null when the setup chose folders instead.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $r = Get-GuiArg $Ctx 'restore' $null
     if ($null -eq $r) { return $null }
     if ($r -isnot [hashtable] -or $null -ne (Get-GuiArg $Ctx 'folders' $null)) { throw (New-GuiException 'bad-request' 'The folder list is not valid.') }
-    $out = @{ settings = @{}; pairs = @(); privatePaths = @(); globalFilters = ''; keySkipped = ($r['keySkipped'] -eq $true); saved = '' }
+    $out = @{ settings = @{}; pairs = @(); privatePaths = @(); encryptedPairs = @(); globalFilters = ''; keySkipped = ($r['keySkipped'] -eq $true); saved = '' }
     if ($r['saved'] -is [string]) { $out.saved = $r['saved'] }
     if ($null -ne $r['settings']) {
         if ($r['settings'] -isnot [hashtable]) { throw (New-GuiException 'bad-request' 'The settings to restore are not valid.') }
@@ -493,6 +568,8 @@ function Get-GuiRestoreArg {
     if ($r['globalFilters'] -is [string]) { $out.globalFilters = $r['globalFilters'] }
     if ($out.pairs.Count + $out.privatePaths.Count -eq 0) { throw (New-GuiException 'bad-request' 'Choose at least one folder to sync.') }
     if ($out.keySkipped -and $out.privatePaths.Count -gt 0) { throw (New-GuiException 'bad-request' 'Encrypted folders can only be restored with your recovery key.') }
+    # The synced folders inside encrypted folders come back only with those folders, so never without the key.
+    if (-not $out.keySkipped) { $out.encryptedPairs = @(Get-GuiEncryptedPairRows -Rows @($r['encryptedPairs'])) }
     $out
 }
 
@@ -525,8 +602,14 @@ function New-GuiRestoreSetupConfig {
         $pairs.Add($row)
     }
     $priv = New-Object System.Collections.Generic.List[hashtable]
-    foreach ($e in @($Restore.privatePaths)) { $priv.Add($e) }
-    $cfg = New-RestoreConfig -Settings $Restore.settings -Pairs $pairs.ToArray() -PrivatePaths $priv.ToArray() -Defaults $defaults `
+    foreach ($e in @($Restore.privatePaths)) {
+        $c = @{} + $e
+        if ($c.ContainsKey('FromPath')) { $c.Remove('FromPath') }
+        $priv.Add($c)
+    }
+    # The synced folders inside the restored encrypted folders (left out of the readable backup), moved with them.
+    $hidden = [hashtable[]]@(ConvertTo-GuiRestoredEncryptedPairs -Pairs @($Restore['encryptedPairs']) -Entries @($Restore.privatePaths))
+    $cfg = New-RestoreConfig -Settings $Restore.settings -Pairs $pairs.ToArray() -PrivatePaths $priv.ToArray() -EncryptedPairs $hidden -Defaults $defaults `
         -PathExists { param($p) Test-Path -LiteralPath $p }
     $cfg['Remote'] = $defaults['Remote']
     $cfg['PrivateRemote'] = $defaults['PrivateRemote']

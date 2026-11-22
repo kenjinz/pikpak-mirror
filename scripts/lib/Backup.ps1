@@ -144,6 +144,8 @@ function ConvertTo-BackupDocuments {
 
     # holdsEncrypted keeps a restored synced folder from uploading encrypted files in a readable form, so it fails
     # closed: when an encrypted folder's path cannot be resolved, no pair can be ruled out and every pair is flagged.
+    # A path that does not resolve (invalid characters) cannot be the start of any pair's drive path, so it hides no
+    # pair; the all-pairs flag below is the fail-closed guard for what it might hold.
     $privateKeys = @()
     $unresolved = $false
     foreach ($e in $privatePaths) {
