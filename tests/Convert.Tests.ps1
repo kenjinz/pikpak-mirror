@@ -1,5 +1,16 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    # No test of this file may read the user's rclone config (it holds a live account): an rclone call that is not
+    # mocked (cryptdecode for encrypted names, say) reads an empty throwaway config in $TestDrive instead. Every
+    # RCLONE_CONFIG* variable is saved here and put back in AfterAll.
+    $script:SavedRcloneEnv = @{}
+    foreach ($v in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'RCLONE_CONFIG*' })) {
+        $script:SavedRcloneEnv[$v.Name] = $v.Value
+        Remove-Item -LiteralPath ('Env:' + $v.Name)
+    }
+    $script:ThrowawayRcloneConf = Join-Path $TestDrive 'isolated-rclone.conf'
+    [IO.File]::WriteAllText($script:ThrowawayRcloneConf, '')
+    $env:RCLONE_CONFIG = $script:ThrowawayRcloneConf
 
     $script:Now = [datetime]'2026-10-24T13:45:10'
 
@@ -116,6 +127,13 @@ BeforeAll {
         }
         & $walk $dir ''
         @{ ExitCode = 0; Output = $out.ToArray() }
+    }
+}
+
+AfterAll {
+    Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
+    if ($script:SavedRcloneEnv) {
+        foreach ($k in @($script:SavedRcloneEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedRcloneEnv[$k] }
     }
 }
 
@@ -352,7 +370,14 @@ Describe 'Get-FolderConversionPlan' {
 }
 
 Describe 'Invoke-MirrorFolderConversion' {
+    AfterEach { $script:TreeCryptCache = $null }
     BeforeEach {
+        # encrypted names from a fake cryptdecode (never real rclone): '<name>' -> 'enc-<name>'
+        Mock Invoke-RcloneOutput {
+            $i = [array]::IndexOf([string[]]$Arguments, '--')
+            [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+        } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+        $script:TreeCryptCache = $null
         $script:calls = New-Object System.Collections.Generic.List[object]
         $script:toasts = New-Object System.Collections.Generic.List[string]
         $script:responder = $null

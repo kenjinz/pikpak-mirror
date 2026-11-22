@@ -1,5 +1,16 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    # No test of this file may read the user's rclone config (it holds a live account): an rclone call that is not
+    # mocked (cryptdecode for encrypted names, say) reads an empty throwaway config in $TestDrive instead. Every
+    # RCLONE_CONFIG* variable is saved here and put back in AfterAll.
+    $script:SavedRcloneEnv = @{}
+    foreach ($v in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'RCLONE_CONFIG*' })) {
+        $script:SavedRcloneEnv[$v.Name] = $v.Value
+        Remove-Item -LiteralPath ('Env:' + $v.Name)
+    }
+    $script:ThrowawayRcloneConf = Join-Path $TestDrive 'isolated-rclone.conf'
+    [IO.File]::WriteAllText($script:ThrowawayRcloneConf, '')
+    $env:RCLONE_CONFIG = $script:ThrowawayRcloneConf
     $script:BridgeScript = (Resolve-Path (Join-Path $PSScriptRoot '..\scripts\Invoke-GuiAction.ps1')).ProviderPath
     $script:Now = [datetime]'2026-10-25T13:45:10'
 
@@ -44,6 +55,13 @@ BeforeAll {
     }
     function New-RcloneResult { param([int]$ExitCode = 0, [string[]]$Output = @(), [string[]]$Errors = @()) [pscustomobject]@{ ExitCode = $ExitCode; Output = $Output; Errors = $Errors } }
     function New-StepResult { param([string]$Message) [pscustomobject]@{ Name = 'x'; Done = $false; Skipped = $false; Message = $Message; Warning = ''; Output = @() } }
+}
+
+AfterAll {
+    Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
+    if ($script:SavedRcloneEnv) {
+        foreach ($k in @($script:SavedRcloneEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedRcloneEnv[$k] }
+    }
 }
 
 Describe 'Invoke-GuiRequest' {
