@@ -16,16 +16,22 @@ function New-RegionFilterRules {
     # global '+' rule can re-include it), then the global rules (blank lines and '#' comments skipped). An
     # exclude is its PC path (PcRel); when it has an EncLeaf (an encrypted folder inside a plain region) the
     # same folder under its encrypted name on the PikPak side is excluded too: '- <parent of PcRel>/<EncLeaf>/**'.
-    # Emitted unrolled; callers wrap in @() to get a (possibly empty) array.
+    # Never a partial rule set: throws 'crypt-names-failed: ...' when the region has a CryptError, or when a plain
+    # region excludes an encrypted entry (Encrypted) for which no EncLeaf is known (a missing rule would let
+    # the encrypted folder sync readable, or its encrypted copy come down). Emitted unrolled; callers wrap in @().
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Region,
         [Parameter(Mandatory)][string]$GlobalRulesPath
     )
 
+    if (-not [string]::IsNullOrEmpty([string]$Region['CryptError'])) { throw [string]$Region['CryptError'] }
     $rules = New-Object System.Collections.Generic.List[string]
     foreach ($x in @($Region['Excludes']) | Where-Object { $_ }) {
         $rel = [string]$x.PcRel
+        if ($Region['Kind'] -eq 'pair' -and [bool]$x.Encrypted -and [string]::IsNullOrEmpty([string]$x.EncLeaf)) {
+            throw ("crypt-names-failed: no encrypted name for '{0}'" -f $rel)
+        }
         $rules.Add('- ' + (ConvertTo-RcloneFilterPath -RelativePath $rel) + '/**')
         if (-not [string]::IsNullOrEmpty([string]$x.EncLeaf)) {
             $cut = $rel.LastIndexOf('\')

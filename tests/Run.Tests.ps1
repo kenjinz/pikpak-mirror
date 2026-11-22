@@ -268,6 +268,7 @@ Describe 'Invoke-MirrorRun' {
         $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
         New-Item -ItemType Directory -Path $priv -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Hidden `t enchid") } }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         # the pair's bisync (Hidden itself now also runs through bisync, as an encrypted folder, before it)
@@ -346,10 +347,11 @@ Describe 'Invoke-MirrorRun' {
         $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
         New-Item -ItemType Directory -Path $priv -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Hidden `t enchid") } }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; FilterExcludes = ''; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 1
-        (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be '- /Hidden/**'
+        (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be "- /Hidden/**`n- /enchid/**"
     }
 
     It 'K1: a second, different mapping change toasts again' {
@@ -1220,6 +1222,32 @@ Describe 'Invoke-MirrorRun' {
         $issue[0].Message | Should -BeExactly 'crypt-names-failed: rclone cryptdecode exited with code 1'
     }
 
+    It 'skips a pair whose nested encrypted folder has no encrypted name: no filter file, no bisync, state untouched, others sync' {
+        $root = New-TestRoot
+        $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Docs'; Priority = 1 }, @{ Name = 'Other'; Priority = 2 })
+        $secret = Join-Path $cfg.Pairs[0].Local 'ZzNoNameSecret'
+        New-Item -ItemType Directory -Path $secret -Force | Out-Null
+        $cfg.PrivatePaths = @(@{ Path = $secret; Name = 'ZzNoNameSecret' })
+        Set-Confirmed $cfg { param($s) $s.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'old-hash'; FilterExcludes = ''; Identity = $null; LastExit = 0; LastRun = $null } }
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        $docsFilter = [IO.Path]::Combine($cfg.StateDir, 'filters', 'Docs.txt')
+        New-Item -ItemType Directory -Path (Split-Path $docsFilter -Parent) -Force | Out-Null
+        [IO.File]::WriteAllLines($docsFilter, [string[]]@('- keep-me'), (New-Object Text.UTF8Encoding $false))
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        # the pair Docs is not synced (the encrypted folder inside it has its own region and place, which needs no name)
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        @($b | Where-Object { $_[1] -eq $cfg.Pairs[0].Local }).Count | Should -Be 0
+        @($b | Where-Object { $_[1] -eq $cfg.Pairs[1].Local }).Count | Should -Be 1
+        @([IO.File]::ReadAllLines($docsFilter)) | Should -Be @('- keep-me')
+        $st = Get-MirrorState -StateDir $cfg.StateDir
+        $st.Pairs['Docs'].FilterHash | Should -Be 'old-hash'
+        $st.Pairs['Docs'].Seeded | Should -BeTrue
+        $st.Pairs['Docs'].LastExit | Should -Be 0
+        $issue = @($st.LastRunInfo.Issues | Where-Object { $_.Kind -eq 'crypt-names-failed' -and $_.Pair -eq 'Docs' })
+        $issue.Count | Should -Be 1
+        $issue[0].Message | Should -BeLike 'crypt-names-failed*'
+    }
+
     It 'records folder-missing for a missing private folder without failing the run' {
         $root = New-TestRoot
         $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = (Join-Path $root 'nope'); Name = 'Secret' })
@@ -1606,6 +1634,8 @@ Describe 'Invoke-MirrorRun' {
             $secret = Join-Path $cfg.Pairs[0].Local 'Secret'
             New-Item -ItemType Directory -Path $secret -Force | Out-Null
             $cfg.PrivatePaths = @(@{ Path = $secret; Name = 'Secret'; Id = $script:id2; Paused = $true })
+            # the Describe's Invoke-RcloneOutput mock answers through catResponder: also for the cryptdecode of Secret
+            $script:catResponder = { param($a) if ($a[0] -eq 'cryptdecode') { @{ ExitCode = 0; Output = [string[]]@("Secret `t encsecret") } } }
             Set-Confirmed $cfg
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
             @($r.Ran) | Should -Be @('Alpha')

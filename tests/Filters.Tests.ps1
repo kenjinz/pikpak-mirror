@@ -59,6 +59,21 @@ Describe 'New-RegionFilterRules' {
         $rules[1] | Should -Be '- /\[Vault\]/enc/**'
     }
 
+    It 'throws crypt-names-failed (never a partial rule set) when the region has a CryptError' {
+        $region = @{ Kind = 'pair'; CryptError = 'crypt-names-failed: boom'; Excludes = @(@{ PcRel = 'x'; EncLeaf = $null; Encrypted = $false }) }
+        { New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile } | Should -Throw 'crypt-names-failed: boom'
+    }
+
+    It 'throws crypt-names-failed when a plain region excludes an encrypted entry with no encrypted name' {
+        $region = @{ Kind = 'pair'; CryptError = $null; Excludes = @(@{ PcRel = 'Secret'; EncLeaf = $null; Encrypted = $true }) }
+        { New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile } | Should -Throw 'crypt-names-failed*Secret*'
+    }
+
+    It 'an encrypted region needs no encrypted name for an excluded encrypted entry' {
+        $region = @{ Kind = 'private'; CryptError = $null; Excludes = @(@{ PcRel = 'In'; EncLeaf = $null; Encrypted = $true }) }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile)[0] | Should -Be '- /In/**'
+    }
+
     It 'no longer has New-PairFilterRules' {
         Get-Command New-PairFilterRules -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }

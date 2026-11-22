@@ -156,6 +156,8 @@ function Update-FolderFilterFile {
     # (New-RegionFilterRules, both kinds), then the global rules. The folder's region is the folder itself when it
     # has an Excludes key (a Get-SyncRegions item); else the Get-SyncRegions item with the same StateKey, and a
     # folder that is no region root has no excludes. Returns Path, Hash and Excludes (the exclude rule lines only).
+    # Throws 'crypt-names-failed: ...' (New-RegionFilterRules) and then writes nothing when the region's rules
+    # cannot be complete.
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
     $region = $Folder
@@ -426,6 +428,9 @@ function Invoke-MirrorRun {
             if ($remaining -le 0) { $stopped = $true; break }
             $null = $attempted.Add($key)
             try {
+                # First, before any state is touched: a folder whose filter rules cannot be complete (encrypted
+                # names missing for an excluded encrypted folder) throws crypt-names-failed and is skipped below.
+                $filter = Update-FolderFilterFile -Config $Config -Folder $folder
                 $ps = $state.Pairs[$key]
                 if ($null -eq $ps) { $ps = @{ Seeded = $false; FilterHash = $null; Identity = $null; LastExit = $null; LastRun = $null }; $state.Pairs[$key] = $ps }
                 # The folder ID (an entry without Id skips this, as before): is the folder at this path still the
@@ -441,7 +446,6 @@ function Invoke-MirrorRun {
                     }
                 }
                 $seeded = [bool]$ps['Seeded']
-                $filter = Update-FolderFilterFile -Config $Config -Folder $folder
                 $identity = Get-FolderIdentity -Folder $folder
                 # A missing identity (state from before identities existed) is adopted silently on the next success.
                 $identityChanged = (-not [string]::IsNullOrEmpty([string]$ps['Identity'])) -and ($ps['Identity'] -ne $identity)
@@ -577,6 +581,14 @@ function Invoke-MirrorRun {
                 }
             }
             catch {
+                if ($_.Exception.Message.StartsWith('crypt-names-failed')) {
+                    # Same as a folder whose own place lacks names: nothing is synced, its state stays as it is.
+                    $msg = [string]$_.Exception.Message
+                    & $notify $key 'crypt-names-failed' $msg
+                    $skipped.Add($key)
+                    & $addIssue $name 'crypt-names-failed' $msg $null $isPrivate
+                    continue
+                }
                 $msg = 'Sync {0} failed: {1}' -f $name, $_.Exception.Message
                 & $notify $key 'other' $msg 'other-exception'
                 $errors.Add($msg)

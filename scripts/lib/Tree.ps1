@@ -339,7 +339,7 @@ function Test-TreeRegionRoot {
 
 function Get-SyncRegions {
     # The Get-SyncFolders items (same order) that are region roots (Test-TreeRegionRoot). Each gets Excludes: one
-    # @{ PcRel; EncLeaf } per entry strictly inside it that is a region root of the other kind or is
+    # @{ PcRel; EncLeaf; Encrypted } per entry strictly inside it that is a region root of the other kind or is
     # (effectively) Stopped or Paused, skipping entries inside an excluded one, sorted by PcRel (ordinal, case-
     # insensitive). EncLeaf (the encrypted leaf name) is set only for an encrypted entry excluded from a plain
     # region. A region whose place or excludes could not get encrypted names has CryptError (the message), never
@@ -369,7 +369,7 @@ function Get-SyncRegions {
             $rel = (@($cNames | Select-Object -Skip $tCount) -join '\')
             $leaf = $null
             if ($t.Kind -eq 'pair' -and $c.Kind -eq 'private') { $leaf = [string]$cNames[-1]; $leafNames.Add($leaf) }
-            $items.Add(@{ PcRel = $rel; Leaf = $leaf })
+            $items.Add(@{ PcRel = $rel; Leaf = $leaf; Encrypted = ($c.Kind -eq 'private') })
         }
         # R2: ordinal, case-insensitive (never culture-sensitive)
         $arr = $items.ToArray()
@@ -395,7 +395,7 @@ function Get-SyncRegions {
                     $folder.CryptError = $msg
                 }
             }
-            $excludes.Add(@{ PcRel = $it.PcRel; EncLeaf = $enc })
+            $excludes.Add(@{ PcRel = $it.PcRel; EncLeaf = $enc; Encrypted = [bool]$it.Encrypted })
         }
         $folder.Excludes = $excludes.ToArray()
         $folder

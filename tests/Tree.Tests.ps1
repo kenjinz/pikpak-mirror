@@ -179,6 +179,8 @@ Describe 'Tree places and regions' {
         ($r | ForEach-Object Name) -join ',' | Should -Be 'T,P,E,B'
         $p = $r | Where-Object Name -eq 'P'
         ($p.Excludes | ForEach-Object { '{0}|{1}' -f $_.PcRel, $_.EncLeaf }) -join ';' | Should -Be 'E|enc-E;Q|'
+        # Encrypted: the excluded entry is private (E), not the stopped plain Q
+        ($p.Excludes | ForEach-Object { '{0}={1}' -f $_.PcRel, $_.Encrypted }) -join ';' | Should -Be 'E=True;Q=False'
         (($r | Where-Object Name -eq 'E').Excludes | ForEach-Object PcRel) -join ';' | Should -Be 'B'
     }
     It 'a same-kind nested folder is not its own region' {
