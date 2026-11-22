@@ -151,7 +151,9 @@ function Update-DirectoryIds {
     # ID, and so does every duplicated directory under it. Exception (decided before any keeper): when no folder is
     # pinned or indexed for the ID, the index has it at a third path, and all holders carried it from before this
     # run, nothing is written in any holder or under it; one Problem names the top-most later holder (left out of
-    # Dirs with its subtree); the first holder stays in Dirs. A failed write is a Problem for that directory.
+    # Dirs with its subtree); the first holder stays in Dirs. Holders of an ID the index places inside such an
+    # unsettled pair are unsettled too (not written, not in Dirs). This pre-pass runs parents first, so the result does
+    # not depend on the listing order. A failed write is a Problem for that directory.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Listings,
@@ -211,22 +213,65 @@ function Update-DirectoryIds {
     $firstKeys = New-Object System.Collections.Generic.List[string]
     $laterKeys = New-Object System.Collections.Generic.List[string]
     $candidateProblems = New-Object System.Collections.Generic.List[object]
-    foreach ($id in $holderOrder) {
-        if ($holders[$id].Count -lt 2) { continue }
-        $hs = @($holders[$id] | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
-        if ($hs.Count -lt 2) { continue }
-        if ($pins.ContainsKey($id) -and @($hs | Where-Object { $_.Key -ceq $pins[$id] }).Count -gt 0) { continue }
-        if (-not $Index.ContainsKey($id)) { continue }
-        $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
-        if (@($hs | Where-Object { $_.Key -ceq $ik }).Count -gt 0) { continue }
-        if (@($hs | Where-Object { -not $_.Carried }).Count -gt 0) { continue }
+    # Parents first, so the outcome does not depend on the listing order: before an ID is judged, the IDs of every
+    # folder above its holders (and above and at its index path) are judged, since their blocks decide which holders
+    # count and whether the index path is inside an unsettled pair.
+    $judged = New-OrdinalTable
+    $judge = $null
+    $judgeAbove = {
+        param([string]$Key, [bool]$Self)
+        $pk = $Key
+        if (-not $Self) { $pk = Get-ReconcileParentKey $Key }
+        while ($null -ne $pk) {
+            if ($byKey.ContainsKey($pk)) {
+                $aid = $byKey[$pk].Id
+                if ($null -ne $aid) { & $judge $aid }
+            }
+            $pk = Get-ReconcileParentKey $pk
+        }
+    }
+    $judge = {
+        param([string]$Id)
+        if ($judged.ContainsKey($Id)) { return }
+        $judged[$Id] = $true
+        foreach ($h in $holders[$Id]) { & $judgeAbove $h.Key $false }
+        $ik = $null
+        if ($Index.ContainsKey($Id)) {
+            $ik = ConvertTo-PrefixKey ([string]$Index[$Id].Path)
+            & $judgeAbove $ik $true
+        }
+        if ($holders[$Id].Count -lt 2 -or $null -eq $ik) { return }
+        $hs = @($holders[$Id] | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
+        if ($hs.Count -lt 2) { return }
+        if ($pins.ContainsKey($Id) -and @($hs | Where-Object { $_.Key -ceq $pins[$Id] }).Count -gt 0) { return }
+        if (@($hs | Where-Object { $_.Key -ceq $ik }).Count -gt 0) { return }
+        if (@($hs | Where-Object { -not $_.Carried }).Count -gt 0) { return }
+        # Index path inside an unsettled pair: left to the sweep below (unsettled, no Problem of its own).
+        if (Test-ReconcileUnder -Key $ik -Roots $blocked -OrSelf) { return }
         foreach ($h in $hs) { $blocked.Add($h.Key) }
         $firstKeys.Add($hs[0].Key)
         for ($i = 1; $i -lt $hs.Count; $i++) {
             $laterKeys.Add($hs[$i].Key)
-            $candidateProblems.Add(@{ Item = $hs[$i]; First = $hs[0]; Id = $id })
+            $candidateProblems.Add(@{ Item = $hs[$i]; First = $hs[0]; Id = $Id })
         }
     }
+    foreach ($id in $holderOrder) { & $judge $id }
+    # An ID the index places inside an unsettled pair is unsettled too: its holders outside the pair are not written
+    # and not returned, so no later step can move a folder out of the pair. Repeated until nothing changes.
+    do {
+        $changed = $false
+        foreach ($id in $holderOrder) {
+            if (-not $Index.ContainsKey($id)) { continue }
+            $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
+            if (-not (Test-ReconcileUnder -Key $ik -Roots $blocked -OrSelf)) { continue }
+            foreach ($h in $holders[$id]) {
+                if (Test-ReconcileUnder -Key $h.Key -Roots $blocked -OrSelf) { continue }
+                $blocked.Add($h.Key)
+                $laterKeys.Add($h.Key)
+                $changed = $true
+            }
+        }
+    } while ($changed)
     $problems = New-Object System.Collections.Generic.List[object]
     foreach ($c in $candidateProblems) {
         # Only the top-most: a later holder inside another blocked folder is covered by that folder's Problem.

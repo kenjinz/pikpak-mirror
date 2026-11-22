@@ -489,6 +489,44 @@ Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders 
         Assert-UniqueIds @($r.Dirs)
     }
 
+    It 'an unsettled pair gives the same result for both region orders, and an ID indexed inside it stays unsettled' {
+        $results = @{}
+        foreach ($order in @('R1-first', 'R2-first')) {
+            $r1 = New-Root 'P'; $r2 = New-Root 'Q'
+            $id1 = [guid]::NewGuid().ToString(); $id2 = [guid]::NewGuid().ToString()
+            $aId = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
+            New-Dirs $r1 @('', 'o')
+            New-Dirs $r2 @('', 'a', 'a\x', 'b', 'c')
+            Set-Ids $r1 @('o') $xId
+            Set-Ids $r2 @('a\x', 'c') $xId
+            Set-Ids $r2 @('a', 'b') $aId
+            $script:cfg.Pairs = @(
+                @{ Name = 'P'; Local = $r1; Remote = 'p'; Priority = 1; Id = $id1 },
+                @{ Name = 'Q'; Local = $r2; Remote = 'q'; Priority = 1; Id = $id2 })
+            $l1 = @{ Region = @{ Kind = 'pair'; Local = $r1; StateKey = 'k1'; Id = $id1 }; Directories = @('', 'o') }
+            $l2 = @{ Region = @{ Kind = 'pair'; Local = $r2; StateKey = 'k2'; Id = $id2 }; Directories = @('', 'a', 'a\x', 'b', 'c') }
+            $idx = New-OrdinalTable
+            $idx[$xId] = @{ Path = (Join-Path $r2 'a\x'); Flags = '00'; Kind = 'pair' }
+            $idx[$aId] = @{ Path = (Join-Path $r2 'old'); Flags = '0'; Kind = 'pair' }
+            $watched = @((Join-Path $r1 'o'), (Join-Path $r2 'a'), (Join-Path $r2 'a\x'), (Join-Path $r2 'b'), (Join-Path $r2 'c'))
+            $before = @{}
+            foreach ($p in $watched) { $before[$p] = Get-IdB64 $p }
+            $listings = @($l1, $l2)
+            if ($order -eq 'R2-first') { $listings = @($l2, $l1) }
+            $r = Update-DirectoryIds -Config $script:cfg -Listings $listings -Index $idx
+            foreach ($p in $watched) { Get-IdB64 $p | Should -Be $before[$p] }
+            $pr = @($r.Problems)
+            $pr.Count | Should -Be 1
+            $pr[0].Path | Should -Be (Join-Path $r2 'b')
+            $paths = @($r.Dirs | ForEach-Object { $_.Path.Replace($r1, 'R1').Replace($r2, 'R2') } | Sort-Object)
+            # R1\o (its ID indexed inside the unsettled pair) and R2\c are neither written nor returned.
+            $paths | Should -Be @('R1', 'R2', 'R2\a', 'R2\a\x')
+            Assert-UniqueIds @($r.Dirs)
+            $results[$order] = ($paths -join '|')
+        }
+        $results['R1-first'] | Should -Be $results['R2-first']
+    }
+
     It 'a directory whose ID cannot be written is a Problem, not an abort' {
         $rels = @('', 'a', 'gone')
         New-Dirs $script:root @('', 'a')
