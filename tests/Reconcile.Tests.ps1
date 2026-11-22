@@ -169,6 +169,27 @@ Describe 'Reconcile: ID index and places' {
         Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Message -like '*dropped 2 malformed entries*bad1*bad2*' }
     }
 
+    It 'reads and writes index keys lower-cased' {
+        $a = [guid]::NewGuid().ToString()
+        $json = '{"' + $a.ToUpperInvariant() + '":{"path":"D:\\ok","flags":"0","kind":"pair"}}'
+        [IO.File]::WriteAllText((Join-Path $script:cfg.StateDir 'id-index.json'), $json)
+        $got = Get-IdIndex -Config $script:cfg
+        $got.ContainsKey($a) | Should -BeTrue
+        $idx = New-OrdinalTable
+        $idx[$a.ToUpperInvariant()] = @{ Path = 'D:\x'; Flags = '0'; Kind = 'pair' }
+        Save-IdIndex -Config $script:cfg -Index $idx
+        [IO.File]::ReadAllText((Join-Path $script:cfg.StateDir 'id-index.json')) | Should -Match ([regex]::Escape($a))
+        (Get-IdIndex -Config $script:cfg).ContainsKey($a) | Should -BeTrue
+    }
+
+    It 'an unreadable index file is kept as id-index.json.bad' {
+        Mock Write-MirrorLog { }
+        $file = Join-Path $script:cfg.StateDir 'id-index.json'
+        [IO.File]::WriteAllText($file, '{ not json ][')
+        (Get-IdIndex -Config $script:cfg).Count | Should -Be 0
+        [IO.File]::ReadAllText($file + '.bad') | Should -BeExactly '{ not json ]['
+    }
+
     It 'Get-PlaceFlags marks the encrypted segments after the drive' {
         Get-PlaceFlags -Config $script:cfg -Path 'D:\Parent\E\B' | Should -Be '010'
         Get-PlaceFlags -Config $script:cfg -Path 'D:\Parent' | Should -Be '0'
@@ -978,6 +999,15 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         @(Get-Calls 'decode').Count | Should -Be 0
     }
 
+    It 'keeps the drive segment as listed and reports IDs lower-cased' {
+        $script:cfg.Pairs = @(@{ Name = 'P'; Local = 'd:\Parent'; Remote = 'd/Parent'; Priority = 1 })
+        $want = 'aaaaaaaa-1111-1111-1111-111111111111'
+        Set-Rclone @('d/Parent/a/.pikpak-id') @{ 'pikpak:PC-Mirror/d/Parent/a/.pikpak-id' = (Body $want.ToUpperInvariant()) }
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($want.ToUpperInvariant()) -LogFile 'x.log'
+        @($r.Keys) | Should -Be @($want)
+        $r[$want].Path | Should -BeExactly 'd:\Parent\a'
+    }
+
     It 'a first segment that is not a single drive letter is ignored' {
         Set-Rclone @('Docs/a/.pikpak-id', '1/a/.pikpak-id', '.pikpak-id') @{
             'pikpak:PC-Mirror/Docs/a/.pikpak-id' = (Body $script:ids.Plain)
@@ -1474,6 +1504,21 @@ Describe 'Reconcile: the searched set (IDs searched for in PikPak and not found)
         (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
     }
 
+    It 'reads and writes IDs lower-cased; an unreadable file is kept as id-searched.json.bad' {
+        New-Item -ItemType Directory -Path $script:scfg.StateDir -Force | Out-Null
+        $file = Join-Path $script:scfg.StateDir 'id-searched.json'
+        [IO.File]::WriteAllText($file, '["AAAAAAAA-0000-4000-8000-000000000000"]')
+        @(Get-IdSearched -Config $script:scfg) | Should -BeExactly @('aaaaaaaa-0000-4000-8000-000000000000')
+        $s = New-Object 'System.Collections.Generic.HashSet[string]'
+        [void]$s.Add('BBBBBBBB-0000-4000-8000-000000000000')
+        Save-IdSearched -Config $script:scfg -Searched $s
+        [IO.File]::ReadAllText($file) | Should -BeExactly '["bbbbbbbb-0000-4000-8000-000000000000"]'
+        Mock Write-MirrorLog { }
+        [IO.File]::WriteAllText($file, '{oops')
+        (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
+        [IO.File]::ReadAllText($file + '.bad') | Should -BeExactly '{oops'
+    }
+
     It 'an unreadable file is an empty set; entries that are no GUID are dropped' {
         New-Item -ItemType Directory -Path $script:scfg.StateDir -Force | Out-Null
         $file = Join-Path $script:scfg.StateDir 'id-searched.json'
@@ -1481,6 +1526,6 @@ Describe 'Reconcile: the searched set (IDs searched for in PikPak and not found)
         Mock Write-MirrorLog { }
         (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
         [IO.File]::WriteAllText($file, '["x","aaaaaaaa-0000-4000-8000-000000000000"]')
-        @(Get-IdSearched -Config $script:scfg) | Should -Be @('aaaaaaaa-0000-4000-8000-000000000000')
+        @(Get-IdSearched -Config $script:scfg) | Should -BeExactly @('aaaaaaaa-0000-4000-8000-000000000000')
     }
 }

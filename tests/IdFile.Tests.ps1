@@ -74,4 +74,14 @@ Describe 'IdFile' {
         Read-DirectoryId -Path $d.FullName | Should -BeNullOrEmpty
         Read-DirectoryId -Path (Join-Path $TestDrive 'no-such-dir') | Should -BeNullOrEmpty
     }
+    It 'writes and reads IDs lower-cased' {
+        $d = New-Item -ItemType Directory (Join-Path $TestDrive 'lc') ; $id = [guid]::NewGuid().ToString('D')
+        Write-DirectoryId -Path $d.FullName -Id $id.ToUpperInvariant() -Kind 'pair' -Set $false | Out-Null
+        $f = Join-Path $d.FullName '.pikpak-id'
+        [IO.File]::ReadAllText($f) | Should -BeExactly ('{"id":"' + $id + '","kind":"pair","set":false}')
+        [IO.File]::SetAttributes($f, [IO.FileAttributes]::Normal)
+        [IO.File]::WriteAllText($f, ('{"id":"' + $id.ToUpperInvariant() + '","kind":"pair","set":false}'))
+        (Read-DirectoryId -Path $d.FullName).Id | Should -BeExactly $id
+        (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id.ToUpperInvariant() + '","kind":"pair","set":false}')).Id | Should -BeExactly $id
+    }
 }

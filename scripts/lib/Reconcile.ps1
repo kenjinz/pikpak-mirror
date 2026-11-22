@@ -41,7 +41,8 @@ function Get-IdIndex {
     # Where each directory ID was last seen on the PC: an ordinal hashtable ID -> @{ Path; Flags; Kind }, read from
     # <StateDir>\id-index.json. Path is the PC path; Flags one '0'/'1' per segment after the drive ('1' = that
     # segment is stored encrypted on PikPak); Kind 'pair'|'private'. An empty table when the file is missing; also
-    # when it is unreadable (logged). Malformed entries are dropped and logged (count and IDs). Never throws.
+    # when it is unreadable (logged; the file is first copied to id-index.json.bad, as the next save overwrites it).
+    # Malformed entries are dropped and logged (count and IDs). IDs are lower-cased. Never throws.
     param([Parameter(Mandatory)]$Config)
     $index = New-OrdinalTable
     $dropped = New-Object System.Collections.Generic.List[string]
@@ -63,11 +64,13 @@ function Get-IdIndex {
             $f = [string]$flags.Value
             if ($k -ne 'pair' -and $k -ne 'private') { $dropped.Add([string]$p.Name); continue }
             if ($f -notmatch '^[01]*$' -or [string]::IsNullOrWhiteSpace([string]$path.Value)) { $dropped.Add([string]$p.Name); continue }
-            $index[[string]$p.Name] = @{ Path = [string]$path.Value; Flags = $f; Kind = $k }
+            $index[([string]$p.Name).ToLowerInvariant()] = @{ Path = [string]$path.Value; Flags = $f; Kind = $k }
         }
     }
     catch {
-        try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty: ' + $_.Exception.Message) } catch { }
+        $why = $_.Exception.Message
+        Copy-ReconcileBadFile -Path $file
+        try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty (kept as {0}.bad): {1}' -f $file, $why) } catch { }
         return (New-OrdinalTable)
     }
     if ($dropped.Count -gt 0) {
@@ -81,13 +84,20 @@ function Get-IdIndex {
     $index
 }
 
+function Copy-ReconcileBadFile {
+    # Internal: keeps an unreadable state file as <file>.bad (replacing an older one) before it is overwritten.
+    param([string]$Path)
+    try { [IO.File]::Copy($Path, $Path + '.bad', $true) } catch { }
+}
+
 function Save-IdIndex {
     # Writes the index to <StateDir>\id-index.json (UTF-8 without BOM): to a .tmp first, then moved over the file.
+    # IDs are written lower-cased.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Index)
     $doc = [ordered]@{}
     foreach ($id in @($Index.Keys | Sort-Object)) {
         $e = $Index[$id]
-        $doc[[string]$id] = [ordered]@{ path = [string]$e.Path; flags = [string]$e.Flags; kind = [string]$e.Kind }
+        $doc[([string]$id).ToLowerInvariant()] = [ordered]@{ path = [string]$e.Path; flags = [string]$e.Flags; kind = [string]$e.Kind }
     }
     $text = '{}'
     if ($doc.Count -gt 0) { $text = ($doc | ConvertTo-Json -Depth 4) }
@@ -115,26 +125,30 @@ function Get-IdSearched {
     # The directory IDs already searched for in PikPak and not found (Find-RemoteDirectoryIds), so they are not
     # searched again at every run (a folder still seeding, or whose sync keeps failing, stays unindexed): an ordinal
     # HashSet read from <StateDir>\id-searched.json (a JSON array of IDs). Kept beside id-index.json, not in it, so
-    # the index file stays a plain ID -> entry map. Empty when the file is missing or unreadable (logged). Never throws.
+    # the index file stays a plain ID -> entry map. Empty when the file is missing or unreadable (logged; the file is
+    # first copied to id-searched.json.bad). IDs are lower-cased. Never throws.
     param([Parameter(Mandatory)]$Config)
     $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     $file = Get-IdSearchedPath -Config $Config
     if (-not [IO.File]::Exists($file)) { return , $set }
     try {
         $j = [IO.File]::ReadAllText($file, (New-Object Text.UTF8Encoding $false)) | ConvertFrom-Json -ErrorAction Stop
-        foreach ($id in @($j)) { if (Test-FolderId ([string]$id)) { [void]$set.Add([string]$id) } }
+        foreach ($id in @($j)) { if (Test-FolderId ([string]$id)) { [void]$set.Add(([string]$id).ToLowerInvariant()) } }
     }
     catch {
-        try { Write-MirrorLog -Config $Config -Message ('id-searched unreadable, starting empty: ' + $_.Exception.Message) } catch { }
+        $why = $_.Exception.Message
+        Copy-ReconcileBadFile -Path $file
+        try { Write-MirrorLog -Config $Config -Message ('id-searched unreadable, starting empty (kept as {0}.bad): {1}' -f $file, $why) } catch { }
         $set.Clear()
     }
     , $set
 }
 
 function Save-IdSearched {
-    # Writes the searched set to <StateDir>\id-searched.json (UTF-8 without BOM, a sorted JSON array), via a .tmp.
+    # Writes the searched set to <StateDir>\id-searched.json (UTF-8 without BOM, a sorted JSON array of lower-cased
+    # IDs), via a .tmp.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][AllowEmptyCollection()]$Searched)
-    $ids = @(@($Searched) | Sort-Object)
+    $ids = @(@($Searched) | ForEach-Object { ([string]$_).ToLowerInvariant() } | Sort-Object -Unique)
     $text = '[]'
     if ($ids.Count -gt 0) { $text = '[' + ((@($ids | ForEach-Object { '"' + [string]$_ + '"' })) -join ',') + ']' }
     $file = Get-IdSearchedPath -Config $Config
@@ -515,14 +529,15 @@ function Find-RemoteDirectoryIds {
     # The candidate files are read in raw-path order (ordinal), so with the same ID in two files the first path wins,
     # whatever order rclone listed them in. A plain body is read with `rclone cat` on the plain remote, an encrypted
     # one through <PrivateRemote>,remote='<Remote>:<MirrorRoot>/<raw parent>':.pikpak-id. Only bodies whose id is in
-    # -Ids (case-insensitive, reported under the requested spelling) with kind pair|private are kept. Reading stops
+    # -Ids (case-insensitive, reported lower-cased) with kind pair|private are kept. Reading stops
     # once every requested ID is found. A `cat` that fails is never taken for "not found": when, at the end, a
     # requested ID is still unfound and any file could not be read, it throws 'id-search-failed: <n> ID file(s) could
     # not be read'.
     # Only the matched files' paths are decoded: `rclone cryptdecode <PrivateRemote>: -- <segs>` in calls of at most
     # 100 segments. A decoded segment ('<seg> <TAB> <decoded>') is stored encrypted (flag '1', PC name = decoded
     # name); one that fails ('<seg> <TAB> Failed to decrypt', exit 0) is plain (flag '0'). The PC path is
-    # '<drive>:\seg\...'.
+    # '<drive>:\seg\...', the drive letter as PikPak has it (never re-cased: a config with 'd:\...' places its
+    # folders under 'd').
     # Returns an ordinal table ID -> @{ Path; Flags; Kind} (the index entry shape). Throws 'id-search-failed:
     # <detail>' as above, when the listing or a decode call fails.
     param(
@@ -532,7 +547,7 @@ function Find-RemoteDirectoryIds {
     )
     $found = New-OrdinalTable
     $wanted = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($i in @($Ids)) { if (-not [string]::IsNullOrEmpty($i) -and -not $wanted.ContainsKey($i)) { $wanted[$i] = $i } }
+    foreach ($i in @($Ids)) { if (-not [string]::IsNullOrEmpty($i) -and -not $wanted.ContainsKey($i)) { $wanted[$i] = $i.ToLowerInvariant() } }
     if ($wanted.Count -eq 0) { return $found }
 
     $idName = Get-DirectoryIdFileName
@@ -641,7 +656,7 @@ function Find-RemoteDirectoryIds {
             if ($decoded.ContainsKey($s)) { $pc.Add([string]$decoded[$s]); [void]$flags.Append('1') }
             else { $pc.Add($s); [void]$flags.Append('0') }
         }
-        $path = ([string]$segs[0]).ToUpperInvariant() + ':\' + ($pc -join '\')
+        $path = [string]$segs[0] + ':\' + ($pc -join '\')
         $found[$m.Id] = @{ Path = $path; Flags = $flags.ToString(); Kind = $m.Kind }
     }
     $found

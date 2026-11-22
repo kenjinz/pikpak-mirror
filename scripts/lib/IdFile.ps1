@@ -7,6 +7,7 @@ function Get-DirectoryIdFileName { $script:DirectoryIdFileName }
 
 function ConvertFrom-DirectoryIdText {
     # @{ Id; Kind; Set } from the text of an ID file, or $null when it is empty, not JSON, or its id is not a GUID.
+    # Id is lower-cased (IDs are compared ordinally everywhere).
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     try { $j = $Text | ConvertFrom-Json -ErrorAction Stop }
@@ -22,7 +23,7 @@ function ConvertFrom-DirectoryIdText {
     $set = $false
     $setProp = $j.PSObject.Properties['set']
     if ($null -ne $setProp -and $setProp.Value -is [bool]) { $set = [bool]$setProp.Value }
-    @{ Id = $id; Kind = $kind; Set = $set }
+    @{ Id = $id.ToLowerInvariant(); Kind = $kind; Set = $set }
 }
 
 function Read-DirectoryId {
@@ -38,7 +39,8 @@ function Read-DirectoryId {
 }
 
 function Write-DirectoryId {
-    # $true when it wrote; $false when the file already held exactly this body (only Hidden is re-set).
+    # $true when it wrote; $false when the file already held exactly this body (only Hidden is re-set). The ID is
+    # written lower-cased.
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Id,
@@ -46,6 +48,7 @@ function Write-DirectoryId {
         [Parameter(Mandatory)][bool]$Set
     )
     if (-not (Test-FolderId $Id)) { throw ("'{0}' is not a valid ID." -f $Id) }
+    $Id = $Id.ToLowerInvariant()
     $setText = 'false'
     if ($Set) { $setText = 'true' }
     # Built as a string: ConvertTo-Json spaces differently in Windows PowerShell 5.1.
