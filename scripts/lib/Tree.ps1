@@ -105,22 +105,71 @@ function Get-PlaceSegments {
 }
 
 function Get-TreePlaceSegments {
-    # Internal: Get-PlaceSegments against already built tree entries.
+    # Internal: Get-PlaceSegments against already built tree entries. Names are spelled by Get-TreeSpelledSegments.
+    param([object[]]$Entries, [Parameter(Mandatory)][string]$Path)
+
+    $names = @(Get-TreeSpelledSegments -Entries $Entries -Path $Path)
+    $dir = ''
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $enc = $false
+        if ($i -eq 0) { $dir = $names[0] + ':' }
+        else {
+            $dir = $dir + '\' + $names[$i]
+            $enc = ((Get-TreeKindOf -Entries $Entries -Key (ConvertTo-PrefixKey $dir)) -eq 'private')
+        }
+        @{ Name = $names[$i]; Encrypted = $enc }
+    }
+}
+
+function Get-TreeSpelledSegments {
+    # Internal: the path's segments (the drive letter first) in the spelling the PikPak tree uses. rclone crypt names
+    # are case-sensitive, so one folder must always be spelled the same, whichever entry's path names it:
+    #   - a segment that is part of an enclosing entry's configured path (the path itself counts when it is an entry)
+    #     takes the spelling of the outermost such entry: a folder is spelled by the entry it is the folder of, and
+    #     everything above the top-level entry by that entry;
+    #   - a folder between an enclosing entry and a deeper one (its spelling known only from the deeper path) takes
+    #     its spelling on disk when the folder exists, else the deeper path's spelling;
+    #   - a path deeper than every entry: its segments below the nearest entry likewise (disk, else as given).
     param([object[]]$Entries, [Parameter(Mandatory)][string]$Path)
 
     $p = ConvertTo-MirrorPath $Path
     if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
     $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
+    $key = ConvertTo-PrefixKey $p
+    $chain = @($Entries | Where-Object { $null -ne $_ -and $key.StartsWith($_.Key, [StringComparison]::Ordinal) } |
+        Sort-Object -Property @{ Expression = { $_.Key.Length } })
+    $chainSegs = @(foreach ($c in $chain) { , @(([string]$c.Local).Split('\') | Where-Object { $_.Length -gt 0 }) })
+    $out = New-Object System.Collections.Generic.List[string]
     for ($i = 0; $i -lt $segs.Count; $i++) {
-        $enc = $false
-        $name = $segs[$i]
-        if ($i -eq 0) { $name = $name.Substring(0, 1) }
+        $src = -1
+        for ($j = 0; $j -lt $chainSegs.Count; $j++) { if ($chainSegs[$j].Count -gt $i) { $src = $j; break } }
+        $fromDisk = $false
+        if ($src -lt 0) { $name = $segs[$i]; $fromDisk = ($chain.Count -gt 0) }
         else {
-            $dir = ($segs[0..$i] -join '\')
-            $enc = ((Get-TreeKindOf -Entries $Entries -Key (ConvertTo-PrefixKey $dir)) -eq 'private')
+            $name = $chainSegs[$src][$i]
+            $fromDisk = ($src -gt 0 -and $i -lt $chainSegs[$src].Count - 1)
         }
-        @{ Name = $name; Encrypted = $enc }
+        if ($i -eq 0) { $out.Add($name.Substring(0, 1)); continue }
+        if ($fromDisk) {
+            $parent = ($out[0] + ':\' + (@($out | Select-Object -Skip 1) -join '\'))
+            $name = Get-TreeDiskSpelling -Parent $parent -Name $name
+        }
+        $out.Add($name)
     }
+    $out.ToArray()
+}
+
+function Get-TreeDiskSpelling {
+    # Internal: the on-disk spelling of the folder -Name inside -Parent, or -Name when there is no such folder.
+    param([string]$Parent, [string]$Name)
+    try {
+        $d = New-Object System.IO.DirectoryInfo $Parent
+        if ($d.Exists) {
+            foreach ($c in $d.GetDirectories($Name)) { if ($c.Name -ieq $Name) { return $c.Name } }
+        }
+    }
+    catch { }
+    $Name
 }
 
 function New-OrdinalTable {
@@ -203,19 +252,14 @@ function Get-TreePlaceParts {
     if ($root.Kind -eq 'pair') {
         return @{ Root = $root; Segments = @(Get-TreePlaceSegments -Entries $Entries -Path $root.Local); Leaf = $null; Rel = @() }
     }
-    $local = ([string]$root.Local).TrimEnd('\')
-    $cut = $local.LastIndexOf('\')
-    if ($cut -lt 2) { throw ("an encrypted folder cannot be a drive root: '{0}'" -f $root.Local) }
-    $parentDir = $local.Substring(0, $cut)
-    if ($parentDir.Length -eq 2) { $parentDir += '\' }
+    $all = @(Get-TreePlaceSegments -Entries $Entries -Path $root.Local)
+    if ($all.Count -lt 2) { throw ("an encrypted folder cannot be a drive root: '{0}'" -f $root.Local) }
     $rel = @()
     if (-not [object]::ReferenceEquals($root, $TreeEntry)) {
-        $rel = @(([string]$TreeEntry.Local).Substring($root.Key.Length - 1).Split('\') | Where-Object { $_.Length -gt 0 })
+        # spelled like every other path of the tree (crypt encrypts these names too)
+        $rel = @(Get-TreeSpelledSegments -Entries $Entries -Path $TreeEntry.Local | Select-Object -Skip $all.Count)
     }
-    @{
-        Root = $root; Segments = @(Get-TreePlaceSegments -Entries $Entries -Path $parentDir)
-        Leaf = $local.Substring($cut + 1); Rel = $rel
-    }
+    @{ Root = $root; Segments = @($all | Select-Object -First ($all.Count - 1)); Leaf = [string]$all[-1].Name; Rel = $rel }
 }
 
 function Get-RemotePlaceNames {
@@ -313,18 +357,25 @@ function Get-SyncRegions {
                 ((($_.Kind -ne $t.Kind) -and (Test-TreeRegionRoot -TreeEntry $_)) -or $_.Stopped -or $_.Paused)
             })
         $items = New-Object System.Collections.Generic.List[hashtable]
+        $tCount = @(Get-TreeSpelledSegments -Entries $entries -Path $t.Local).Count
         foreach ($c in $cands) {
             $inside = $false
             foreach ($o in $cands) {
                 if ($o.Key.Length -lt $c.Key.Length -and $c.Key.StartsWith($o.Key, [StringComparison]::Ordinal)) { $inside = $true; break }
             }
             if ($inside) { continue }
-            $rel = ([string]$c.Local).Substring($t.Key.Length - 1).Trim('\')
+            # spelled like the places (Get-TreeSpelledSegments): the encrypted leaf must be the one PikPak has
+            $cNames = @(Get-TreeSpelledSegments -Entries $entries -Path $c.Local)
+            $rel = (@($cNames | Select-Object -Skip $tCount) -join '\')
             $leaf = $null
-            if ($t.Kind -eq 'pair' -and $c.Kind -eq 'private') { $leaf = $rel.Substring($rel.LastIndexOf('\') + 1); $leafNames.Add($leaf) }
+            if ($t.Kind -eq 'pair' -and $c.Kind -eq 'private') { $leaf = [string]$cNames[-1]; $leafNames.Add($leaf) }
             $items.Add(@{ PcRel = $rel; Leaf = $leaf })
         }
-        $plans.Add(@{ Tree = $t; Items = @($items.ToArray() | Sort-Object -Property @{ Expression = { $_.PcRel.ToUpperInvariant() } }) })
+        # R2: ordinal, case-insensitive (never culture-sensitive)
+        $arr = $items.ToArray()
+        $keys = [string[]]@($arr | ForEach-Object { [string]$_.PcRel })
+        [Array]::Sort($keys, $arr, [StringComparer]::OrdinalIgnoreCase)
+        $plans.Add(@{ Tree = $t; Items = $arr })
     }
 
     $built = Get-SyncFolderItems -Config $Config -Entries $entries -ExtraNames $leafNames.ToArray()

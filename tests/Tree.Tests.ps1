@@ -261,6 +261,39 @@ Describe 'Tree places and regions' {
         $x.RemotePath | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/X'
         $x.Depth | Should -Be 2
     }
+    It 'spells an encrypted folder the way its own entry does, whatever a nested path says' {
+        # B's path spells P and E in lower case; PikPak has E's folder as enc(E) (crypt names are case-sensitive)
+        $c = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 }, @{ Name = 'B'; Local = 'D:\parent\e\B'; Remote = 'x'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'E'; Path = 'D:\Parent\E' }, @{ Name = 'S'; Path = 'D:\PARENT\e\b\s\Z' }) }
+        $f = @(Get-SyncFolders -Config $c)
+        ($f | Where-Object Name -eq 'B').RemotePath | Should -BeExactly 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+        ($f | Where-Object Name -eq 'S').RemotePath | Should -BeExactly "private,remote='pikpak:PC-Mirror/D/Parent/enc-E/B/s':Z"
+        $r = @(Get-SyncRegions -Config $c)
+        (($r | Where-Object Name -eq 'P').Excludes | ForEach-Object { '{0}|{1}' -f $_.PcRel, $_.EncLeaf }) -join ';' | Should -BeExactly 'E|enc-E'
+        (($r | Where-Object Name -eq 'E').Excludes | ForEach-Object PcRel) -join ';' | Should -BeExactly 'B'
+        (($r | Where-Object Name -eq 'B').Excludes | ForEach-Object { '{0}|{1}' -f $_.PcRel, $_.EncLeaf }) -join ';' | Should -BeExactly 's\Z|enc-Z'
+    }
+    It 'spells a folder between two entries as it is on disk, else as the deeper path says' {
+        $root = Join-Path $TestDrive ('sp' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path (Join-Path $root 'Enc\Mid\B') -Force | Out-Null
+        $c = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            Pairs = @(@{ Name = 'B'; Local = (Join-Path $root 'enc\mid\B'); Remote = 'x'; Priority = 1 },
+                @{ Name = 'G'; Local = (Join-Path $root 'Enc\gone\G'); Remote = 'x'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'E'; Path = (Join-Path $root 'Enc') }) }
+        $base = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $root)
+        $f = @(Get-SyncFolders -Config $c)
+        ($f | Where-Object Name -eq 'B').RemotePath | Should -BeExactly ($base + '/enc-Enc/enc-Mid/B')
+        ($f | Where-Object Name -eq 'G').RemotePath | Should -BeExactly ($base + '/enc-Enc/enc-gone/G')
+    }
+    It 'sorts excludes ordinally, ignoring case (never by culture)' {
+        $c = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; PrivatePaths = @()
+            Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 },
+                @{ Name = 'X1'; Local = 'D:\Parent\A_X'; Remote = 'x'; Priority = 1; Stopped = $true },
+                @{ Name = 'X2'; Local = 'D:\Parent\AB'; Remote = 'x'; Priority = 1; Stopped = $true },
+                @{ Name = 'X3'; Local = 'D:\Parent\A-C'; Remote = 'x'; Priority = 1; Stopped = $true }) }
+        ((@(Get-SyncRegions -Config $c) | Where-Object Name -eq 'P').Excludes | ForEach-Object PcRel) -join ',' | Should -BeExactly 'A-C,AB,A_X'
+    }
     It 'a paused nested folder is excluded from its region, an inherited stop is not a region' {
         $c = $cfg.Clone()
         $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1; Paused = $true })

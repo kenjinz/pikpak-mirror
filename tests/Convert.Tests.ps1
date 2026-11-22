@@ -276,7 +276,7 @@ Describe 'Get-FolderConversionPlan' {
         $cfg0 = New-RawConfig -Root $root
         foreach ($r in @('', '/', ' ', '//', '../x', 'D/../..')) {
             $odd = @{ Kind = 'pair'; Name = 'Docs'; Remote = $r; RemotePath = (Join-RemotePath 'pikpak' @('PC-Mirror', $r)) }
-            { Assert-ConversionPurgeTarget -Config $cfg0 -Folder $odd } | Should -Throw -Because "Remote '$r'"
+            { Assert-ConversionPurgeTarget -Config $cfg0 -Folder $odd } | Should -Throw 'refusing to *' -Because "Remote '$r'"
         }
         # renamed roots are followed: MirrorRoot 'Mirror2' gives pikpak:Mirror2/<the folder's path>
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D' })

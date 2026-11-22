@@ -401,6 +401,16 @@ function Invoke-MirrorRun {
             if ($isPrivate) { $labelName = 'private-' + $name }
             # A paused folder is not attempted at all: no issue, no notification, its memory stays as it is.
             if ($folder.Paused) { continue }
+            # Its PikPak place needs encrypted names that could not be had: nothing is synced (never bisync with an
+            # empty path).
+            if (-not [string]::IsNullOrEmpty([string]$folder.CryptError)) {
+                $null = $attempted.Add($key)
+                $msg = [string]$folder.CryptError
+                & $notify $key 'crypt-names-failed' $msg
+                $skipped.Add($key)
+                & $addIssue $name 'crypt-names-failed' $msg $null $isPrivate
+                continue
+            }
             if (-not (Test-Path -LiteralPath $folder.Local -PathType Container)) {
                 $null = $attempted.Add($key)
                 if ($isPrivate) { $msg = 'Encrypted folder missing, skipped: ' + $folder.Local }

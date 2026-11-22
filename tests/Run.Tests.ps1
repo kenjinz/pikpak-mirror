@@ -1096,7 +1096,7 @@ Describe 'Invoke-MirrorRun' {
         $pair = @($b | Where-Object { $_[2] -like 'pikpak:*' })[0]
         (Get-ArgValue $enc '--filters-file') | Should -Not -Be (Get-ArgValue $pair '--filters-file')
         (Get-ArgValue $enc '--backup-dir1') | Should -Not -Be (Get-ArgValue $pair '--backup-dir1')
-        (Get-ArgValue $enc '--backup-dir2') | Should -Not -Be (Get-ArgValue $pair '--backup-dir2')
+        $enc | Should -Not -Contain '--backup-dir2'   # an encrypted folder has no PikPak holding
         (Get-ArgValue $enc '--log-file') | Should -Not -Be (Get-ArgValue $pair '--log-file')
 
         # the next run: the pair's problem memory is untouched by the encrypted folder and vice versa
@@ -1195,6 +1195,29 @@ Describe 'Invoke-MirrorRun' {
         $i.Result | Should -BeExactly 'ok'
         $i.Issues[0].Kind | Should -BeExactly 'folder-missing'
         $i.Issues[0].Pair | Should -BeExactly 'Alpha'
+    }
+
+    It 'skips a folder whose encrypted names cannot be had, with a crypt-names-failed issue, and syncs the others' {
+        # (until Task 7 the config refuses a pair inside an encrypted folder, so the item comes from Get-SyncFolders)
+        $root = New-TestRoot
+        $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Inner'; Priority = 2 })
+        Set-Confirmed $cfg
+        $items = @(Get-SyncFolders -Config $cfg)
+        $inner = @($items | Where-Object { $_.Name -eq 'Inner' })[0]
+        $inner.RemotePath = $null
+        $inner.CryptError = 'crypt-names-failed: rclone cryptdecode exited with code 1'
+        $script:fakeFolders = $items
+        Mock Get-SyncFolders { $script:fakeFolders }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        @($b | Where-Object { [string]::IsNullOrEmpty($_[2]) }).Count | Should -Be 0
+        @($b | ForEach-Object { $_[1] }) | Should -Not -Contain $cfg.Pairs[1].Local
+        @($b | ForEach-Object { $_[1] }) | Should -Contain $cfg.Pairs[0].Local
+        $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
+        $issue = @($i.Issues | Where-Object { $_.Kind -eq 'crypt-names-failed' })
+        $issue.Count | Should -Be 1
+        $issue[0].Pair | Should -BeExactly 'Inner'
+        $issue[0].Message | Should -BeExactly 'crypt-names-failed: rclone cryptdecode exited with code 1'
     }
 
     It 'records folder-missing for a missing private folder without failing the run' {
