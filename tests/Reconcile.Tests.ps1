@@ -462,12 +462,12 @@ Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders 
         $pr = @($r.Problems)
         $pr.Count | Should -Be 1
         $pr[0].StateKey | Should -Be 'kR'
-        $pr[0].Path | Should -Be (Join-Path $script:root 'b')
+        $pr[0].Path | Should -Be (Join-Path $script:root 'a')
         $pr[0].Id | Should -Be $aId
         $pr[0].Message | Should -Be ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f (Join-Path $script:root 'a'), (Join-Path $script:root 'b'))
         foreach ($p in @('a', 'a\x', 'b', 'b\x')) { Get-IdB64 (Join-Path $script:root $p) | Should -Be $before[$p] }
-        # The problem folder and the folders under it are left out of Dirs; the first holder stays.
-        @($r.Dirs | ForEach-Object { $_.Rel }) | Should -Be @('', 'a', 'a\x')
+        # Both holders and the folders under them are neither written nor returned.
+        @($r.Dirs | ForEach-Object { $_.Rel }) | Should -Be @('')
         Assert-UniqueIds @($r.Dirs)
     }
 
@@ -484,7 +484,7 @@ Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders 
         $idx[$xId] = @{ Path = (Join-Path $script:root 'b\x'); Flags = '00'; Kind = 'pair' }
         $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
         @($r.Problems).Count | Should -Be 1
-        @($r.Problems)[0].Path | Should -Be (Join-Path $script:root 'b')
+        @($r.Problems)[0].Path | Should -Be (Join-Path $script:root 'a')
         foreach ($p in @('a', 'a\x', 'b', 'b\x')) { Get-IdB64 (Join-Path $script:root $p) | Should -Be $before[$p] }
         Assert-UniqueIds @($r.Dirs)
     }
@@ -517,12 +517,47 @@ Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders 
             foreach ($p in $watched) { Get-IdB64 $p | Should -Be $before[$p] }
             $pr = @($r.Problems)
             $pr.Count | Should -Be 1
-            $pr[0].Path | Should -Be (Join-Path $r2 'b')
+            $pr[0].Path | Should -Be (Join-Path $r2 'a')
             $paths = @($r.Dirs | ForEach-Object { $_.Path.Replace($r1, 'R1').Replace($r2, 'R2') } | Sort-Object)
-            # R1\o (its ID indexed inside the unsettled pair) and R2\c are neither written nor returned.
-            $paths | Should -Be @('R1', 'R2', 'R2\a', 'R2\a\x')
+            # The pair, R1\o (its ID indexed inside the pair) and R2\c are neither written nor returned.
+            $paths | Should -Be @('R1', 'R2')
             Assert-UniqueIds @($r.Dirs)
             $results[$order] = ($paths -join '|')
+        }
+        $results['R1-first'] | Should -Be $results['R2-first']
+    }
+
+    It 'two contested IDs that depend on each other give the same Problems and Dirs for both region orders' {
+        $results = @{}
+        foreach ($order in @('R1-first', 'R2-first')) {
+            $r1 = New-Root 'P'; $r2 = New-Root 'Q'
+            $yId = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
+            New-Dirs $r1 @('', 'a2')
+            New-Dirs $r2 @('', 'b1', 'b1\a1', 'b2')
+            Set-Ids $r2 @('b1', 'b2') $yId
+            Set-Ids $r2 @('b1\a1') $xId
+            Set-Ids $r1 @('a2') $xId
+            $script:cfg.Pairs = @()
+            $idx = New-OrdinalTable
+            $idx[$yId] = @{ Path = (Join-Path $r1 'a2\deep'); Flags = '00'; Kind = 'private' }
+            $idx[$xId] = @{ Path = (Join-Path $r2 'oldx'); Flags = '00'; Kind = 'private' }
+            $l1 = @{ Region = @{ Kind = 'private'; Local = $r1; StateKey = 'k1'; Id = $null }; Directories = @('', 'a2') }
+            $l2 = @{ Region = @{ Kind = 'private'; Local = $r2; StateKey = 'k2'; Id = $null }; Directories = @('', 'b1', 'b1\a1', 'b2') }
+            $watched = @((Join-Path $r1 'a2'), (Join-Path $r2 'b1'), (Join-Path $r2 'b1\a1'), (Join-Path $r2 'b2'))
+            $before = @{}
+            foreach ($p in $watched) { $before[$p] = Get-IdB64 $p }
+            $listings = @($l1, $l2)
+            if ($order -eq 'R2-first') { $listings = @($l2, $l1) }
+            $r = Update-DirectoryIds -Config $script:cfg -Listings $listings -Index $idx
+            foreach ($p in $watched) { Get-IdB64 $p | Should -Be $before[$p] }
+            $norm = { param($s) $s.Replace($r1, 'R1').Replace($r2, 'R2') }
+            $probs = @($r.Problems | ForEach-Object { (& $norm $_.Path) + ' ' + $(if ($_.Id -eq $xId) { 'X' } else { 'Y' }) + ' ' + (& $norm $_.Message) } | Sort-Object)
+            $probs | Should -Be @(
+                ('R1\a2 X Two folders carry the same ID: R1\a2 and R2\b1\a1. Open PikPak Sync to choose.'),
+                ('R2\b1 Y Two folders carry the same ID: R2\b1 and R2\b2. Open PikPak Sync to choose.'))
+            $paths = @($r.Dirs | ForEach-Object { & $norm $_.Path } | Sort-Object)
+            $paths | Should -Be @('R1', 'R2')
+            $results[$order] = (($probs -join '|') + '#' + ($paths -join '|'))
         }
         $results['R1-first'] | Should -Be $results['R2-first']
     }

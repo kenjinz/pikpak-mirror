@@ -148,12 +148,11 @@ function Update-DirectoryIds {
     #   Problems:  @{ StateKey; Path; Id; Message }.
     # Keeper of an ID held by two or more folders: (a) the configured folder whose config Id it is; (b) else the
     # folder at the index's path for it; (c) else the first holder in listing order. Every other holder gets a new
-    # ID, and so does every duplicated directory under it. Exception (decided before any keeper): when no folder is
-    # pinned or indexed for the ID, the index has it at a third path, and all holders carried it from before this
-    # run, nothing is written in any holder or under it; one Problem names the top-most later holder (left out of
-    # Dirs with its subtree); the first holder stays in Dirs. Holders of an ID the index places inside such an
-    # unsettled pair are unsettled too (not written, not in Dirs). This pre-pass runs parents first, so the result does
-    # not depend on the listing order. A failed write is a Problem for that directory.
+    # ID, and so does every duplicated directory under it. Exception (decided before any keeper, order-independent):
+    # a contested ID (all holders carried it from before this run, none pinned, the index has it at a third path)
+    # blocks its holders and their subtrees, and the block spreads to every ID with a holder or index path inside a
+    # blocked folder; nothing blocked is written or returned in Dirs. One Problem per top-most contested ID. A failed
+    # write is a Problem for that directory.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Listings,
@@ -208,77 +207,64 @@ function Update-DirectoryIds {
         }
     }
 
-    # Pre-pass: the duplicates nobody can settle, before any keeper is chosen.
+    # Unsettled IDs: a monotone fixpoint, so the result does not depend on the listing order.
+    # Contested: two or more holders, all carrying the ID from before this run, none at its config pin, and the index
+    # has it at a path none of them is at. Every holder of a contested ID is blocked with its subtree; then, until
+    # nothing changes, every ID with a holder or its index path inside a blocked folder has all its holders blocked.
+    # Nothing blocked is written or returned in Dirs.
     $blocked = New-Object System.Collections.Generic.List[string]
-    $firstKeys = New-Object System.Collections.Generic.List[string]
-    $laterKeys = New-Object System.Collections.Generic.List[string]
-    $candidateProblems = New-Object System.Collections.Generic.List[object]
-    # Parents first, so the outcome does not depend on the listing order: before an ID is judged, the IDs of every
-    # folder above its holders (and above and at its index path) are judged, since their blocks decide which holders
-    # count and whether the index path is inside an unsettled pair.
-    $judged = New-OrdinalTable
-    $judge = $null
-    $judgeAbove = {
-        param([string]$Key, [bool]$Self)
-        $pk = $Key
-        if (-not $Self) { $pk = Get-ReconcileParentKey $Key }
-        while ($null -ne $pk) {
-            if ($byKey.ContainsKey($pk)) {
-                $aid = $byKey[$pk].Id
-                if ($null -ne $aid) { & $judge $aid }
-            }
-            $pk = Get-ReconcileParentKey $pk
-        }
-    }
-    $judge = {
-        param([string]$Id)
-        if ($judged.ContainsKey($Id)) { return }
-        $judged[$Id] = $true
-        foreach ($h in $holders[$Id]) { & $judgeAbove $h.Key $false }
-        $ik = $null
-        if ($Index.ContainsKey($Id)) {
-            $ik = ConvertTo-PrefixKey ([string]$Index[$Id].Path)
-            & $judgeAbove $ik $true
-        }
-        if ($holders[$Id].Count -lt 2 -or $null -eq $ik) { return }
-        $hs = @($holders[$Id] | Where-Object { -not (Test-ReconcileUnder -Key $_.Key -Roots $blocked -OrSelf) })
-        if ($hs.Count -lt 2) { return }
-        if ($pins.ContainsKey($Id) -and @($hs | Where-Object { $_.Key -ceq $pins[$Id] }).Count -gt 0) { return }
-        if (@($hs | Where-Object { $_.Key -ceq $ik }).Count -gt 0) { return }
-        if (@($hs | Where-Object { -not $_.Carried }).Count -gt 0) { return }
-        # Index path inside an unsettled pair: left to the sweep below (unsettled, no Problem of its own).
-        if (Test-ReconcileUnder -Key $ik -Roots $blocked -OrSelf) { return }
+    $contested = New-Object System.Collections.Generic.List[string]
+    foreach ($id in $holderOrder) {
+        $hs = $holders[$id]
+        if ($hs.Count -lt 2) { continue }
+        if (@($hs | Where-Object { -not $_.Carried }).Count -gt 0) { continue }
+        if ($pins.ContainsKey($id) -and @($hs | Where-Object { $_.Key -ceq $pins[$id] }).Count -gt 0) { continue }
+        if (-not $Index.ContainsKey($id)) { continue }
+        $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
+        if (@($hs | Where-Object { $_.Key -ceq $ik }).Count -gt 0) { continue }
+        $contested.Add($id)
         foreach ($h in $hs) { $blocked.Add($h.Key) }
-        $firstKeys.Add($hs[0].Key)
-        for ($i = 1; $i -lt $hs.Count; $i++) {
-            $laterKeys.Add($hs[$i].Key)
-            $candidateProblems.Add(@{ Item = $hs[$i]; First = $hs[0]; Id = $Id })
-        }
     }
-    foreach ($id in $holderOrder) { & $judge $id }
-    # An ID the index places inside an unsettled pair is unsettled too: its holders outside the pair are not written
-    # and not returned, so no later step can move a folder out of the pair. Repeated until nothing changes.
     do {
         $changed = $false
         foreach ($id in $holderOrder) {
-            if (-not $Index.ContainsKey($id)) { continue }
-            $ik = ConvertTo-PrefixKey ([string]$Index[$id].Path)
-            if (-not (Test-ReconcileUnder -Key $ik -Roots $blocked -OrSelf)) { continue }
+            $hit = $false
+            if ($Index.ContainsKey($id)) {
+                $hit = Test-ReconcileUnder -Key (ConvertTo-PrefixKey ([string]$Index[$id].Path)) -Roots $blocked -OrSelf
+            }
+            if (-not $hit) {
+                foreach ($h in $holders[$id]) { if (Test-ReconcileUnder -Key $h.Key -Roots $blocked -OrSelf) { $hit = $true } }
+            }
+            if (-not $hit) { continue }
             foreach ($h in $holders[$id]) {
-                if (Test-ReconcileUnder -Key $h.Key -Roots $blocked -OrSelf) { continue }
-                $blocked.Add($h.Key)
-                $laterKeys.Add($h.Key)
-                $changed = $true
+                if (-not (Test-ReconcileUnder -Key $h.Key -Roots $blocked -OrSelf)) { $blocked.Add($h.Key); $changed = $true }
             }
         }
     } while ($changed)
+
+    # One Problem per contested ID, except one whose holders all lie inside another contested ID's holders (only the
+    # top-most is reported). Anchored at its holders sorted by path (OrdinalIgnoreCase): the first is Path, and the
+    # message names the first two.
     $problems = New-Object System.Collections.Generic.List[object]
-    foreach ($c in $candidateProblems) {
-        # Only the top-most: a later holder inside another blocked folder is covered by that folder's Problem.
-        if (Test-ReconcileUnder -Key $c.Item.Key -Roots $blocked) { continue }
+    foreach ($id in $contested) {
+        $others = New-Object System.Collections.Generic.List[string]
+        foreach ($o in $contested) {
+            if ($o -ceq $id) { continue }
+            foreach ($h in $holders[$o]) { $others.Add($h.Key) }
+        }
+        $inside = $true
+        foreach ($h in $holders[$id]) { if (-not (Test-ReconcileUnder -Key $h.Key -Roots $others)) { $inside = $false } }
+        if ($inside) { continue }
+        # Insertion sort: [Array]::Sort(keys, items) called from PowerShell sorts a copy of the items.
+        $sorted = New-Object System.Collections.Generic.List[object]
+        foreach ($h in $holders[$id]) {
+            $at = $sorted.Count
+            while ($at -gt 0 -and [StringComparer]::OrdinalIgnoreCase.Compare([string]$sorted[$at - 1].Path, [string]$h.Path) -gt 0) { $at-- }
+            $sorted.Insert($at, $h)
+        }
         $problems.Add(@{
-                StateKey = $c.Item.StateKey; Path = $c.Item.Path; Id = $c.Id
-                Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $c.First.Path, $c.Item.Path)
+                StateKey = $sorted[0].StateKey; Path = $sorted[0].Path; Id = $id
+                Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $sorted[0].Path, $sorted[1].Path)
             })
     }
 
@@ -327,8 +313,6 @@ function Update-DirectoryIds {
 
     # Write, then build Dirs.
     $entries = @{}
-    $used = New-OrdinalTable
-    $failed = New-OrdinalTable
     for ($n = 0; $n -lt $items.Count; $n++) {
         $it = $items[$n]
         if ($null -ne $it.Alias -or (Test-ReconcileUnder -Key $it.Key -Roots $blocked -OrSelf)) { continue }
@@ -337,12 +321,10 @@ function Update-DirectoryIds {
         if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true }
         try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.IsRoot | Out-Null }
         catch {
-            $failed[$it.Key] = $true
             $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
             continue
         }
         $it.Final = $id
-        $used[$id] = $true
         $entries[$n] = @{ Id = $id; New = [bool]$new }
     }
     for ($n = 0; $n -lt $items.Count; $n++) {
@@ -351,17 +333,7 @@ function Update-DirectoryIds {
             # The same folder listed by a second region: it shares the first listing's result.
             $src = $it.Alias
             if ($null -ne $src.Final) { $entries[$n] = @{ Id = $src.Final; New = $false } }
-            continue
         }
-        if ($entries.ContainsKey($n) -or $failed.ContainsKey($it.Key)) { continue }
-        # Untouched (blocked): a first holder and the folders under it stay in Dirs with the ID they carry, unless
-        # they are also inside a later holder, or their ID is already used by another Dirs entry.
-        if ($null -eq $it.Pre) { continue }
-        if (-not (Test-ReconcileUnder -Key $it.Key -Roots $firstKeys -OrSelf)) { continue }
-        if (Test-ReconcileUnder -Key $it.Key -Roots $laterKeys -OrSelf) { continue }
-        if ($used.ContainsKey($it.Pre)) { continue }
-        $used[$it.Pre] = $true
-        $entries[$n] = @{ Id = $it.Pre; New = $false }
     }
     $dirs = New-Object System.Collections.Generic.List[object]
     for ($n = 0; $n -lt $items.Count; $n++) {
