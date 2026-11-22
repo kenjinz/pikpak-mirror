@@ -383,13 +383,19 @@ function Get-ReconcilePlan {
     #   -Dirs:  Update-DirectoryIds .Dirs (all regions): @{ Path; Id; Kind; Flags; New; ... }.
     #   -Index: Get-IdIndex (ID -> @{ Path; Flags; Kind }).
     # Returns @{ Moves = @(@{ Id; FromPath; FromFlags; ToPath; ToFlags; CaseOnly }); Unknown = @(<Id>) }, pure.
-    # Directories are judged ancestor-first (by depth, across regions). An indexed, not-new directory is skipped when
-    # its index path and flags are exactly its current ones, when the index entry's Kind differs (a kind change is
-    # never reconciled), or when a move already planned for an ancestor explains it: its index path lies under that
-    # move's FromPath and its path relative to that is the same as its current path relative to the move's ToPath
-    # (names compared exactly, so a case-only rename of a child is still its own move), with equal flags for the
-    # tail. Otherwise it is a move; CaseOnly when the two paths differ only in case. Unknown: IDs of directories that
-    # are neither new nor indexed.
+    # The moves must be executed strictly in plan order: each FromPath/FromFlags is ancestor-adjusted, i.e. where
+    # the folder sits on PikPak after the earlier moves of the plan have run.
+    # Directories are judged ancestor-first (by depth, across regions). A not-new indexed directory's index
+    # path/flags are first translated through the most specific move already planned whose index path contains
+    # them (the prefix swapped for that move's ToPath, flags = its ToFlags for the head segments plus the index
+    # flags for the tail), giving where the folder sits now (EffFrom). It is skipped when EffFrom equals its
+    # current path (exactly, case-sensitive) and flags; otherwise it is a move from EffFrom to the current place.
+    # So a child carried along by its moved parent needs no move, one that went elsewhere does, and a directory
+    # left behind at an unchanged path while its old parent moved away is moved back. CaseOnly: EffFrom and the
+    # current path differ only in case and the flags are equal (a flags-only change is a real move). Skipped
+    # without a move: a directory whose index Kind differs (a kind change is never reconciled) and everything
+    # beneath it (the conversion handles that subtree). Unknown: IDs of directories that are neither new nor
+    # indexed.
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Dirs,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
@@ -403,41 +409,43 @@ function Get-ReconcilePlan {
         }
     ) | Sort-Object -Property Depth, N
     $planned = New-Object System.Collections.Generic.List[object]
+    $converted = New-Object System.Collections.Generic.List[string]
     foreach ($o in $ordered) {
         $d = $o.Dir
         if ([bool]$d.New) { continue }
         $id = [string]$d.Id
         if (-not $Index.ContainsKey($id)) { $unknown.Add($id); continue }
         $e = $Index[$id]
-        if ([string]$e.Kind -ne [string]$d.Kind) { continue }
+        if ([string]$e.Kind -ne [string]$d.Kind) { $converted.Add($o.Key); continue }
+        if (Test-ReconcileUnder -Key $o.Key -Roots $converted) { continue }
         $path = [string]$d.Path
         $flags = [string]$d.Flags
-        if ([string]$e.Path -ceq $path -and [string]$e.Flags -ceq $flags) { continue }
+        $effPath = [string]$e.Path
+        $effFlags = [string]$e.Flags
+        $idxKey = ConvertTo-PrefixKey $effPath
 
-        $explained = $false
-        $idxKey = ConvertTo-PrefixKey ([string]$e.Path)
+        # Translate through the most specific planned move holding the index path.
+        $best = $null
         foreach ($m in $planned) {
-            if (-not ($o.Key.Length -gt $m.ToKey.Length -and $o.Key.StartsWith($m.ToKey, [StringComparison]::OrdinalIgnoreCase))) { continue }
-            if (-not ($idxKey.Length -gt $m.FromKey.Length -and $idxKey.StartsWith($m.FromKey, [StringComparison]::OrdinalIgnoreCase))) { continue }
-            $curTail = $path.TrimEnd('\').Substring($m.ToKey.Length)
-            $oldTail = ([string]$e.Path).TrimEnd('\').Substring($m.FromKey.Length)
-            if ($curTail -cne $oldTail) { continue }
-            $curFlags = ''
-            if ($flags.Length -ge $m.ToSegs) { $curFlags = $flags.Substring($m.ToSegs) }
-            $oldFlags = ''
-            if (([string]$e.Flags).Length -ge $m.FromSegs) { $oldFlags = ([string]$e.Flags).Substring($m.FromSegs) }
-            if ($curFlags -ceq $oldFlags) { $explained = $true; break }
+            if (-not ($idxKey.Length -gt $m.IdxKey.Length -and $idxKey.StartsWith($m.IdxKey, [StringComparison]::OrdinalIgnoreCase))) { continue }
+            if ($null -eq $best -or $m.IdxKey.Length -gt $best.IdxKey.Length) { $best = $m }
         }
-        if ($explained) { continue }
+        if ($null -ne $best) {
+            $tail = $effPath.TrimEnd('\').Substring($best.IdxKey.Length)
+            $effPath = $best.ToPath.TrimEnd('\') + '\' + $tail
+            $tailFlags = ''
+            if ($effFlags.Length -ge $best.IdxSegs) { $tailFlags = $effFlags.Substring($best.IdxSegs) }
+            $effFlags = $best.ToFlags + $tailFlags
+        }
+        if ($effPath -ceq $path -and $effFlags -ceq $flags) { continue }
 
         $moves.Add(@{
-                Id = $id; FromPath = [string]$e.Path; FromFlags = [string]$e.Flags; ToPath = $path; ToFlags = $flags
-                CaseOnly = ([string]$e.Path).Equals($path, [StringComparison]::OrdinalIgnoreCase)
+                Id = $id; FromPath = $effPath; FromFlags = $effFlags; ToPath = $path; ToFlags = $flags
+                CaseOnly = ($effPath.Equals($path, [StringComparison]::OrdinalIgnoreCase) -and $effFlags -ceq $flags)
             })
-        # Segments after the drive: the key's backslashes less the drive's.
         $planned.Add(@{
-                ToKey = $o.Key; FromKey = $idxKey
-                ToSegs = $o.Depth - 1; FromSegs = ($idxKey.Length - $idxKey.Replace('\', '').Length) - 1
+                IdxKey = $idxKey; IdxSegs = ($idxKey.Length - $idxKey.Replace('\', '').Length) - 1
+                ToPath = $path; ToFlags = $flags
             })
     }
     @{ Moves = $moves.ToArray(); Unknown = $unknown.ToArray() }

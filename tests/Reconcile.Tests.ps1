@@ -625,12 +625,15 @@ Describe 'Reconcile: Get-ReconcilePlan plans PikPak moves from the PC tree' {
         $ix = Idx @{ 'I1' = (E 'D:\P\a' '00'); 'I2' = (E 'D:\P\a\b' '000') }
         $p = Get-ReconcilePlan -Dirs @((D 'D:\P\z\a' 'I1' '000'), (D 'D:\P\z\a\q' 'I2' '0000')) -Index $ix
         @($p.Moves | ForEach-Object { $_.Id }) | Should -Be @('I1', 'I2')
+        $p.Moves[1].FromPath | Should -Be 'D:\P\z\a\b'
+        $p.Moves[1].ToPath | Should -Be 'D:\P\z\a\q'
     }
 
     It 'a child whose flags changed under a moved parent is a move of its own' {
         $ix = Idx @{ 'I1' = (E 'D:\P\a' '00'); 'I2' = (E 'D:\P\a\b' '000') }
         $p = Get-ReconcilePlan -Dirs @((D 'D:\P\z\a' 'I1' '000'), (D 'D:\P\z\a\b' 'I2' '0001')) -Index $ix
         @($p.Moves | ForEach-Object { $_.Id }) | Should -Be @('I1', 'I2')
+        $p.Moves[1].FromFlags | Should -Be '0000'
     }
 
     It 'plans a parent before its child whatever the order of the list' {
@@ -672,7 +675,48 @@ Describe 'Reconcile: Get-ReconcilePlan plans PikPak moves from the PC tree' {
         $ix = Idx @{ 'I1' = (E 'D:\P\a' '00'); 'I2' = (E 'D:\P\a\K' '000') }
         $p = Get-ReconcilePlan -Dirs @((D 'D:\P\z\a' 'I1' '000'), (D 'D:\P\z\a\k' 'I2' '0000')) -Index $ix
         @($p.Moves | ForEach-Object { $_.Id }) | Should -Be @('I1', 'I2')
+        $p.Moves[1].CaseOnly | Should -BeTrue
+        $p.Moves[1].FromPath | Should -Be 'D:\P\z\a\K'
+        $p.Moves[1].ToPath | Should -Be 'D:\P\z\a\k'
+    }
+
+    It 'a flags-only change is a real move, not CaseOnly' {
+        $ix = Idx @{ 'I1' = (E 'D:\P\E\B' '010') }
+        $p = Get-ReconcilePlan -Dirs @((D 'D:\P\E\B' 'I1' '000')) -Index $ix
+        @($p.Moves).Count | Should -Be 1
+        $p.Moves[0].FromFlags | Should -Be '010'
+        $p.Moves[0].ToFlags | Should -Be '000'
+        $p.Moves[0].CaseOnly | Should -BeFalse
+    }
+
+    It 'a directory left at its old path while its parent moved away is moved back, after the parent' {
+        # a renamed to b, a new folder a created, c moved into it: plan a -> b, then b\c -> a\c.
+        $ix = Idx @{ 'I1' = (E 'D:\P\a' '00'); 'I2' = (E 'D:\P\a\c' '000') }
+        $p = Get-ReconcilePlan -Dirs @((D 'D:\P\b' 'I1' '00'), (D 'D:\P\a' 'I5' '00' 'pair' $true), (D 'D:\P\a\c' 'I2' '000')) -Index $ix
+        @($p.Moves).Count | Should -Be 2
+        $p.Moves[0].Id | Should -Be 'I1'
+        $p.Moves[0].FromPath | Should -Be 'D:\P\a'
+        $p.Moves[0].ToPath | Should -Be 'D:\P\b'
+        $p.Moves[1].Id | Should -Be 'I2'
+        $p.Moves[1].FromPath | Should -Be 'D:\P\b\c'
+        $p.Moves[1].FromFlags | Should -Be '000'
+        $p.Moves[1].ToPath | Should -Be 'D:\P\a\c'
         $p.Moves[1].CaseOnly | Should -BeFalse
+    }
+
+    It 'a child that moved elsewhere inside a moved parent starts from where its parent carried it' {
+        $ix = Idx @{ 'I1' = (E 'D:\P\a' '00'); 'I2' = (E 'D:\P\a\b' '000'); 'I3' = (E 'D:\P\a\b\c' '0000') }
+        $p = Get-ReconcilePlan -Dirs @((D 'D:\P\z\a' 'I1' '000'), (D 'D:\P\z\a\q' 'I2' '0000'), (D 'D:\P\z\a\q\c' 'I3' '00000')) -Index $ix
+        @($p.Moves | ForEach-Object { $_.Id }) | Should -Be @('I1', 'I2')
+        $p.Moves[1].FromPath | Should -Be 'D:\P\z\a\b'
+        $p.Moves[1].FromFlags | Should -Be '0000'
+    }
+
+    It 'plans nothing beneath a directory whose kind changed' {
+        $ix = Idx @{ 'I1' = (E 'D:\P\a' '00' 'pair'); 'I2' = (E 'D:\P\a\b' '000' 'pair') }
+        $p = Get-ReconcilePlan -Dirs @((D 'D:\P\x\a' 'I1' '000' 'private'), (D 'D:\P\x\a\b' 'I2' '0000' 'private'), (D 'D:\P\x\a\b\c' 'I3' '00000' 'private' $true)) -Index $ix
+        @($p.Moves).Count | Should -Be 0
+        @($p.Unknown).Count | Should -Be 0
     }
 
     It 'an ID that is not new and not indexed is Unknown' {
