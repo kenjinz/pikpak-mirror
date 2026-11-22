@@ -450,3 +450,117 @@ function Get-ReconcilePlan {
     }
     @{ Moves = $moves.ToArray(); Unknown = $unknown.ToArray() }
 }
+
+function Find-RemoteDirectoryIds {
+    # Searches PikPak for directory IDs the local index has never seen (a reinstall, a new PC): where is that folder
+    # now? One recursive listing of every .pikpak-id file under <Remote>:<MirrorRoot> (the plain name, plus the
+    # encrypted name when ConvertTo-EncryptedNames can give it; a failure there only drops the encrypted include and
+    # is logged). Raw paths are '<drive>/<seg>/...'; all their folder segments go through ONE `rclone cryptdecode
+    # <PrivateRemote>: -- <segs>` call: a segment decoded is stored encrypted (flag '1', PC name = decoded name),
+    # one that fails ('<seg> <TAB> Failed to decrypt' on stdout, exit 0) is plain (flag '0'). The PC path is rebuilt
+    # as '<drive>:\seg\...'. A plain ID file body is read with `rclone cat` on the plain remote, an encrypted one
+    # through <PrivateRemote>,remote='<Remote>:<MirrorRoot>/<raw parent>':.pikpak-id. Only bodies whose id is in -Ids
+    # (case-insensitive, reported under the requested spelling) with kind pair|private are kept; the first file found
+    # for an ID wins. Reading stops once every requested ID is found.
+    # Returns an ordinal table ID -> @{ Path; Flags; Kind} (the index entry shape). Throws 'id-search-failed:
+    # <detail>' when the listing or the segment decode fails; an unreadable body is skipped (logged).
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Ids,
+        [Parameter(Mandatory)][string]$LogFile
+    )
+    $found = New-OrdinalTable
+    $wanted = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($i in @($Ids)) { if (-not [string]::IsNullOrEmpty($i) -and -not $wanted.ContainsKey($i)) { $wanted[$i] = $i } }
+    if ($wanted.Count -eq 0) { return $found }
+
+    $idName = Get-DirectoryIdFileName
+    $privateRemote = [string]$Config.PrivateRemote
+    if ([string]::IsNullOrWhiteSpace($privateRemote)) { $privateRemote = 'private' }
+    $base = Join-RemotePath -Remote ([string]$Config.Remote) -Parts @([string]$Config.MirrorRoot)
+
+    $encName = $null
+    try { $encName = [string](ConvertTo-EncryptedNames -Config $Config -Names @($idName))[$idName] }
+    catch {
+        $encName = $null
+        try { Write-MirrorLog -Config $Config -Message ('id-search: encrypted ID file name unavailable, searching plain ID files only: ' + $_.Exception.Message) } catch { }
+    }
+    if ([string]::IsNullOrEmpty($encName)) { $encName = $null }
+
+    $ls = @('lsf', '-R', '--files-only', '--include', ('**/' + $idName))
+    if ($null -ne $encName) { $ls += @('--include', ('**/' + $encName)) }
+    $ls += @($base, '--log-level', 'INFO', '--log-file', $LogFile)
+    $r = Invoke-RcloneOutput -Arguments $ls
+    if ([int]$r.ExitCode -ne 0) { throw ('id-search-failed: rclone lsf exit code {0} for {1}' -f $r.ExitCode, $base) }
+
+    # The ID files: raw segments, the drive letter first and the file name last.
+    $files = New-Object System.Collections.Generic.List[object]
+    foreach ($line in @($r.Output)) {
+        $raw = ([string]$line).Trim().Trim('/')
+        if ($raw -eq '') { continue }
+        $segs = @($raw.Split('/'))
+        if ($segs.Count -lt 2 -or $segs[0] -notmatch '\A[A-Za-z]\z') { continue }
+        $leaf = $segs[$segs.Count - 1]
+        $encrypted = ($null -ne $encName -and $leaf -ceq $encName)
+        if (-not $encrypted -and $leaf -cne $idName) { continue }
+        $files.Add(@{ Raw = $raw; Segs = $segs; Encrypted = $encrypted })
+    }
+    if ($files.Count -eq 0) { return $found }
+
+    # One decode call for every distinct folder segment below the drive letter.
+    $decoded = New-OrdinalTable
+    $distinct = New-OrdinalTable
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $files) {
+        for ($k = 1; $k -lt $f.Segs.Count - 1; $k++) {
+            $s = [string]$f.Segs[$k]
+            if (-not $distinct.ContainsKey($s)) { $distinct[$s] = $true; $names.Add($s) }
+        }
+    }
+    if ($names.Count -gt 0) {
+        $d = Invoke-RcloneOutput -Arguments (@('cryptdecode', ($privateRemote + ':'), '--') + $names.ToArray())
+        if ([int]$d.ExitCode -ne 0) { throw ('id-search-failed: rclone cryptdecode exit code {0}' -f $d.ExitCode) }
+        foreach ($line in @($d.Output)) {
+            $t = ([string]$line).IndexOf("`t")
+            if ($t -lt 0) { continue }
+            $in = ([string]$line).Substring(0, $t).Trim()
+            $out = ([string]$line).Substring($t + 1).Trim()
+            if ($out -eq '' -or $out -ceq 'Failed to decrypt') { continue }
+            $decoded[$in] = $out
+        }
+    }
+
+    $remaining = $wanted.Count
+    foreach ($f in $files) {
+        if ($remaining -le 0) { break }
+        $segs = $f.Segs
+        $parentRaw = ($segs[0..($segs.Count - 2)]) -join '/'
+        if ($f.Encrypted) {
+            $parentBase = Join-RemotePath -Remote ([string]$Config.Remote) -Parts @([string]$Config.MirrorRoot, $parentRaw)
+            $target = '{0},remote={1}:{2}' -f $privateRemote, (ConvertTo-RcloneQuoted $parentBase), $idName
+        }
+        else { $target = Join-RemotePath -Remote ([string]$Config.Remote) -Parts @([string]$Config.MirrorRoot, [string]$f.Raw) }
+        $c = Invoke-RcloneOutput -Arguments @('cat', $target, '--log-level', 'INFO', '--log-file', $LogFile)
+        if ([int]$c.ExitCode -ne 0) {
+            try { Write-MirrorLog -Config $Config -Message ('id-search: cannot read {0} (rclone cat exit code {1})' -f $f.Raw, $c.ExitCode) } catch { }
+            continue
+        }
+        $body = ConvertFrom-DirectoryIdText -Text ((@($c.Output) | ForEach-Object { [string]$_ }) -join "`n")
+        if ($null -eq $body -or -not $wanted.ContainsKey([string]$body.Id)) { continue }
+        if ([string]$body.Kind -ne 'pair' -and [string]$body.Kind -ne 'private') { continue }
+        $id = $wanted[[string]$body.Id]
+        if ($found.ContainsKey($id)) { continue }
+
+        $pc = New-Object System.Collections.Generic.List[string]
+        $flags = New-Object System.Text.StringBuilder
+        for ($k = 1; $k -lt $segs.Count - 1; $k++) {
+            $s = [string]$segs[$k]
+            if ($decoded.ContainsKey($s)) { $pc.Add([string]$decoded[$s]); [void]$flags.Append('1') }
+            else { $pc.Add($s); [void]$flags.Append('0') }
+        }
+        $path = ([string]$segs[0]).ToUpperInvariant() + ':\' + ($pc -join '\')
+        $found[$id] = @{ Path = $path; Flags = $flags.ToString(); Kind = [string]$body.Kind }
+        $remaining--
+    }
+    $found
+}

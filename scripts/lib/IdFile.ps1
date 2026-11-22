@@ -5,16 +5,11 @@ $script:DirectoryIdFileName = '.pikpak-id'
 
 function Get-DirectoryIdFileName { $script:DirectoryIdFileName }
 
-function Read-DirectoryId {
-    # @{ Id; Kind; Set }, or $null when the file is missing, unreadable, not JSON, or its id is not a GUID.
-    param([Parameter(Mandatory)][string]$Path)
-    $file = Join-Path $Path $script:DirectoryIdFileName
-    try {
-        if (-not [IO.File]::Exists($file)) { return $null }
-        $text = [IO.File]::ReadAllText($file, (New-Object Text.UTF8Encoding $false))
-        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
-        $j = $text | ConvertFrom-Json -ErrorAction Stop
-    }
+function ConvertFrom-DirectoryIdText {
+    # @{ Id; Kind; Set } from the text of an ID file, or $null when it is empty, not JSON, or its id is not a GUID.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    try { $j = $Text | ConvertFrom-Json -ErrorAction Stop }
     catch { return $null }
     if ($null -eq $j) { return $null }
     $idProp = $j.PSObject.Properties['id']
@@ -28,6 +23,18 @@ function Read-DirectoryId {
     $setProp = $j.PSObject.Properties['set']
     if ($null -ne $setProp -and $setProp.Value -is [bool]) { $set = [bool]$setProp.Value }
     @{ Id = $id; Kind = $kind; Set = $set }
+}
+
+function Read-DirectoryId {
+    # @{ Id; Kind; Set }, or $null when the file is missing, unreadable, not JSON, or its id is not a GUID.
+    param([Parameter(Mandatory)][string]$Path)
+    $file = Join-Path $Path $script:DirectoryIdFileName
+    try {
+        if (-not [IO.File]::Exists($file)) { return $null }
+        $text = [IO.File]::ReadAllText($file, (New-Object Text.UTF8Encoding $false))
+    }
+    catch { return $null }
+    ConvertFrom-DirectoryIdText -Text $text
 }
 
 function Write-DirectoryId {
