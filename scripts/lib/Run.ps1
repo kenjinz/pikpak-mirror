@@ -152,20 +152,23 @@ function Get-FolderFilterPath {
 }
 
 function Update-FolderFilterFile {
-    # Writes the folder's rclone filter rules (UTF-8, no BOM) to Get-FolderFilterPath: a pair's private
-    # excludes, then the global rules; an encrypted folder's global rules only.
+    # Writes the folder's rclone filter rules (UTF-8, no BOM) to Get-FolderFilterPath: the excludes of its region
+    # (New-RegionFilterRules, both kinds), then the global rules. The folder's region is the folder itself when it
+    # has an Excludes key (a Get-SyncRegions item); else the Get-SyncRegions item with the same StateKey, and a
+    # folder that is no region root has no excludes. Returns Path, Hash and Excludes (the exclude rule lines only).
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
-    $excludes = [string[]]@()
-    if ($Folder.Kind -eq 'private') {
-        $rules = [string[]]@(Get-GlobalFilterRules -GlobalRulesPath $Config.GlobalFiltersFile)
+    $region = $Folder
+    if (-not $Folder.ContainsKey('Excludes')) {
+        $region = @{ Kind = $Folder.Kind; Excludes = @() }
+        foreach ($r in @(Get-SyncRegions -Config $Config)) {
+            if ([string]$r.StateKey -ieq [string]$Folder.StateKey) { $region = $r; break }
+        }
     }
-    else {
-        $rules = [string[]]@(New-PairFilterRules -Config $Config -Pair $Folder -GlobalRulesPath $Config.GlobalFiltersFile)
-        # The encrypted-folder excludes come first, before the global rules.
-        $nGlobal = @(Get-GlobalFilterRules -GlobalRulesPath $Config.GlobalFiltersFile).Count
-        $excludes = [string[]]@($rules | Select-Object -First ($rules.Count - $nGlobal))
-    }
+    $rules = [string[]]@(New-RegionFilterRules -Region $region -GlobalRulesPath $Config.GlobalFiltersFile)
+    # The exclude rules come first, before the global rules.
+    $nGlobal = @(Get-GlobalFilterRules -GlobalRulesPath $Config.GlobalFiltersFile).Count
+    $excludes = [string[]]@($rules | Select-Object -First ($rules.Count - $nGlobal))
     $path = Get-FolderFilterPath -Config $Config -Folder $Folder
     $dir = Split-Path -Path $path -Parent
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }

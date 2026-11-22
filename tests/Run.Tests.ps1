@@ -1670,8 +1670,9 @@ Describe 'Update-FolderFilterFile' {
         $f.Path | Should -Be ([IO.Path]::Combine($cfg.StateDir, 'filters', 'Alpha.txt'))
         $bytes = [IO.File]::ReadAllBytes($f.Path)
         $bytes[0] | Should -Not -Be 0xEF
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $cfg.Pairs[0] -GlobalRulesPath $cfg.GlobalFiltersFile)
+        $rules = @('- Thumbs.db')
         $f.Hash | Should -Be (Get-TextHash -Lines $rules)
+        @($f.Excludes).Count | Should -Be 0
         @([IO.File]::ReadAllLines($f.Path)) | Should -Be $rules
     }
 
@@ -1679,10 +1680,44 @@ Describe 'Update-FolderFilterFile' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
         $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Hidden `t enchid") } }
         $f = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
         $f.Path | Should -Be ([IO.Path]::Combine($cfg.StateDir, 'filters', 'Alpha.txt'))
-        @([IO.File]::ReadAllLines($f.Path)) | Should -Be @('- /Hidden/**', '- Thumbs.db')
-        $f.Hash | Should -Be (Get-TextHash -Lines @('- /Hidden/**', '- Thumbs.db'))
+        # the encrypted child is excluded on both sides: its PC name and its PikPak (encrypted) name
+        $expected = @('- /Hidden/**', '- /enchid/**', '- Thumbs.db')
+        @([IO.File]::ReadAllLines($f.Path)) | Should -Be $expected
+        $f.Hash | Should -Be (Get-TextHash -Lines $expected)
+        @($f.Excludes) | Should -Be @('- /Hidden/**', '- /enchid/**')
+    }
+
+    It 'takes the excludes of a folder that is already a region (Excludes key), without looking them up' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Mock Get-SyncRegions { throw 'must not be called' }
+        $folder = @{ Kind = 'pair'; Name = 'Alpha'; StateKey = 'Alpha'; Excludes = @(@{ PcRel = 'x\y'; EncLeaf = 'e1' }) }
+        $f = Update-FolderFilterFile -Config $cfg -Folder $folder
+        @([IO.File]::ReadAllLines($f.Path)) | Should -Be @('- /x/y/**', '- /x/e1/**', '- Thumbs.db')
+        @($f.Excludes) | Should -Be @('- /x/y/**', '- /x/e1/**')
+    }
+
+    It 'gives an encrypted region its nested plain folder as a PC-path exclude' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $folder = @{ Kind = 'private'; Name = 'Vault'; StateKey = 'private:Vault'; Excludes = @(@{ PcRel = 'B'; EncLeaf = $null }) }
+        $f = Update-FolderFilterFile -Config $cfg -Folder $folder
+        $f.Path | Should -Be ([IO.Path]::Combine($cfg.StateDir, 'filters', 'private', 'Vault.txt'))
+        @([IO.File]::ReadAllLines($f.Path)) | Should -Be @('- /B/**', '- Thumbs.db')
+        @($f.Excludes) | Should -Be @('- /B/**')
+    }
+
+    It 'looks the region up by StateKey for a folder without Excludes (a plain nested folder of an encrypted region)' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $parent = Join-Path $cfg.Pairs[0].Local 'Sub'
+        $cfg.PrivatePaths = @(@{ Path = $parent; Name = 'Vault' })
+        $inner = Join-Path $parent 'Plain'
+        $cfg.Pairs = @($cfg.Pairs) + @(@{ Name = 'Inner'; Local = $inner; Remote = (Get-PlainPlace -Path $inner); Priority = 1 })
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Sub `t encsub", "Vault `t encv") } }
+        $v = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'private:Vault' })[0]
+        $f = Update-FolderFilterFile -Config $cfg -Folder $v
+        @([IO.File]::ReadAllLines($f.Path)) | Should -Be @('- /Plain/**', '- Thumbs.db')
     }
 
     It 'writes an encrypted folder''s rules (global rules only) to filters\private\<Name>.txt' {

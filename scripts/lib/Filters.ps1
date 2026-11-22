@@ -10,29 +10,31 @@ function ConvertTo-RcloneFilterPath {
     '/' + $p
 }
 
-function New-PairFilterRules {
-    # A '- <path>/**' exclude for each private path nested under the pair's local folder FIRST (rclone
-    # applies the first matching rule, so no global '+' rule can re-include private data), then the
-    # global rules (blank lines and '#' comments skipped).
+function New-RegionFilterRules {
+    # The rclone filter rules of a sync region (a Get-SyncRegions item): a '- <path>/**' exclude for each entry
+    # nested in it that another region (or nobody) syncs, FIRST (rclone applies the first matching rule, so no
+    # global '+' rule can re-include it), then the global rules (blank lines and '#' comments skipped). An
+    # exclude is its PC path (PcRel); when it has an EncLeaf (an encrypted folder inside a plain region) the
+    # same folder under its encrypted name on the PikPak side is excluded too: '- <parent of PcRel>/<EncLeaf>/**'.
+    # Emitted unrolled; callers wrap in @() to get a (possibly empty) array.
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][hashtable]$Pair,
+        [Parameter(Mandatory)][hashtable]$Region,
         [Parameter(Mandatory)][string]$GlobalRulesPath
     )
 
     $rules = New-Object System.Collections.Generic.List[string]
-    $pairKey = ConvertTo-PrefixKey $Pair.Local
-    foreach ($priv in @($Config['PrivatePaths']) | Where-Object { $_ }) {
-        $privKey = ConvertTo-PrefixKey $priv.Path
-        # Strictly under the pair; equal paths are rejected by Test-MirrorConfig, not handled here.
-        if ($privKey.Length -gt $pairKey.Length -and $privKey.StartsWith($pairKey)) {
-            $rel = $priv.Path.TrimEnd('\').Substring($pairKey.Length)
-            $rules.Add('- ' + (ConvertTo-RcloneFilterPath -RelativePath $rel) + '/**')
+    foreach ($x in @($Region['Excludes']) | Where-Object { $_ }) {
+        $rel = [string]$x.PcRel
+        $rules.Add('- ' + (ConvertTo-RcloneFilterPath -RelativePath $rel) + '/**')
+        if (-not [string]::IsNullOrEmpty([string]$x.EncLeaf)) {
+            $cut = $rel.LastIndexOf('\')
+            $parent = ''
+            if ($cut -ge 0) { $parent = $rel.Substring(0, $cut) + '\' }
+            $rules.Add('- ' + (ConvertTo-RcloneFilterPath -RelativePath ($parent + [string]$x.EncLeaf)) + '/**')
         }
     }
     foreach ($t in @(Get-GlobalFilterRules -GlobalRulesPath $GlobalRulesPath)) { $rules.Add($t) }
-    # Emitted unrolled; callers wrap in @() to get a (possibly empty) array.
     $rules.ToArray()
 }
 

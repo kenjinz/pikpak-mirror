@@ -17,61 +17,50 @@ Describe 'ConvertTo-RcloneFilterPath' {
     }
 }
 
-Describe 'New-PairFilterRules' {
+Describe 'New-RegionFilterRules' {
     BeforeEach {
         $script:globalFile = Join-Path $TestDrive 'filters.txt'
         Set-Content -LiteralPath $script:globalFile -Value @('# comment', '', '- *.tmp', '   ', '- Thumbs.db') -Encoding UTF8
     }
 
-    It 'adds private exclude relative to pair' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\New folder\Private'; Name = 'p' }) }
-        $pair = @{ Name = 'NF'; Local = 'D:\New folder'; Remote = 'D/NF'; Priority = 1 }
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile)
-        # private excludes come first: rclone uses the first matching rule
-        $rules[0] | Should -Be '- /Private/**'
-        $rules[1..2] | Should -Be @('- *.tmp', '- Thumbs.db')
-        $rules.Count | Should -Be 3
+    It 'is just the global rules for a region without excludes' {
+        $region = @{ Kind = 'pair'; Excludes = @() }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile) | Should -Be @('- *.tmp', '- Thumbs.db')
     }
 
-    It 'puts every private exclude before the global rules, even before a global include' {
+    It 'plain region excludes an encrypted child on both sides, before global rules' {
+        $region = @{ Kind = 'pair'; Excludes = @(@{ PcRel = 'x\[E]'; EncLeaf = 'enc-E' }) }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile) |
+            Should -Be @('- /x/\[E\]/**', '- /x/enc-E/**', '- *.tmp', '- Thumbs.db')
+    }
+
+    It 'encrypted region excludes a plain child by its PC path only' {
+        $region = @{ Kind = 'private'; Excludes = @(@{ PcRel = 'B'; EncLeaf = $null }) }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile)[0..1] | Should -Be @('- /B/**', '- *.tmp')
+    }
+
+    It 'excludes a top-level encrypted child by its encrypted leaf at the region root' {
+        $region = @{ Kind = 'pair'; Excludes = @(@{ PcRel = 'Vault'; EncLeaf = 'encV' }) }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile) |
+            Should -Be @('- /Vault/**', '- /encV/**', '- *.tmp', '- Thumbs.db')
+    }
+
+    It 'puts every exclude, in order, before the global rules, even before a global include' {
         Set-Content -LiteralPath $script:globalFile -Value @('+ *.jpg', '- *.tmp') -Encoding UTF8
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\NF\A'; Name = 'a' }, @{ Path = 'D:\Other'; Name = 'o' }, @{ Path = 'D:\NF\B\C'; Name = 'c' }) }
-        $pair = @{ Name = 'NF'; Local = 'D:\NF'; Remote = 'D/NF'; Priority = 1 }
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile)
-        $rules | Should -Be @('- /A/**', '- /B/C/**', '+ *.jpg', '- *.tmp')
+        $region = @{ Kind = 'pair'; Excludes = @(@{ PcRel = 'A'; EncLeaf = $null }, @{ PcRel = 'B\C'; EncLeaf = 'encC' }) }
+        @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile) |
+            Should -Be @('- /A/**', '- /B/C/**', '- /B/encC/**', '+ *.jpg', '- *.tmp')
     }
 
-    It 'ignores private paths outside the pair' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\Secret'; Name = 's' }) }
-        $pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 1 }
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile)
-        $rules | Should -Be @('- *.tmp', '- Thumbs.db')
+    It 'escapes glob characters in the PC path (and in the path of the encrypted leaf)' {
+        $region = @{ Kind = 'pair'; Excludes = @(@{ PcRel = '[Vault]\a*b'; EncLeaf = 'enc' }) }
+        $rules = @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile)
+        $rules[0] | Should -Be '- /\[Vault\]/a\*b/**'
+        $rules[1] | Should -Be '- /\[Vault\]/enc/**'
     }
 
-    It 'ignores sibling paths that merely share a name prefix' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\Music2\x'; Name = 's' }) }
-        $pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 1 }
-        @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile).Count | Should -Be 2
-    }
-
-    It 'matches the pair prefix case-insensitively and escapes the relative path' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'd:\music\[Vault]\a'; Name = 's' }) }
-        $pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 1 }
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile)
-        $rules[0] | Should -Be '- /\[Vault\]/a/**'
-    }
-
-    It 'works for a drive-root pair' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\Private'; Name = 'p' }) }
-        $pair = @{ Name = 'All'; Local = 'D:\'; Remote = 'D'; Priority = 1 }
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile)
-        $rules[0] | Should -Be '- /Private/**'
-    }
-
-    It 'skips a private path equal to the pair root' {
-        $cfg = @{ PrivatePaths = @(@{ Path = 'D:\Music'; Name = 'p' }) }
-        $pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 1 }
-        @(New-PairFilterRules -Config $cfg -Pair $pair -GlobalRulesPath $script:globalFile).Count | Should -Be 2
+    It 'no longer has New-PairFilterRules' {
+        Get-Command New-PairFilterRules -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }
 }
 

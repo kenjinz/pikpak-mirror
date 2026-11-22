@@ -67,8 +67,10 @@ Describe 'Private path spellings (C2)' {
         $loaded = Get-MirrorConfig -Path $p
         $cfg = New-ValidConfig @{ PrivatePaths = $loaded.PrivatePaths; Pairs = $loaded.Pairs }
         @(Test-MirrorConfig -Config $cfg) | Should -BeNullOrEmpty
-        $rules = @(New-PairFilterRules -Config $cfg -Pair $cfg.Pairs[0] -GlobalRulesPath $script:globalRules)
-        $rules.Count | Should -Be 2
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("S `t encs", "s `t encs2") } }
+        $region = @(Get-SyncRegions -Config $cfg | Where-Object { $_.Kind -eq 'pair' })[0]
+        $rules = @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalRules)
+        $rules.Count | Should -Be 3
         $rules | Should -Contain '- /S/**'
     }
 
