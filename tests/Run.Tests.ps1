@@ -1889,7 +1889,8 @@ Describe 'Invoke-MirrorRun' {
                 @(for ($k = 0; $k -lt $x.Count - 1; $k++) { if ($x[$k] -eq '--exclude-if-present') { $x[$k + 1] } }) |
                     Should -Be @('.pikpak-encrypted.json', 'enc-.pikpak-encrypted.json')
             }
-            @(@($b | Where-Object { $_[1] -eq $e })[0]) | Should -Not -Contain '--exclude-if-present'
+            $x = @($b | Where-Object { $_[1] -eq $e })[0]
+            @(for ($k = 0; $k -lt $x.Count - 1; $k++) { if ($x[$k] -eq '--exclude-if-present') { $x[$k + 1] } }) | Should -Be @('.pikpak-sync.json')
             (Get-MirrorState -StateDir $cfg.StateDir).EncryptedMarkerName | Should -BeExactly 'enc-.pikpak-encrypted.json'
         }
 

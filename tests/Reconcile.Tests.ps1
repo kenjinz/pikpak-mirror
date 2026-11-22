@@ -46,6 +46,14 @@ Describe 'Reconcile: Get-RegionDirectories lists a region through its filters' -
         @(Get-RegionDirectories -Region $region -FilterFile $script:Filter) | Should -Be @('', 'a', 'a\b', 'S', 'S\inner')
     }
 
+    It 'a private region does not list a child that holds .pikpak-sync.json (a set-up synced folder moved in)' {
+        $root = Join-Path $TestDrive 'r2b'
+        foreach ($d in @('a', 'P\inner')) { New-Item -ItemType Directory -Path (Join-Path $root $d) -Force | Out-Null }
+        [IO.File]::WriteAllText((Join-Path $root 'P\.pikpak-sync.json'), '{}')
+        $region = @{ Kind = 'private'; Local = $root; StateKey = 'k'; Excludes = @() }
+        @(Get-RegionDirectories -Region $region -FilterFile $script:Filter) | Should -Be @('', 'a')
+    }
+
     It 'sorts every parent before its children, even with a space or other name next to it' {
         $root = Join-Path $TestDrive 'r3'
         foreach ($d in @('a\b\c', 'a b', 'a-x', 'A2', 'z')) { New-Item -ItemType Directory -Path (Join-Path $root $d) -Force | Out-Null }
@@ -226,6 +234,14 @@ Describe 'Reconcile: ID index and places' {
     It 'ConvertTo-RawPlace lets a crypt-names-failed throw propagate' {
         Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
         { ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E' -Flags '01' } | Should -Throw 'crypt-names-failed*'
+    }
+
+    It 'Get-PlaceFlags and ConvertTo-RawPlace take prebuilt tree entries' {
+        $entries = @(Get-TreeEntries -Config $script:cfg)
+        Mock Get-TreeEntries { throw 'must not be built again' }
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("E `t enc-E") } }
+        Get-PlaceFlags -Config $script:cfg -Path 'D:\Parent\E\B' -Entries $entries | Should -Be '010'
+        ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E\B' -Flags '010' -Entries $entries | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
     }
 
     It 'ConvertTo-RawPlace rejects flags that do not match the path' {
@@ -581,6 +597,110 @@ Describe 'Reconcile: Update-DirectoryIds ensures IDs and settles copied folders 
             $results[$order] = (($probs -join '|') + '#' + ($paths -join '|'))
         }
         $results['R1-first'] | Should -Be $results['R2-first']
+    }
+
+    It 'a nested same-kind set-up folder carries its config Id with Set' {
+        $nestedId = [guid]::NewGuid().ToString()
+        $rels = @('', 'n', 'n\x')
+        New-Dirs $script:root $rels
+        $old = [guid]::NewGuid().ToString()
+        Write-DirectoryId -Path (Join-Path $script:root 'n') -Id $old -Kind pair -Set $false | Out-Null
+        $script:cfg.Pairs = @($script:cfg.Pairs[0], @{ Name = 'N'; Local = (Join-Path $script:root 'n'); Remote = 'x/n'; Priority = 1; Id = $nestedId.ToUpperInvariant() })
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
+        @($r.Problems).Count | Should -Be 0
+        $d = @($r.Dirs)
+        $d[1].Id | Should -BeExactly $nestedId
+        $d[1].Set | Should -BeTrue
+        $f = Read-DirectoryId -Path (Join-Path $script:root 'n')
+        $f.Id | Should -BeExactly $nestedId
+        $f.Set | Should -BeTrue
+        $d[2].Set | Should -BeFalse
+    }
+
+    It 'compares config Ids lower-cased: an upper-cased config Id pins its folder' {
+        $script:region.Id = $script:cfgId.ToUpperInvariant()
+        $script:cfg.Pairs[0].Id = $script:cfgId.ToUpperInvariant()
+        New-Dirs $script:root @('')
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = @('') }) -Index (New-OrdinalTable)
+        @($r.Dirs)[0].Id | Should -BeExactly $script:cfgId
+        (Read-DirectoryId -Path $script:root).Id | Should -BeExactly $script:cfgId
+    }
+
+    It 'marks the IDs it creates as Minted (not a root that took its config Id, not an existing ID)' {
+        $rels = @('', 'a', 'b')
+        New-Dirs $script:root $rels
+        $bId = [guid]::NewGuid().ToString()
+        Write-DirectoryId -Path (Join-Path $script:root 'b') -Id $bId -Kind pair -Set $false | Out-Null
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
+        $d = @($r.Dirs)
+        $d[0].Minted | Should -BeFalse
+        $d[1].Minted | Should -BeTrue
+        $d[2].Minted | Should -BeFalse
+    }
+
+    It 'never overwrites an ID file set up as the other kind: a Problem for its region, its subtree untouched' {
+        $rels = @('', 'a', 'S', 'S\in')
+        New-Dirs $script:root $rels
+        $sId = [guid]::NewGuid().ToString(); $inId = [guid]::NewGuid().ToString()
+        Write-DirectoryId -Path (Join-Path $script:root 'S') -Id $sId -Kind private -Set $true | Out-Null
+        Write-DirectoryId -Path (Join-Path $script:root 'S\in') -Id $inId -Kind private -Set $false | Out-Null
+        $before = @{}
+        foreach ($p in @('S', 'S\in')) { $before[$p] = Get-IdB64 (Join-Path $script:root $p) }
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
+        foreach ($p in @('S', 'S\in')) { Get-IdB64 (Join-Path $script:root $p) | Should -Be $before[$p] }
+        $pr = @($r.Problems)
+        $pr.Count | Should -Be 1
+        $pr[0].StateKey | Should -Be 'kR'
+        $pr[0].Kind | Should -Be 'folder-identity-mismatch'
+        $pr[0].Message | Should -BeExactly ('The folder {0} was set up as an encrypted folder elsewhere; it was not changed. Open PikPak Sync to sort it out.' -f (Join-Path $script:root 'S'))
+        @($r.Dirs | ForEach-Object { $_.Rel }) | Should -Be @('', 'a')
+    }
+
+    It 'rewrites an ID file set up as the other kind when the index has it at this very path (its kind was changed in place)' {
+        $rels = @('', 'S')
+        New-Dirs $script:root $rels
+        $sId = [guid]::NewGuid().ToString()
+        Write-DirectoryId -Path (Join-Path $script:root 'S') -Id $sId -Kind private -Set $true | Out-Null
+        $idx = New-OrdinalTable
+        $idx[$sId] = @{ Path = (Join-Path $script:root 'S'); Flags = '1'; Kind = 'private' }
+        $r = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index $idx
+        @($r.Problems).Count | Should -Be 0
+        $f = Read-DirectoryId -Path (Join-Path $script:root 'S')
+        $f.Id | Should -Be $sId
+        $f.Kind | Should -Be 'pair'
+        $f.Set | Should -BeFalse
+    }
+
+    It 'reports every path a blocked ID touches: all holders, the spread and the index paths' {
+        $r1 = New-Root 'P'; $r2 = New-Root 'Q'; $r3 = New-Root 'Z'
+        $aId = [guid]::NewGuid().ToString(); $xId = [guid]::NewGuid().ToString()
+        New-Dirs $r1 @('', 'o')
+        New-Dirs $r2 @('', 'a', 'a\x')
+        New-Dirs $r3 @('', 'b')
+        Set-Ids $r1 @('o') $xId
+        Set-Ids $r2 @('a\x') $xId
+        Set-Ids $r2 @('a') $aId
+        Set-Ids $r3 @('b') $aId
+        $script:cfg.Pairs = @()
+        $idx = New-OrdinalTable
+        $idx[$aId] = @{ Path = 'X:\elsewhere\old'; Flags = '00'; Kind = 'pair' }
+        $idx[$xId] = @{ Path = (Join-Path $r2 'a\x'); Flags = '00'; Kind = 'pair' }
+        $mk = { param($r, $k, $rels) @{ Region = @{ Kind = 'pair'; Local = $r; StateKey = $k; Id = $null }; Directories = $rels } }
+        $r = Update-DirectoryIds -Config $script:cfg -Index $idx -Listings @((& $mk $r1 'k1' @('', 'o')), (& $mk $r2 'k2' @('', 'a', 'a\x')), (& $mk $r3 'k3' @('', 'b')))
+        $bp = @($r.BlockedPaths)
+        foreach ($p in @((Join-Path $r1 'o'), (Join-Path $r2 'a'), (Join-Path $r2 'a\x'), (Join-Path $r3 'b'), 'X:\elsewhere\old')) { $bp | Should -Contain $p }
+        @($r.Dirs | ForEach-Object { $_.Path } | Sort-Object) | Should -Be @(@($r1, $r2, $r3) | Sort-Object)
+    }
+
+    It 'builds the tree entries once, or not at all with -Entries' {
+        $rels = @('', 'a', 'a\b', 'c')
+        New-Dirs $script:root $rels
+        $entries = @(Get-TreeEntries -Config $script:cfg)
+        Mock Get-TreeEntries { @() }
+        $null = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable)
+        Should -Invoke Get-TreeEntries -Times 1 -Exactly
+        $null = Update-DirectoryIds -Config $script:cfg -Listings @(@{ Region = $script:region; Directories = $rels }) -Index (New-OrdinalTable) -Entries $entries
+        Should -Invoke Get-TreeEntries -Times 1 -Exactly
     }
 
     It 'a directory whose ID cannot be written is a Problem, not an abort' {

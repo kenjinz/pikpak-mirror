@@ -99,6 +99,11 @@ function New-BisyncArgs {
             $a.AddRange([string[]]@('--exclude-if-present', [string]$Folder['EncryptedMarker']))
         }
     }
+    else {
+        # The mirror image: an encrypted folder never uploads (encrypted) a set-up synced folder moved into it (one
+        # carries .pikpak-sync.json). Through the crypt remote the PikPak side sees the plain name as well.
+        $a.AddRange([string[]]@('--exclude-if-present', '.pikpak-sync.json'))
+    }
     if ($Resync) { $a.Add('--resync') }
     if ($Force) { $a.Add('--force') }
     $a.ToArray()

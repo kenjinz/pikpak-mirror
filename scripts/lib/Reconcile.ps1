@@ -4,7 +4,8 @@
 function Get-RegionDirectories {
     # The region's directories as relative paths ('\'-joined): '' for the region root first, then the rest sorted
     # parent-before-child (OrdinalIgnoreCase). Listed by rclone through the same filter file the sync uses, so
-    # excluded folders (and, for a pair region, folders that hold .pikpak-encrypted.json) are not returned.
+    # excluded folders (and folders that hold the other kind's top marker: .pikpak-encrypted.json for a pair region,
+    # .pikpak-sync.json for an encrypted one) are not returned.
     # Throws 'dir-list-failed: <detail>' when rclone fails.
     param(
         [Parameter(Mandatory)]$Region,
@@ -12,6 +13,7 @@ function Get-RegionDirectories {
     )
     $args1 = @('lsf', '-R', '--dirs-only', '--filter-from', $FilterFile, '--ignore-case')
     if ([string]$Region.Kind -eq 'pair') { $args1 += @('--exclude-if-present', '.pikpak-encrypted.json') }
+    else { $args1 += @('--exclude-if-present', '.pikpak-sync.json') }
     $args1 += [string]$Region.Local
     $r = Invoke-RcloneOutput -Arguments $args1
     if ([int]$r.ExitCode -ne 0) {
@@ -167,8 +169,10 @@ function Save-IdSearched {
 
 function Get-PlaceFlags {
     # The flags string of a PC path: one '1' (encrypted) or '0' per segment after the drive.
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Path)
-    $segs = @(Get-PlaceSegments -Config $Config -Path $Path)
+    # -Entries: Get-TreeEntries of -Config, when the caller has them already (built once per run).
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Path, [object[]]$Entries)
+    if ($PSBoundParameters.ContainsKey('Entries')) { $segs = @(Get-TreePlaceSegments -Entries $Entries -Path $Path) }
+    else { $segs = @(Get-PlaceSegments -Config $Config -Path $Path) }
     $sb = New-Object System.Text.StringBuilder
     for ($i = 1; $i -lt $segs.Count; $i++) {
         if ($segs[$i].Encrypted) { [void]$sb.Append('1') } else { [void]$sb.Append('0') }
@@ -198,13 +202,17 @@ function Get-ReconcileParentKey {
 function Update-DirectoryIds {
     # Gives every listed directory of the run an ID file, and settles IDs carried by two PC folders (a copied folder),
     # deciding over all regions at once: every ID file is read first, each ID is decided over all its holders, then
-    # the files are written.
+    # the files are written. IDs are lower-cased (config Ids too).
     #   -Listings: @(@{ Region = <region>; Directories = <relative dirs from Get-RegionDirectories> }), in run order.
-    #   Dirs:      @{ StateKey; Rel; Path; Id; Kind; Set; Flags; New } in listing order. Kind is the region's; Set only
-    #              for a region root, whose ID is its config entry's Id when it has one. New = the directory had no
-    #              ID file before, or it got a new ID because it is a copy. No two Dirs entries of different folders
-    #              share an ID.
-    #   Problems:  @{ StateKey; Path; Id; Message }.
+    #   -Entries:  Get-TreeEntries of -Config, when the caller has them already (otherwise built once here).
+    #   Dirs:      @{ StateKey; Rel; Path; Id; Kind; Set; Flags; New; Minted } in listing order. Kind is the region's.
+    #              Set for a set-up folder: the region root, and a listed directory that is a configured entry of the
+    #              region's kind; its ID is its config entry's Id when it has one. New = the directory had no ID file
+    #              before, or it got a new ID because it is a copy. Minted = its ID was created here (New-FolderId),
+    #              so it cannot be in PikPak yet. No two Dirs entries of different folders share an ID.
+    #   Problems:  @{ StateKey; Path; Id; Message; Kind } (Kind 'folder-duplicate-id' unless said otherwise).
+    #   BlockedPaths: every PC path a blocked ID touches (see below): the blocked holders (and every listed directory
+    #              under them) and the index paths of the blocked IDs, so the caller can hold back the regions there.
     # Keeper of an ID held by two or more folders: (a) the configured folder whose config Id it is; (b) else the
     # folder at the index's path for it; (c) else the first holder in listing order. Every other holder gets a new
     # ID, and so does every duplicated directory under it. Exception (decided before any keeper, order-independent):
@@ -212,32 +220,47 @@ function Update-DirectoryIds {
     # blocks its holders and their subtrees, and the block spreads to every ID with a holder or index path inside a
     # blocked folder; nothing blocked is written or returned in Dirs. One Problem per top-most contested ID. A failed
     # write is a Problem for that directory.
+    # An ID file set up as the other kind (set true, kind not the region's) is never overwritten, unless the
+    # directory is the configured entry it belongs to (its config Id is that ID, or it has none: the owner changed
+    # its kind) or the index has that ID at this very path (its entry was changed in place, e.g. an encrypted folder
+    # made part of its synced folder again): a Problem (Kind 'folder-identity-mismatch') for its region, and neither it nor anything under it
+    # is written, returned in Dirs, or taken as a holder.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Listings,
-        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [object[]]$Entries
     )
+    if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+    $Entries = @($Entries | Where-Object { $null -ne $_ })
     # Config pins: an entry's config Id belongs to its configured folder.
     $pins = New-OrdinalTable
-    foreach ($e in @(Get-TreeEntries -Config $Config)) {
+    $entryAt = New-OrdinalTable   # prefix key -> @{ Id (lower-cased or $null); Kind }
+    foreach ($e in $Entries) {
         $eid = [string]$e.Entry['Id']
-        if ((Test-FolderId $eid) -and -not $pins.ContainsKey($eid)) { $pins[$eid] = $e.Key }
+        if (Test-FolderId $eid) { $eid = $eid.ToLowerInvariant() } else { $eid = $null }
+        if ($null -ne $eid -and -not $pins.ContainsKey($eid)) { $pins[$eid] = $e.Key }
+        if (-not $entryAt.ContainsKey($e.Key)) { $entryAt[$e.Key] = @{ Id = $eid; Kind = [string]$e.Kind } }
     }
     foreach ($l in $Listings) {
         $rid = [string]$l.Region.Id
-        if ((Test-FolderId $rid) -and -not $pins.ContainsKey($rid)) { $pins[$rid] = ConvertTo-PrefixKey ([string]$l.Region.Local) }
+        if (Test-FolderId $rid) {
+            $rid = $rid.ToLowerInvariant()
+            if (-not $pins.ContainsKey($rid)) { $pins[$rid] = ConvertTo-PrefixKey ([string]$l.Region.Local) }
+        }
     }
+    $problems = New-Object System.Collections.Generic.List[object]
+    $kindWord = @{ pair = 'a synced folder'; private = 'an encrypted folder' }
 
     # Read every ID file of the run.
-    $items = New-Object System.Collections.Generic.List[object]
-    $byKey = New-OrdinalTable
-    $holders = New-OrdinalTable
-    $holderOrder = New-Object System.Collections.Generic.List[string]
+    $all = New-Object System.Collections.Generic.List[object]
+    $kindBlocked = New-Object System.Collections.Generic.List[string]
     foreach ($l in $Listings) {
         $region = $l.Region
         $local = [string]$region.Local
+        $rkind = [string]$region.Kind
         $rid = [string]$region.Id
-        if (-not (Test-FolderId $rid)) { $rid = $null }
+        if (Test-FolderId $rid) { $rid = $rid.ToLowerInvariant() } else { $rid = $null }
         foreach ($rel in @($l.Directories)) {
             $rel = [string]$rel
             $path = $local
@@ -247,23 +270,52 @@ function Update-DirectoryIds {
             $pre = $null
             if ($null -ne $file) { $pre = [string]$file.Id }
             $isRoot = ($rel -eq '')
+            $entry = $null
+            if ($entryAt.ContainsKey($key) -and [string]$entryAt[$key].Kind -eq $rkind) { $entry = $entryAt[$key] }
+            $setUp = $isRoot -or ($null -ne $entry)
             $id = $pre
             if ($isRoot -and $null -ne $rid) { $id = $rid }
-            $item = @{
-                StateKey = [string]$region.StateKey; Rel = $rel; Path = $path; Key = $key; Kind = [string]$region.Kind
-                IsRoot = $isRoot; Pre = $pre; Id = $id; Existed = ($null -ne $file)
-                Carried = ($null -ne $pre -and $pre -ceq $id); Renew = $false; Alias = $null
+            elseif ($null -ne $entry -and $null -ne $entry.Id) { $id = $entry.Id }
+            if ($null -ne $file -and [bool]$file.Set -and -not [string]::IsNullOrEmpty([string]$file.Kind) -and [string]$file.Kind -ne $rkind) {
+                # Its own configured folder (same ID, or an entry without one) changed kind, or the folder the index
+                # has at this very path (its entry was changed, e.g. made part of its synced folder again): that is
+                # the owner's call, not a folder moved in.
+                $own = $setUp -and ($id -ceq $pre)
+                if (-not $own -and $Index.ContainsKey($pre) -and (ConvertTo-PrefixKey ([string]$Index[$pre].Path)) -ceq $key) { $own = $true }
+                if (-not $kindBlocked.Contains($key) -and -not $own) {
+                    $kindBlocked.Add($key)
+                    $w = [string]$kindWord[[string]$file.Kind]
+                    if ([string]::IsNullOrEmpty($w)) { $w = [string]$file.Kind }
+                    $problems.Add(@{
+                            StateKey = [string]$region.StateKey; Path = $path; Id = $pre; Kind = 'folder-identity-mismatch'
+                            Message = ('The folder {0} was set up as {1} elsewhere; it was not changed. Open PikPak Sync to sort it out.' -f $path, $w)
+                        })
+                }
             }
-            $items.Add($item)
-            if ($byKey.ContainsKey($key)) { $item.Alias = $byKey[$key]; continue }
-            $byKey[$key] = $item
-            if ($null -eq $id) { continue }
-            if (-not $holders.ContainsKey($id)) {
-                $holders[$id] = New-Object System.Collections.Generic.List[object]
-                $holderOrder.Add($id)
-            }
-            $holders[$id].Add($item)
+            $all.Add(@{
+                    StateKey = [string]$region.StateKey; Rel = $rel; Path = $path; Key = $key; Kind = $rkind
+                    IsRoot = $isRoot; SetUp = $setUp; Pre = $pre; Id = $id; Existed = ($null -ne $file)
+                    Carried = ($null -ne $pre -and $pre -ceq $id); Renew = $false; Alias = $null; Minted = $false
+                })
         }
+    }
+    $items = New-Object System.Collections.Generic.List[object]
+    $byKey = New-OrdinalTable
+    $holders = New-OrdinalTable
+    $holderOrder = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $all) {
+        if (Test-ReconcileUnder -Key $item.Key -Roots $kindBlocked -OrSelf) { continue }
+        $items.Add($item)
+        $key = $item.Key
+        $id = $item.Id
+        if ($byKey.ContainsKey($key)) { $item.Alias = $byKey[$key]; continue }
+        $byKey[$key] = $item
+        if ($null -eq $id) { continue }
+        if (-not $holders.ContainsKey($id)) {
+            $holders[$id] = New-Object System.Collections.Generic.List[object]
+            $holderOrder.Add($id)
+        }
+        $holders[$id].Add($item)
     }
 
     # Unsettled IDs: a monotone fixpoint, so the result does not depend on the listing order.
@@ -304,7 +356,6 @@ function Update-DirectoryIds {
     # One Problem per contested ID, except one whose holders all lie inside another contested ID's holders (only the
     # top-most is reported). Anchored at its holders sorted by path (OrdinalIgnoreCase): the first is Path, and the
     # message names the first two.
-    $problems = New-Object System.Collections.Generic.List[object]
     foreach ($id in $contested) {
         $others = New-Object System.Collections.Generic.List[string]
         foreach ($o in $contested) {
@@ -322,9 +373,18 @@ function Update-DirectoryIds {
             $sorted.Insert($at, $h)
         }
         $problems.Add(@{
-                StateKey = $sorted[0].StateKey; Path = $sorted[0].Path; Id = $id
+                StateKey = $sorted[0].StateKey; Path = $sorted[0].Path; Id = $id; Kind = 'folder-duplicate-id'
                 Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $sorted[0].Path, $sorted[1].Path)
             })
+    }
+
+    # Every path a blocked ID touches: its holders (and the listed directories under them) and its index path.
+    $blockedPaths = New-Object System.Collections.Generic.List[string]
+    foreach ($it in $items) { if (Test-ReconcileUnder -Key $it.Key -Roots $blocked -OrSelf) { $blockedPaths.Add([string]$it.Path) } }
+    foreach ($id in $holderOrder) {
+        $hit = $false
+        foreach ($h in $holders[$id]) { if (Test-ReconcileUnder -Key $h.Key -Roots $blocked -OrSelf) { $hit = $true } }
+        if ($hit -and $Index.ContainsKey($id)) { $blockedPaths.Add([string]$Index[$id].Path) }
     }
 
     # Keepers: an ID is decided after the IDs of its holders' ancestors, so a copied folder is settled before the
@@ -371,39 +431,40 @@ function Update-DirectoryIds {
     }
 
     # Write, then build Dirs.
-    $entries = @{}
+    $results = @{}
     for ($n = 0; $n -lt $items.Count; $n++) {
         $it = $items[$n]
         if ($null -ne $it.Alias -or (Test-ReconcileUnder -Key $it.Key -Roots $blocked -OrSelf)) { continue }
         $id = $it.Id
         $new = (-not $it.Existed)
-        if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true }
-        try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.IsRoot | Out-Null }
+        if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true; $it.Minted = $true }
+        try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.SetUp | Out-Null }
         catch {
-            $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
+            $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Kind = 'folder-duplicate-id'; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
             continue
         }
         $it.Final = $id
-        $entries[$n] = @{ Id = $id; New = [bool]$new }
+        $results[$n] = @{ Id = $id; New = [bool]$new; Minted = [bool]$it.Minted }
     }
     for ($n = 0; $n -lt $items.Count; $n++) {
         $it = $items[$n]
         if ($null -ne $it.Alias) {
             # The same folder listed by a second region: it shares the first listing's result.
             $src = $it.Alias
-            if ($null -ne $src.Final) { $entries[$n] = @{ Id = $src.Final; New = $false } }
+            if ($null -ne $src.Final) { $results[$n] = @{ Id = $src.Final; New = $false; Minted = $false } }
         }
     }
     $dirs = New-Object System.Collections.Generic.List[object]
     for ($n = 0; $n -lt $items.Count; $n++) {
-        if (-not $entries.ContainsKey($n)) { continue }
+        if (-not $results.ContainsKey($n)) { continue }
         $it = $items[$n]
         $dirs.Add(@{
-                StateKey = $it.StateKey; Rel = $it.Rel; Path = $it.Path; Id = $entries[$n].Id; Kind = $it.Kind
-                Set = [bool]$it.IsRoot; Flags = (Get-PlaceFlags -Config $Config -Path $it.Path); New = $entries[$n].New
+                StateKey = $it.StateKey; Rel = $it.Rel; Path = $it.Path; Id = $results[$n].Id; Kind = $it.Kind
+                Set = [bool]$it.SetUp; Flags = (Get-PlaceFlags -Config $Config -Path $it.Path -Entries $Entries); New = $results[$n].New
+                Minted = $results[$n].Minted
             })
     }
-    @{ Dirs = $dirs.ToArray(); Problems = $problems.ToArray() }
+    @{ Dirs = $dirs.ToArray(); Problems = $problems.ToArray(); BlockedPaths = $blockedPaths.ToArray() }
 }
 
 function ConvertTo-RawPlace {
@@ -415,18 +476,23 @@ function ConvertTo-RawPlace {
     # -AsGiven: every segment is spelled exactly as -Path gives it (no configured/on-disk respelling), for places
     # that are where a folder WAS (a move's From, a stored index path): the folder on disk now may be spelled
     # differently (a case-only rename), but PikPak still holds the old spelling.
+    # -Entries: Get-TreeEntries of -Config, when the caller has them already (built once per run).
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Flags,
-        [switch]$AsGiven
+        [switch]$AsGiven,
+        [object[]]$Entries
     )
     if ($AsGiven) {
         $p = ConvertTo-MirrorPath $Path
         if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
         $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
     }
-    else { $segs = @(Get-TreeSpelledSegments -Entries @(Get-TreeEntries -Config $Config) -Path $Path) }
+    else {
+        if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+        $segs = @(Get-TreeSpelledSegments -Entries $Entries -Path $Path)
+    }
     if ($Flags.Length -ne $segs.Count - 1) {
         throw ("flags '{0}' do not match the {1} folder segments of '{2}'" -f $Flags, ($segs.Count - 1), $Path)
     }
