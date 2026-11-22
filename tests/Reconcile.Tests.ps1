@@ -1447,3 +1447,40 @@ Describe 'Reconcile: Get-RegionForPath finds the region that holds a PC path' {
         Get-RegionForPath -Regions @() -Path 'Q:\Data' | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Reconcile: the searched set (IDs searched for in PikPak and not found)' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    }
+    BeforeEach {
+        $script:scfg = @{ StateDir = (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) }
+    }
+
+    It 'is empty without a file, and round-trips through id-searched.json (sorted, beside id-index.json)' {
+        $s = Get-IdSearched -Config $script:scfg
+        $s.GetType().Name | Should -Be 'HashSet`1'
+        $s.Count | Should -Be 0
+        $a = 'bbbbbbbb-0000-4000-8000-000000000000'; $b = 'aaaaaaaa-0000-4000-8000-000000000000'
+        [void]$s.Add($a); [void]$s.Add($b)
+        Save-IdSearched -Config $script:scfg -Searched $s
+        $file = Join-Path $script:scfg.StateDir 'id-searched.json'
+        [IO.File]::ReadAllText($file) | Should -BeExactly ('["{0}","{1}"]' -f $b, $a)
+        $back = Get-IdSearched -Config $script:scfg
+        $back.Count | Should -Be 2
+        $back.Contains($a) | Should -BeTrue
+        $back.Contains($a.ToUpperInvariant()) | Should -BeFalse
+        Save-IdSearched -Config $script:scfg -Searched (New-Object 'System.Collections.Generic.HashSet[string]')
+        [IO.File]::ReadAllText($file) | Should -BeExactly '[]'
+        (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
+    }
+
+    It 'an unreadable file is an empty set; entries that are no GUID are dropped' {
+        New-Item -ItemType Directory -Path $script:scfg.StateDir -Force | Out-Null
+        $file = Join-Path $script:scfg.StateDir 'id-searched.json'
+        [IO.File]::WriteAllText($file, '{oops')
+        Mock Write-MirrorLog { }
+        (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
+        [IO.File]::WriteAllText($file, '["x","aaaaaaaa-0000-4000-8000-000000000000"]')
+        @(Get-IdSearched -Config $script:scfg) | Should -Be @('aaaaaaaa-0000-4000-8000-000000000000')
+    }
+}

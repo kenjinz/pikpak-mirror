@@ -343,6 +343,7 @@ function Invoke-MirrorRun {
 
     $state = $null
     $index = $null
+    $searched = $null
     try {
         # A *.lck left in the bisync workdir is from an interrupted run: we hold the only lock.
         $null = Clear-StaleBisyncLocks -Config $Config
@@ -438,13 +439,20 @@ function Invoke-MirrorRun {
         # Reconcile first (Invoke-RunReconcile), over the regions of this run that can sync (the loop below reports
         # the others): every directory gets its ID file, folders moved on the PC are moved in PikPak too (server
         # side, before any bisync), and the regions it could not settle are skipped this run (Skips). A region a
-        # move touched resyncs (Forced). After a region's bisync succeeds its directories go into the ID index.
+        # move touched gets ResyncPending in its state right away (kept until a bisync of it succeeds, so a skip or
+        # a budget stop cannot lose it). After a region's bisync succeeds its directories go into the ID index.
         $index = Get-IdIndex -Config $Config
+        $searched = Get-IdSearched -Config $Config
         $toReconcile = @($folders | Where-Object {
                 -not $_.Paused -and [string]::IsNullOrEmpty([string]$_.CryptError) -and [string]::IsNullOrEmpty([string]$_.PlaceError) -and
                 (Test-Path -LiteralPath $_.Local -PathType Container)
             })
-        $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile -AllRegions $regions -Index $index -Context $ctx
+        $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile -AllRegions $regions -Index $index -Searched $searched -Context $ctx
+        foreach ($fk in @($rec.Forced)) {
+            $fps = $state.Pairs[[string]$fk]
+            # (No state entry: never synced, so it resyncs anyway.)
+            if ($null -ne $fps) { $fps['ResyncPending'] = $true }
+        }
         if ([int]$rec.Moved -gt 0) {
             $movedCount = [int]$rec.Moved
             $msg = 'Moved {0} folder(s) in PikPak to match your PC.' -f $movedCount
@@ -529,8 +537,9 @@ function Invoke-MirrorRun {
                 # A missing identity (state from before identities existed) is adopted silently on the next success.
                 $identityChanged = (-not [string]::IsNullOrEmpty([string]$ps['Identity'])) -and ($ps['Identity'] -ne $identity)
                 $forced = @(@($ForceResync) | Where-Object { $_ -and ([string]$_ -ieq $key) }).Count -gt 0
-                # A folder moved in PikPak into or out of it: its bisync listings no longer describe either side.
-                if ($rec.Forced.Contains($key)) { $forced = $true }
+                # A folder moved in PikPak into or out of it (this run or an earlier one): its bisync listings no
+                # longer describe either side.
+                if ([bool]$ps['ResyncPending']) { $forced = $true }
                 $resync = (-not $seeded) -or ($ps['FilterHash'] -ne $filter.Hash) -or $identityChanged -or $forced
                 $remotePath = [string]$folder.RemotePath
                 # AcceptRemoteId: the owner chose "Use this folder anyway", so this resync (path1 wins) overwrites the
@@ -606,6 +615,7 @@ function Invoke-MirrorRun {
                 if ($ps.ContainsKey('AcceptRemoteId') -and -not ($r.ExitCode -eq 8 -or $r.BudgetHit)) { $ps.Remove('AcceptRemoteId') }
                 if ($r.ExitCode -eq 0) {
                     $ps['Seeded'] = $true
+                    if ($ps.ContainsKey('ResyncPending')) { $ps.Remove('ResyncPending') }
                     $ps['FilterHash'] = $filter.Hash
                     $ps['FilterExcludes'] = (@($filter.Excludes) -join "`n")
                     $ps['Identity'] = $identity
@@ -746,7 +756,14 @@ function Invoke-MirrorRun {
         # 9. Always persist the ID index and state, and release the lock.
         try {
             if ($null -ne $index) {
-                try { Save-IdIndex -Config $Config -Index $index }
+                try {
+                    Save-IdIndex -Config $Config -Index $index
+                    if ($null -ne $searched) {
+                        # an ID with an index entry is no longer one searched for and not found
+                        foreach ($sid in @($searched)) { if ($index.ContainsKey([string]$sid)) { [void]$searched.Remove([string]$sid) } }
+                        Save-IdSearched -Config $Config -Searched $searched
+                    }
+                }
                 catch { try { Write-MirrorLog -Config $Config -Message ('saving the ID index failed: ' + $_.Exception.Message) } catch { } }
             }
             if ($null -ne $state) {

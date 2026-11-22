@@ -106,6 +106,51 @@ function Save-IdIndex {
     }
 }
 
+function Get-IdSearchedPath {
+    param([Parameter(Mandatory)]$Config)
+    [IO.Path]::Combine([string]$Config.StateDir, 'id-searched.json')
+}
+
+function Get-IdSearched {
+    # The directory IDs already searched for in PikPak and not found (Find-RemoteDirectoryIds), so they are not
+    # searched again at every run (a folder still seeding, or whose sync keeps failing, stays unindexed): an ordinal
+    # HashSet read from <StateDir>\id-searched.json (a JSON array of IDs). Kept beside id-index.json, not in it, so
+    # the index file stays a plain ID -> entry map. Empty when the file is missing or unreadable (logged). Never throws.
+    param([Parameter(Mandatory)]$Config)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $file = Get-IdSearchedPath -Config $Config
+    if (-not [IO.File]::Exists($file)) { return , $set }
+    try {
+        $j = [IO.File]::ReadAllText($file, (New-Object Text.UTF8Encoding $false)) | ConvertFrom-Json -ErrorAction Stop
+        foreach ($id in @($j)) { if (Test-FolderId ([string]$id)) { [void]$set.Add([string]$id) } }
+    }
+    catch {
+        try { Write-MirrorLog -Config $Config -Message ('id-searched unreadable, starting empty: ' + $_.Exception.Message) } catch { }
+        $set.Clear()
+    }
+    , $set
+}
+
+function Save-IdSearched {
+    # Writes the searched set to <StateDir>\id-searched.json (UTF-8 without BOM, a sorted JSON array), via a .tmp.
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][AllowEmptyCollection()]$Searched)
+    $ids = @(@($Searched) | Sort-Object)
+    $text = '[]'
+    if ($ids.Count -gt 0) { $text = '[' + ((@($ids | ForEach-Object { '"' + [string]$_ + '"' })) -join ',') + ']' }
+    $file = Get-IdSearchedPath -Config $Config
+    $dir = [IO.Path]::GetDirectoryName($file)
+    if (-not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $tmp = $file + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, $text, (New-Object Text.UTF8Encoding $false))
+        if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $file) }
+    }
+    finally {
+        if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
+    }
+}
+
 function Get-PlaceFlags {
     # The flags string of a PC path: one '1' (encrypted) or '0' per segment after the drive.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Path)
@@ -829,18 +874,23 @@ function Invoke-RunReconcile {
     #   -Regions:    the regions to reconcile, in run order (not paused, with a place, the PC folder there).
     #   -AllRegions: every region of the config (Get-SyncRegions), to tell which region holds a path.
     #   -Index:      Get-IdIndex; updated in place (search results, moves) and saved once the moves are done.
+    #   -Searched:   Get-IdSearched; updated in place (IDs searched for and not found) and saved with the index.
     #   -Context:    the run's log context (New-RunLogFile).
     # 1. Per region: Update-FolderFilterFile, then Get-RegionDirectories through that filter file. A throw skips
     #    the region: 'crypt-names-failed' (its message), 'dir-list-failed', else 'other'.
-    # 2. Update-DirectoryIds once over every listing. A Problem skips its region ('folder-duplicate-id').
-    # 3. Get-ReconcilePlan. Unknown IDs are searched in PikPak (Find-RemoteDirectoryIds), the results merged into
-    #    the index and the plan made again. When the search fails, the regions holding an unknown ID are skipped
+    # 2. Update-DirectoryIds once over every listing. A Problem skips its region ('folder-duplicate-id'). The
+    #    directories of the regions skipped so far (a listing or ID problem) are left out of the plan: no PikPak
+    #    move is made for a region that does not sync this run.
+    # 3. Get-ReconcilePlan. Unknown IDs not in -Searched are searched in PikPak (Find-RemoteDirectoryIds), the
+    #    results merged into the index (and removed from -Searched) and the plan made again; the IDs not found are
+    #    added to -Searched, so they are not searched again (an ID in -Searched is like a new directory: no move, no
+    #    search). When the search fails nothing is added, the regions holding a searched ID are skipped
     #    ('id-search-failed'; never uploaded as new folders) and it is tried again at the next run.
     # 4. Invoke-ReconcileMoves. A Failed move skips the regions holding its From and To places (its Kind and
     #    Message); a Deferred one those of its From and To ('move-deferred'); so does a temporary .pikpak-move-
     #    place the index newly points to after a failure (a folder left parked). A Moved or Dropped move forces a
     #    resync of the regions holding its From and To places.
-    # 5. Save-IdIndex when the search or the moves changed the index (a failed save is logged).
+    # 5. Save-IdIndex and Save-IdSearched when the search or the moves changed them (a failed save is logged).
     # Returns @{ Skips = @{ <StateKey> = @{ Kind; Message; Log } } (the first reason per region); Forced =
     # HashSet of StateKeys (OrdinalIgnoreCase); Dirs = @{ <StateKey> = List of Update-DirectoryIds Dirs };
     # Filters = @{ <StateKey> = Update-FolderFilterFile result }; Moved = <count of moves made> }.
@@ -849,6 +899,7 @@ function Invoke-RunReconcile {
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Regions,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$AllRegions,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
+        [Parameter(Mandatory)][AllowEmptyCollection()]$Searched,
         [Parameter(Mandatory)][hashtable]$Context
     )
     $skips = @{}
@@ -905,20 +956,28 @@ function Invoke-RunReconcile {
             if ($null -ne $r -and -not $names.ContainsKey([string]$r.StateKey)) { $names[[string]$r.StateKey] = [string]$r.Name }
         }
 
-        # 3. Plan, with a PikPak search for the IDs the index has never seen.
-        $plan = Get-ReconcilePlan -Dirs $dirs -Index $Index
-        if (@($plan.Unknown).Count -gt 0) {
+        # 3. Plan, with a PikPak search for the IDs the index has never seen (and that were not searched before).
+        $planDirs = @($dirs | Where-Object { -not $skips.ContainsKey([string]$_.StateKey) })
+        $plan = Get-ReconcilePlan -Dirs $planDirs -Index $Index
+        $toSearch = @(@($plan.Unknown) | Where-Object { -not $Searched.Contains([string]$_) })
+        if ($toSearch.Count -gt 0) {
             $slog = & $newLog 'id-search'
             try {
-                $found = Find-RemoteDirectoryIds -Config $Config -Ids @($plan.Unknown) -LogFile $slog
-                foreach ($id in @($found.Keys)) { $Index[[string]$id] = $found[$id]; $changed = $true }
-                if ($changed) { $plan = Get-ReconcilePlan -Dirs $dirs -Index $Index }
+                $found = Find-RemoteDirectoryIds -Config $Config -Ids $toSearch -LogFile $slog
+                $hit = $false
+                foreach ($id in @($found.Keys)) { $Index[[string]$id] = $found[$id]; $hit = $true }
+                foreach ($id in $toSearch) {
+                    if ($found.ContainsKey([string]$id)) { [void]$Searched.Remove([string]$id) }
+                    else { [void]$Searched.Add([string]$id) }
+                }
+                $changed = $true
+                if ($hit) { $plan = Get-ReconcilePlan -Dirs $planDirs -Index $Index }
             }
             catch {
-                & $log ('the PikPak ID search failed; the folders holding {0} unknown ID(s) wait for the next sync: {1}' -f @($plan.Unknown).Count, $_.Exception.Message)
+                & $log ('the PikPak ID search failed; the folders holding {0} unknown ID(s) wait for the next sync: {1}' -f $toSearch.Count, $_.Exception.Message)
                 $unknown = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-                foreach ($u in @($plan.Unknown)) { [void]$unknown.Add([string]$u) }
-                foreach ($d in $dirs) {
+                foreach ($u in $toSearch) { [void]$unknown.Add([string]$u) }
+                foreach ($d in $planDirs) {
                     if (-not $unknown.Contains([string]$d.Id)) { continue }
                     $k = [string]$d.StateKey
                     $n = $k
@@ -971,7 +1030,8 @@ function Invoke-RunReconcile {
 
     # 5. The index, before any sync runs.
     if ($changed) {
-        try { Save-IdIndex -Config $Config -Index $Index }
+        foreach ($id in @($Searched)) { if ($Index.ContainsKey([string]$id)) { [void]$Searched.Remove([string]$id) } }
+        try { Save-IdIndex -Config $Config -Index $Index; Save-IdSearched -Config $Config -Searched $Searched }
         catch { & $log ('saving the ID index failed: ' + $_.Exception.Message) }
     }
     @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved }

@@ -2179,6 +2179,107 @@ Describe 'Invoke-MirrorRun' {
             Read-DirectoryId -Path $cfg.Pairs[0].Local | Should -BeNullOrEmpty
             Read-DirectoryId -Path $cfg.Pairs[1].Local | Should -Not -BeNullOrEmpty
         }
+
+        It 'an ID searched for in PikPak and not found is not searched again; it leaves the searched set once indexed' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            # Beta's sync keeps failing, so its directories stay unindexed
+            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $b) { @{ ExitCode = 1 } } }.GetNewClosure()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $ids = @((Get-DirId $b), (Get-DirId (Join-Path $b 'Sub')))
+            $script:catCalls.Clear()
+            # PikPak has no ID file at all
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 0; Output = [string[]]@() } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'lsf').Count | Should -Be 1
+            $searched = Get-IdSearched -Config $cfg
+            foreach ($id in $ids) { $searched.Contains($id) | Should -BeTrue }
+            # the next run searches nothing (no lsf, no cat), and Beta is still attempted
+            $script:catCalls.Clear(); $script:calls.Clear()
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(2)
+            $script:catCalls.Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Contain $b
+            # once Beta syncs, its IDs are indexed and leave the searched set
+            $script:responder = $null
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(3)
+            $script:catCalls.Count | Should -Be 0
+            $index = Get-IdIndex -Config $cfg
+            foreach ($id in $ids) { $index.ContainsKey($id) | Should -BeTrue }
+            (Get-IdSearched -Config $cfg).Count | Should -Be 0
+        }
+
+        It 'a region a move touched keeps ResyncPending while it is skipped, and resyncs at its next sync' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local; $g = $cfg.Pairs[2].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'S1') -Force | Out-Null
+            New-Item -ItemType Directory -Path (Join-Path $g 'S2') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $a 'S1') -Destination (Join-Path $b 'S1')
+            Move-Item -LiteralPath (Join-Path $g 'S2') -Destination (Join-Path $b 'S2')
+            $script:calls.Clear()
+            # S1 moves into Beta; S2 cannot, so Beta (and Gamma) are skipped this run
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/S1', 'watch/Gamma/S2') -FailFrom 'watch/Gamma/S2'
+            $r = $null; $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $r.Moved | Should -Be 1
+            @(Get-BisyncLocals) | Should -Be @($a)
+            $s = Get-MirrorState -StateDir $cfg.StateDir
+            $s.Pairs['Beta'].ResyncPending | Should -BeTrue
+            $s.Pairs['Alpha'].ContainsKey('ResyncPending') | Should -BeFalse
+            # S2 goes back where PikPak still has it: no move touches Beta now, the pending resync still runs
+            Move-Item -LiteralPath (Join-Path $b 'S2') -Destination (Join-Path $g 'S2')
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = $null
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(2)
+            @(Get-RemoteCalls 'moveto').Count | Should -Be 0
+            Get-Bisync $b | Should -Contain '--resync'
+            Get-Bisync $a | Should -Not -Contain '--resync'
+            (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Beta'].ContainsKey('ResyncPending') | Should -BeFalse
+        }
+
+        It 'a region a move touched keeps ResyncPending through a budget stop, and resyncs at its next sync' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            New-Item -ItemType Directory -Path (Join-Path $a 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $a 'Sub') -Destination (Join-Path $b 'Sub')
+            $script:calls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            # Alpha's sync hits the budget: Beta is not reached this run
+            $script:responder = { param($x) if ($x[0] -eq 'bisync' -and $x[1] -eq $a) { @{ ExitCode = 8 } } }.GetNewClosure()
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $r.Moved | Should -Be 1
+            @(Get-BisyncLocals) | Should -Be @($a)
+            (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Beta'].ResyncPending | Should -BeTrue
+            $script:calls.Clear()
+            $script:responder = $null; $script:catResponder = $null
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(1)
+            Get-Bisync $b | Should -Contain '--resync'
+            (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Beta'].ContainsKey('ResyncPending') | Should -BeFalse
+        }
+
+        It 'leaves the directories of a region skipped for an ID problem out of the plan' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            Set-Confirmed $cfg
+            $script:dirsA = $cfg.Pairs[0].Local; $script:dirsB = $cfg.Pairs[1].Local
+            Mock Update-DirectoryIds {
+                @{
+                    Dirs     = @(
+                        @{ StateKey = 'Alpha'; Rel = ''; Path = $script:dirsA; Id = [guid]::NewGuid().ToString(); Kind = 'pair'; Set = $true; Flags = ''; New = $false },
+                        @{ StateKey = 'Beta'; Rel = ''; Path = $script:dirsB; Id = [guid]::NewGuid().ToString(); Kind = 'pair'; Set = $true; Flags = ''; New = $false }
+                    )
+                    Problems = @(@{ StateKey = 'Beta'; Path = $script:dirsB; Id = [guid]::NewGuid().ToString(); Message = 'Two folders carry the same ID: X and Y. Open PikPak Sync to choose.' })
+                }
+            }
+            $script:planned = $null
+            Mock Get-ReconcilePlan { $script:planned = @($Dirs); @{ Moves = @(); Unknown = @() } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:planned | ForEach-Object { $_.StateKey }) | Should -Be @('Alpha')
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+        }
     }
 }
 
