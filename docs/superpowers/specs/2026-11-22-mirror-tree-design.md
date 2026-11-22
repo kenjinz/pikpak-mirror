@@ -132,11 +132,17 @@ Run order, budget, max-delete and notifications per session are unchanged; state
 - Every directory in a synced tree carries an ID file, hidden on the PC (re-set when missing), synced like any
   file and never excluded by global filters (test pins this). Encrypted directories have it encrypted like
   their other files.
-- *(My call)* **The ID is in the file name**, e.g. `.pikpak-id.<GUID>` (tiny body, may repeat the GUID and
-  kind for people reading it). Then one recursive *listing* of `PC-Mirror` (plain names) plus the decrypted
-  listing of each encrypted region gives the whole ID → PikPak-path index without downloading one file per
-  directory. Reading every marker's contents each sync would cost one request per directory on a
-  request-limited free account.
+- *(My call, revised 2026-11-22 while planning Part 2)* **One fixed file name, `.pikpak-id`, with the ID in
+  its body** (`{"id":"<GUID>","kind":"pair|private","set":true|false}`, no paths). The first idea (ID in the
+  file name) fails for encrypted directories: crypt encrypts the whole name, so `.pikpak-id.<GUID>` cannot be
+  found by pattern without knowing the GUID. A fixed name has one constant encrypted spelling, so a single
+  recursive listing can find every ID file, plain or encrypted (the same trick R11 uses for
+  `.pikpak-encrypted.json`).
+- **The index lives on the PC, not in PikPak listings.** After each successful region sync the app records,
+  per directory ID, the PC path and which of its path segments were encrypted. A normal run compares the PC
+  tree with this index and touches PikPak only for real moves, so it costs no extra PikPak requests. PikPak is
+  searched (one recursive listing of ID files, then reading only the unknown ones) only when the PC holds an
+  ID the index has never seen, such as after a reinstall or a restore on a new PC.
 - The existing top markers (`.pikpak-sync.json`, `.pikpak-encrypted.json`) stay on set-up folders: they carry
   the kind and keep the folder-identity and backup/restore features working. A set-up folder therefore has
   both; the GUID in its ID file equals its config `Id`.
@@ -150,12 +156,15 @@ Run order, budget, max-delete and notifications per session are unchanged; state
   on the PC really is a second set of files, so it uploads as new). Only when neither copy matches its PikPak
   place does the owner get the same-ID box, **once for the top-most duplicated directory**, not one per
   subfolder. Set-up folders keep the existing same-ID box.
-- The app keeps the index in state between runs and refreshes it from the listings the run reads anyway.
+- Directories a region does not upload (excluded by its filters, nested regions, stopped folders) get no ID
+  file from that region.
 
 ### Reconcile step (before the region syncs)
 
-1. **List both trees** (directories only, plus ID file names). Cheap compared with bisync's file listing.
-2. **Fast path:** every PC directory with an ID has the same ID at its expected PikPak place → nothing to do.
+1. **List the PC tree** of each region (directories only, through rclone with the region's filter file, so
+   global filters and nested regions are respected) and make sure each directory has its ID file.
+2. **Fast path:** every PC directory's ID is in the index at its current path with the same encrypted
+   segments → nothing to do, no PikPak request.
 3. **For each PC directory whose expected PikPak place does not hold its ID:**
    - **ID found elsewhere in PikPak:** move that PikPak directory to the expected place (`rclone moveto`,
      server-side; with encrypted segments this is still a plain server-side move of the encrypted names).
@@ -164,10 +173,14 @@ Run order, budget, max-delete and notifications per session are unchanged; state
    - **Expected place already holds a different ID:** never overwrite. Skip that directory's region this run,
      issue `folder-identity-mismatch` (existing kind), owner decides.
 4. **Kind changed** (directory is now encrypted, its PikPak copy plain, or the reverse): not a move. The region
-   sync uploads in the new kind; the old copy goes to holding. This is the only re-upload a move can cause.
-5. **PikPak directory whose ID no PC directory carries:** left alone (it is either a deleted folder, handled
+   sync uploads in the new kind. Kinds change only when the owner converts a folder on purpose, so the old
+   copy is handled by the conversion (Part 4), not by reconcile, which leaves it alone.
+   *(Clarified 2026-11-22.)*
+5. **Case-only rename** (`photos` → `Photos`): moved through a temporary name, since PikPak may treat a
+   case-only rename as a no-op.
+6. **PikPak directory whose ID no PC directory carries:** left alone (it is either a deleted folder, handled
    by bisync's normal delete-to-holding, or data of a stopped folder that waits for a re-add).
-6. Moves happen before any region sync of the run; a move failure skips the affected regions this run with an
+7. Moves happen before any region sync of the run; a move failure skips the affected regions this run with an
    issue, nothing is deleted.
 
 Moves made in a run are logged and shown in the run summary ("Moved 2 folders in PikPak to match your PC").
