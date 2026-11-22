@@ -752,12 +752,20 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
             Plain = '11111111-1111-1111-1111-111111111111'
             Enc   = '22222222-2222-2222-2222-222222222222'
             Other = '33333333-3333-3333-3333-333333333333'
+            Child = '44444444-4444-4444-4444-444444444444'
         }
         function script:Body([string]$Id, [string]$Kind = 'pair') { '{"id":"' + $Id + '","kind":"' + $Kind + '","set":false}' }
         # Sets what the mocked rclone answers; $script:Calls records every call (argument arrays) in order.
-        function script:Set-Rclone([string[]]$Listing, [hashtable]$Bodies, [int]$ListExit = 0, [int]$EncExit = 0) {
+        # A cat target missing from $Bodies fails with exit code 3.
+        function script:Set-Rclone([string[]]$Listing, [hashtable]$Bodies, [int]$ListExit = 0, [int]$EncExit = 0, [int]$DecExit = 0) {
             $script:Listing = $Listing; $script:Bodies = $Bodies; $script:ListExit = $ListExit; $script:EncExit = $EncExit
+            $script:DecExit = $DecExit
             $script:Calls = New-Object System.Collections.Generic.List[object]
+        }
+        function script:Get-Calls([string]$Kind) {
+            @($script:Calls | Where-Object {
+                    if ($Kind -eq 'decode') { $_[0] -eq 'cryptdecode' -and $_[1] -ne '--reverse' } else { $_[0] -eq $Kind }
+                })
         }
     }
     BeforeEach {
@@ -779,6 +787,7 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
                 return [pscustomobject]@{ ExitCode = $script:EncExit; Output = @(".pikpak-id `t enc-id") }
             }
             if ($a[0] -eq 'cryptdecode') {
+                if ($script:DecExit -ne 0) { return [pscustomobject]@{ ExitCode = $script:DecExit; Output = @() } }
                 $out = New-Object System.Collections.Generic.List[string]
                 foreach ($s in $a[3..($a.Count - 1)]) {
                     if ($s -like 'enc-*') { $out.Add("$s `t " + $s.Substring(4)) } else { $out.Add("$s `t Failed to decrypt") }
@@ -794,34 +803,51 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         }
     }
 
-    It 'finds a plain ID file and an encrypted one, with Path, Flags and Kind' {
-        Set-Rclone @('D/Parent/plain/.pikpak-id', 'D/Parent/enc-E/x/enc-id') @{
-            'pikpak:PC-Mirror/D/Parent/plain/.pikpak-id'                    = (Body $script:ids.Plain)
-            "private,remote='pikpak:PC-Mirror/D/Parent/enc-E/x':.pikpak-id" = (Body $script:ids.Enc 'private')
+    It 'finds a plain ID file, an encrypted folder and a plain child below it, with Path, Flags and Kind' {
+        Set-Rclone @('D/Parent/plain/.pikpak-id', 'D/Parent/enc-E/enc-id', 'D/Parent/enc-E/x/.pikpak-id') @{
+            'pikpak:PC-Mirror/D/Parent/plain/.pikpak-id'                = (Body $script:ids.Plain)
+            "private,remote='pikpak:PC-Mirror/D/Parent/enc-E':.pikpak-id" = (Body $script:ids.Enc 'private')
+            'pikpak:PC-Mirror/D/Parent/enc-E/x/.pikpak-id'              = (Body $script:ids.Child)
         }
-        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain, $script:ids.Enc) -LogFile 'x.log'
-        $r.Count | Should -Be 2
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain, $script:ids.Enc, $script:ids.Child) -LogFile 'x.log'
+        $r.Count | Should -Be 3
         $r[$script:ids.Plain].Path | Should -Be 'D:\Parent\plain'
         $r[$script:ids.Plain].Flags | Should -Be '00'
         $r[$script:ids.Plain].Kind | Should -Be 'pair'
-        $r[$script:ids.Enc].Path | Should -Be 'D:\Parent\E\x'
-        $r[$script:ids.Enc].Flags | Should -Be '010'
+        $r[$script:ids.Enc].Path | Should -Be 'D:\Parent\E'
+        $r[$script:ids.Enc].Flags | Should -Be '01'
         $r[$script:ids.Enc].Kind | Should -Be 'private'
+        $r[$script:ids.Child].Path | Should -Be 'D:\Parent\E\x'
+        $r[$script:ids.Child].Flags | Should -Be '010'
+        $r[$script:ids.Child].Kind | Should -Be 'pair'
     }
 
-    It 'lists once with both include patterns and decodes all folder segments in one call' {
-        Set-Rclone @('D/Parent/plain/.pikpak-id', 'D/Parent/enc-E/x/enc-id') @{}
-        Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log' | Out-Null
-        $ls = @($script:Calls | Where-Object { $_[0] -eq 'lsf' })
+    It 'lists once with both include patterns and decodes only the matched paths, in one call' {
+        Set-Rclone @('D/Parent/plain/.pikpak-id', 'D/Parent/enc-E/x/.pikpak-id', 'D/Other/zzz/.pikpak-id') @{
+            'pikpak:PC-Mirror/D/Parent/enc-E/x/.pikpak-id' = (Body $script:ids.Child)
+        }
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Child) -LogFile 'x.log'
+        $r.Count | Should -Be 1
+        $ls = @(Get-Calls 'lsf')
         $ls.Count | Should -Be 1
         ($ls[0] -join ' ') | Should -BeLike 'lsf -R --files-only --include **/.pikpak-id --include **/enc-id pikpak:PC-Mirror *'
-        $dec = @($script:Calls | Where-Object { $_[0] -eq 'cryptdecode' -and $_[1] -ne '--reverse' })
+        $dec = @(Get-Calls 'decode')
         $dec.Count | Should -Be 1
         $dec[0][1] | Should -Be 'private:'
         $dec[0][2] | Should -Be '--'
-        $segsAsked = @($dec[0][3..($dec[0].Count - 1)])
-        $segsAsked.Count | Should -Be 4
-        foreach ($s in 'Parent', 'enc-E', 'plain', 'x') { $segsAsked | Should -Contain $s }
+        $asked = @($dec[0][3..($dec[0].Count - 1)])
+        $asked.Count | Should -Be 3
+        foreach ($s in 'Parent', 'enc-E', 'x') { $asked | Should -Contain $s }
+    }
+
+    It 'decodes in calls of at most 100 segments' {
+        $deep = (1..150 | ForEach-Object { 'enc-s' + $_ }) -join '/'
+        Set-Rclone @('D/' + $deep + '/.pikpak-id') @{ ('pikpak:PC-Mirror/D/' + $deep + '/.pikpak-id') = (Body $script:ids.Plain) }
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
+        $r[$script:ids.Plain].Flags | Should -Be ('1' * 150)
+        $dec = @(Get-Calls 'decode')
+        $dec.Count | Should -Be 2
+        foreach ($d in $dec) { ($d.Count - 3) | Should -BeLessOrEqual 100 }
     }
 
     It 'does not read further ID files once every requested ID is found' {
@@ -833,18 +859,54 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
         $r.Count | Should -Be 1
         $r[$script:ids.Plain].Path | Should -Be 'D:\Parent\b'
-        $cats = @($script:Calls | Where-Object { $_[0] -eq 'cat' })
+        $cats = @(Get-Calls 'cat')
         $cats.Count | Should -Be 2
         @($cats | Where-Object { $_[1] -like '*/c/*' }).Count | Should -Be 0
     }
 
-    It 'leaves a requested ID out when it is not on PikPak, and ignores unreadable or foreign bodies' {
-        Set-Rclone @('D/Parent/a/.pikpak-id', 'D/Parent/b/.pikpak-id', 'D/Parent/c/.pikpak-id') @{
+    It 'leaves a requested ID out when it is not on PikPak, and skips non-JSON and foreign bodies' {
+        Set-Rclone @('D/Parent/a/.pikpak-id', 'D/Parent/c/.pikpak-id') @{
             'pikpak:PC-Mirror/D/Parent/a/.pikpak-id' = 'not json'
             'pikpak:PC-Mirror/D/Parent/c/.pikpak-id' = (Body $script:ids.Other)
         }
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log').Count | Should -Be 0
+    }
+
+    It 'a cat failure while a requested ID is still unfound throws, after reading what can be read' {
+        Set-Rclone @('D/Parent/a/.pikpak-id', 'D/Parent/b/.pikpak-id', 'D/Parent/c/.pikpak-id') @{
+            'pikpak:PC-Mirror/D/Parent/b/.pikpak-id' = (Body $script:ids.Other)
+            'pikpak:PC-Mirror/D/Parent/c/.pikpak-id' = (Body $script:ids.Plain)
+        }
+        { Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain, $script:ids.Enc) -LogFile 'x.log' } |
+            Should -Throw 'id-search-failed: 1 ID file(s) could not be read'
+        @(Get-Calls 'cat').Count | Should -Be 3
+    }
+
+    It 'a cat failure does not throw when every requested ID was found anyway' {
+        Set-Rclone @('D/Parent/a/.pikpak-id', 'D/Parent/b/.pikpak-id') @{
+            'pikpak:PC-Mirror/D/Parent/b/.pikpak-id' = (Body $script:ids.Plain)
+        }
         $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
-        $r.Count | Should -Be 0
+        $r[$script:ids.Plain].Path | Should -Be 'D:\Parent\b'
+    }
+
+    It 'a requested ID in two files: the ordinal-first raw path wins, whatever the listing order' {
+        $bodies = @{
+            'pikpak:PC-Mirror/D/Parent/a/.pikpak-id' = (Body $script:ids.Plain)
+            'pikpak:PC-Mirror/D/Parent/b/.pikpak-id' = (Body $script:ids.Plain)
+        }
+        Set-Rclone @('D/Parent/b/.pikpak-id', 'D/Parent/a/.pikpak-id') $bodies
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log')[$script:ids.Plain].Path | Should -Be 'D:\Parent\a'
+        Set-Rclone @('D/Parent/a/.pikpak-id', 'D/Parent/b/.pikpak-id') $bodies
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log')[$script:ids.Plain].Path | Should -Be 'D:\Parent\a'
+    }
+
+    It 'reads in strictly ordinal raw-path order (uppercase before lowercase)' {
+        $bodies = New-OrdinalTable   # a plain hashtable would treat the two keys as one
+        $bodies['pikpak:PC-Mirror/D/b/.pikpak-id'] = (Body $script:ids.Plain)
+        $bodies['pikpak:PC-Mirror/D/B/.pikpak-id'] = (Body $script:ids.Plain)
+        Set-Rclone @('D/b/.pikpak-id', 'D/B/.pikpak-id') $bodies
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log')[$script:ids.Plain].Path | Should -Be 'D:\B'
     }
 
     It 'a segment that fails to decrypt is plain' {
@@ -856,15 +918,29 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         $r[$script:ids.Plain].Flags | Should -Be '010'
     }
 
-    It 'searches plain ID files only when the encrypted name cannot be had, and logs it' {
+    It 'a cryptdecode that exits non-zero throws id-search-failed' {
+        Set-Rclone @('D/Parent/a/.pikpak-id') @{ 'pikpak:PC-Mirror/D/Parent/a/.pikpak-id' = (Body $script:ids.Plain) } -DecExit 1
+        { Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log' } | Should -Throw 'id-search-failed*cryptdecode*'
+    }
+
+    It 'without PrivatePaths and without an encrypted name it searches plain files, with no decode call, and logs it' {
         Set-Rclone @('D/Parent/plain/.pikpak-id') @{
             'pikpak:PC-Mirror/D/Parent/plain/.pikpak-id' = (Body $script:ids.Plain)
         } -EncExit 1
         $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
-        $r.Count | Should -Be 1
-        $ls = @($script:Calls | Where-Object { $_[0] -eq 'lsf' })
+        $r[$script:ids.Plain].Path | Should -Be 'D:\Parent\plain'
+        $r[$script:ids.Plain].Flags | Should -Be '00'
+        @(Get-Calls 'decode').Count | Should -Be 0
+        $ls = @(Get-Calls 'lsf')
         @($ls[0] | Where-Object { $_ -eq '--include' }).Count | Should -Be 1
         Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Message -like '*crypt*' }
+    }
+
+    It 'with PrivatePaths and no encrypted name it throws id-search-failed before listing' {
+        $script:cfg.PrivatePaths = @(@{ Name = 'E'; Path = 'D:\Parent\E' })
+        Set-Rclone @('D/Parent/plain/.pikpak-id') @{} -EncExit 1
+        { Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log' } | Should -Throw 'id-search-failed*'
+        @(Get-Calls 'lsf').Count | Should -Be 0
     }
 
     It 'throws id-search-failed when the listing fails' {
@@ -872,16 +948,19 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
         { Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log' } | Should -Throw 'id-search-failed*'
     }
 
+    It 'a listing that exits 3 (MirrorRoot not found) is an empty result, not a throw' {
+        Set-Rclone @() @{} -ListExit 3
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log').Count | Should -Be 0
+    }
+
     It 'with no requested IDs makes no rclone call' {
-        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @() -LogFile 'x.log'
-        $r.Count | Should -Be 0
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @() -LogFile 'x.log').Count | Should -Be 0
         Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
     }
 
     It 'an empty listing finds nothing and decodes nothing' {
-        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
-        $r.Count | Should -Be 0
-        @($script:Calls | Where-Object { $_[0] -eq 'cryptdecode' -and $_[1] -ne '--reverse' }).Count | Should -Be 0
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log').Count | Should -Be 0
+        @(Get-Calls 'decode').Count | Should -Be 0
     }
 
     It 'a body whose kind is not pair or private is not reported' {
@@ -889,5 +968,31 @@ Describe 'Reconcile: Find-RemoteDirectoryIds searches PikPak for IDs the index h
             'pikpak:PC-Mirror/D/Parent/a/.pikpak-id' = (Body $script:ids.Plain 'weird')
         }
         (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log').Count | Should -Be 0
+    }
+
+    It 'an ID file directly under the drive is the drive root' {
+        Set-Rclone @('D/.pikpak-id') @{ 'pikpak:PC-Mirror/D/.pikpak-id' = (Body $script:ids.Plain) }
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log'
+        $r[$script:ids.Plain].Path | Should -Be 'D:\'
+        $r[$script:ids.Plain].Flags | Should -Be ''
+        @(Get-Calls 'decode').Count | Should -Be 0
+    }
+
+    It 'a first segment that is not a single drive letter is ignored' {
+        Set-Rclone @('Docs/a/.pikpak-id', '1/a/.pikpak-id', '.pikpak-id') @{
+            'pikpak:PC-Mirror/Docs/a/.pikpak-id' = (Body $script:ids.Plain)
+            'pikpak:PC-Mirror/1/a/.pikpak-id'    = (Body $script:ids.Plain)
+        }
+        (Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Plain) -LogFile 'x.log').Count | Should -Be 0
+        @(Get-Calls 'cat').Count | Should -Be 0
+    }
+
+    It 'an apostrophe in an encrypted ID file parent is doubled in the connection-string override' {
+        Set-Rclone @("D/Par'ent/enc-E/enc-id") @{
+            "private,remote='pikpak:PC-Mirror/D/Par''ent/enc-E':.pikpak-id" = (Body $script:ids.Enc 'private')
+        }
+        $r = Find-RemoteDirectoryIds -Config $script:cfg -Ids @($script:ids.Enc) -LogFile 'x.log'
+        $r[$script:ids.Enc].Path | Should -Be "D:\Par'ent\E"
+        $r[$script:ids.Enc].Flags | Should -Be '01'
     }
 }
