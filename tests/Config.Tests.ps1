@@ -397,6 +397,19 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         $errs[0] | Should -Be ("Private path '{0}' must not be a drive root." -f $Path)
     }
 
+    It 'an unparseable <Kind> path is reported, not thrown' -TestCases @(
+        @{ Kind = 'private'; Bad = 'D:\a|b'; O = @{ PrivatePaths = @(@{ Name = 'S'; Path = 'D:\a|b' }) }; Msg = "Private path 'D:\a|b' is not a valid folder path." }
+        @{ Kind = 'private'; Bad = 'D:\a:b'; O = @{ PrivatePaths = @(@{ Name = 'S'; Path = 'D:\a:b' }) }; Msg = "Private path 'D:\a:b' is not a valid folder path." }
+        @{ Kind = 'pair'; Bad = 'D:\a|b'; O = @{ Pairs = @(@{ Name = 'X'; Local = 'D:\a|b'; Remote = 'D/a'; Priority = 1 }) }; Msg = "Pair 'X' path 'D:\a|b' is not a valid folder path." }
+        @{ Kind = 'pair + Layout tree'; Bad = 'D:\a|b'; O = @{ Layout = 'tree'; Pairs = @(@{ Name = 'X'; Local = 'D:\a|b'; Remote = 'D/a'; Priority = 1 }) }; Msg = "Pair 'X' path 'D:\a|b' is not a valid folder path." }
+    ) {
+        param($Kind, $Bad, $O, $Msg)
+        $errs = $null
+        { $script:errs = @(Get-Errors $O) } | Should -Not -Throw
+        @($script:errs | Where-Object { $_ -like '*is not a valid folder path*' }).Count | Should -Be 1
+        $script:errs | Should -Contain $Msg
+    }
+
     It 'Stopped must be a boolean when present: <Kind>' -TestCases @(
         @{ Kind = 'pair'; O = @{ Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = 'D/X'; Priority = 1; Stopped = 'yes' }) }; Msg = "Pair 'X' Stopped must be `$true or `$false." }
         @{ Kind = 'private'; O = @{ PrivatePaths = @(@{ Name = 'S'; Path = 'D:\S'; Stopped = 'yes' }) }; Msg = "Private path 'D:\S' Stopped must be `$true or `$false." }

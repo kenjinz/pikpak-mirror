@@ -214,12 +214,20 @@ function Test-MirrorConfig {
             }
         }
 
-        # In the tree layout the folder's place in PikPak follows its path, so its Remote is that place.
-        if ($treeLayout -and $v -match '^[A-Za-z]:\\' -and -not $v.Contains('%') -and -not [string]::IsNullOrWhiteSpace($r)) {
-            $derived = $null
-            try { $derived = Get-PlainPlace -Path $v } catch { }
-            if ($null -ne $derived -and (ConvertTo-RemoteKey $r) -ne (ConvertTo-RemoteKey $derived)) {
-                $errors.Add("Pair '$($pair.Name)' remote '$r' must be '$derived' (the folder's place in PikPak follows its path).")
+        # A drive path that cannot be parsed (illegal characters) is reported once; nothing below is checked on it.
+        if ($v -match '^[A-Za-z]:\\' -and -not $v.Contains('%')) {
+            $parsed = $null
+            try { $parsed = ConvertTo-MirrorPath $v } catch { }
+            if ($null -eq $parsed) {
+                $errors.Add("$label path '$v' is not a valid folder path.")
+            }
+            elseif ($treeLayout -and -not [string]::IsNullOrWhiteSpace($r)) {
+                # In the tree layout the folder's place in PikPak follows its path, so its Remote is that place.
+                $derived = $null
+                try { $derived = Get-PlainPlace -Path $v } catch { }
+                if ($null -ne $derived -and (ConvertTo-RemoteKey $r) -ne (ConvertTo-RemoteKey $derived)) {
+                    $errors.Add("Pair '$($pair.Name)' remote '$r' must be '$derived' (the folder's place in PikPak follows its path).")
+                }
             }
         }
     }
@@ -257,12 +265,17 @@ function Test-MirrorConfig {
         if ($v -notmatch '^[A-Za-z]:\\' -or $v.Contains('%')) {
             $errors.Add("Private path '$v' ($name) must be an absolute drive path (like D:\Folder) with no undefined %VARIABLE%.")
         }
-        elseif ((ConvertTo-MirrorPath $v) -match '^[A-Za-z]:\\$') {
-            # its crypt remote is based on the folder's parent in PikPak, and a drive root has none
-            $errors.Add("Private path '$v' must not be a drive root.")
-        }
-        elseif (Test-Path -LiteralPath $v -PathType Leaf) {
-            $errors.Add("Private path '$v' ($name) is a file; it must be a folder.")
+        else {
+            $parsed = $null
+            try { $parsed = ConvertTo-MirrorPath $v } catch { }
+            if ($null -eq $parsed) { $errors.Add("Private path '$v' is not a valid folder path.") }
+            elseif ($parsed -match '^[A-Za-z]:\\$') {
+                # its crypt remote is based on the folder's parent in PikPak, and a drive root has none
+                $errors.Add("Private path '$v' must not be a drive root.")
+            }
+            elseif (Test-Path -LiteralPath $v -PathType Leaf) {
+                $errors.Add("Private path '$v' ($name) is a file; it must be a folder.")
+            }
         }
     }
     for ($i = 0; $i -lt $privs.Count; $i++) {
