@@ -63,7 +63,7 @@ Describe 'ConfigWriter' {
         @($back['Pairs'] | Where-Object { $_.Name -ceq $odd }).Count | Should -Be 1
     }
 
-    It 'Save-MirrorConfig refuses an overlapping pair and leaves the file untouched' {
+    It 'Save-MirrorConfig refuses the same folder twice and leaves the file untouched' {
         $dir = Join-Path $TestDrive 'ov'; New-Item -ItemType Directory -Path $dir | Out-Null
         $path = Join-Path $dir 'mirror.config.psd1'
         $raw = Get-RawMirrorConfig -Path $script:Shipped
@@ -71,7 +71,7 @@ Describe 'ConfigWriter' {
         (Save-MirrorConfig -Path $path -Config $raw).Count | Should -Be 0
         $before = (Get-FileHash -LiteralPath $path).Hash
         Remove-Item -LiteralPath "$path.bak" -ErrorAction SilentlyContinue
-        $raw['Pairs'] = @($raw['Pairs']) + @(@{ Name = 'Live'; Local = 'D:\Music\Live'; Remote = 'D/Live'; Priority = 3 })
+        $raw['Pairs'] = @($raw['Pairs']) + @(@{ Name = 'Live'; Local = 'd:\music'; Remote = 'D/Live'; Priority = 3 })
         $errs = @(Save-MirrorConfig -Path $path -Config $raw)
         ($errs -join "`n") | Should -Match 'overlap'
         (Get-FileHash -LiteralPath $path).Hash | Should -Be $before

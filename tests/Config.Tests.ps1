@@ -149,14 +149,12 @@ Describe 'Get-MirrorConfig' {
 }
 
 Describe 'Test-MirrorConfig' {
-    It 'flags pair whose local is inside a private path' {
+    It 'allows a pair inside a private path (the tree nests either kind)' {
         $c = New-ValidConfig @{
             PrivatePaths = @( @{ Path = 'D:\Secret'; Name = 'secret' } )
             Pairs = @( @{ Name = 'Pics'; Local = 'D:\Secret\Pics'; Remote = 'D/Pics'; Priority = 1 } )
         }
-        $errs = @(Test-MirrorConfig -Config $c)
-        $errs.Count | Should -Be 1
-        $errs[0] | Should -BeLike '*D:\Secret\Pics*'
+        @(Test-MirrorConfig -Config $c).Count | Should -Be 0
     }
 
     It 'flags pair that is itself private' {
@@ -324,11 +322,9 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         (Get-Errors @{ Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = $Remote; Priority = 1 }) } -join "`n") | Should -BeLike "*remote*"
     }
 
-    It 'I3: pair remotes <A> and <B> overlap' -TestCases @(
+    It 'I3: pair remotes <A> and <B> are the same remote folder' -TestCases @(
         @{ A = 'D/Music'; B = 'D/Music' }
         @{ A = 'D/Music'; B = ' d/music/ ' }
-        @{ A = 'D'; B = 'D/Music' }
-        @{ A = 'D/Music/Sub'; B = 'D/Music' }
     ) {
         param($A, $B)
         $errs = Get-Errors @{ Pairs = @(
@@ -337,22 +333,41 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         ($errs -join "`n") | Should -BeLike '*remote*overlap*'
     }
 
+    It 'nested pair remotes <A> and <B> are allowed' -TestCases @(
+        @{ A = 'D'; B = 'D/Music' }
+        @{ A = 'D/Music/Sub'; B = 'D/Music' }
+    ) {
+        param($A, $B)
+        Get-Errors @{ Pairs = @(
+                @{ Name = 'One'; Local = 'D:\One'; Remote = $A; Priority = 1 }
+                @{ Name = 'Two'; Local = 'D:\Two'; Remote = $B; Priority = 1 }); PrivatePaths = @() } | Should -BeNullOrEmpty
+    }
+
     It 'I3: remotes that merely share a name prefix are fine' {
         Get-Errors @{ Pairs = @(
                 @{ Name = 'One'; Local = 'D:\One'; Remote = 'D/New folder'; Priority = 1 }
                 @{ Name = 'Two'; Local = 'D:\Two'; Remote = 'D/New folder (2)'; Priority = 1 }); PrivatePaths = @() } | Should -BeNullOrEmpty
     }
 
-    It 'I3: pair locals <A> and <B> overlap' -TestCases @(
-        @{ A = 'D:\Music'; B = 'D:\Music\Sub' }
+    It 'I3: pair locals <A> and <B> are the same folder' -TestCases @(
         @{ A = 'D:\Music'; B = 'd:\music' }
-        @{ A = 'D:\Music\Sub'; B = 'D:\Music' }
+        @{ A = 'D:\Music'; B = 'D:\Music' }
     ) {
         param($A, $B)
         $errs = Get-Errors @{ Pairs = @(
                 @{ Name = 'One'; Local = $A; Remote = 'D/One'; Priority = 1 }
                 @{ Name = 'Two'; Local = $B; Remote = 'D/Two'; Priority = 1 }); PrivatePaths = @() }
         ($errs -join "`n") | Should -BeLike '*local*overlap*'
+    }
+
+    It 'nested pair locals <A> and <B> are allowed' -TestCases @(
+        @{ A = 'D:\Music'; B = 'D:\Music\Sub' }
+        @{ A = 'D:\Music\Sub'; B = 'D:\Music' }
+    ) {
+        param($A, $B)
+        Get-Errors @{ Pairs = @(
+                @{ Name = 'One'; Local = $A; Remote = 'D/One'; Priority = 1 }
+                @{ Name = 'Two'; Local = $B; Remote = 'D/Two'; Priority = 1 }); PrivatePaths = @() } | Should -BeNullOrEmpty
     }
 
     It 'I3: duplicate private <What>' -TestCases @(
@@ -363,9 +378,62 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         (Get-Errors @{ PrivatePaths = $P } -join "`n") | Should -BeLike "*Duplicate private $What*"
     }
 
-    It 'I3: nested private paths are rejected' {
-        (Get-Errors @{ PrivatePaths = @(@{ Name = 'A'; Path = 'D:\Music\A' }, @{ Name = 'B'; Path = 'D:\Music\A\B' }) } -join "`n") |
-            Should -BeLike '*nested*'
+    It 'nested private paths are allowed' {
+        Get-Errors @{ PrivatePaths = @(@{ Name = 'A'; Path = 'D:\Music\A' }, @{ Name = 'B'; Path = 'D:\Music\A\B' }) } | Should -BeNullOrEmpty
+    }
+
+    It 'allows private > pair > private nesting' {
+        Get-Errors @{
+            PrivatePaths = @(@{ Name = 'E'; Path = 'D:\P\E' }, @{ Name = 'Z'; Path = 'D:\P\E\B\Z' })
+            Pairs = @(@{ Name = 'P'; Local = 'D:\P'; Remote = 'D/P'; Priority = 1 }, @{ Name = 'B'; Local = 'D:\P\E\B'; Remote = 'D/P/E/B'; Priority = 1 })
+        } | Should -BeNullOrEmpty
+    }
+
+    It 'a private path must not be a drive root' -TestCases @(@{ Path = 'D:\' }, @{ Path = 'd:\' }) {
+        param($Path)
+        # (the holding folder inside the drive root is refused too; only the drive-root message is under test)
+        $errs = @(Get-Errors @{ PrivatePaths = @(@{ Name = 'Top'; Path = $Path }) } | Where-Object { $_ -like '*drive root*' })
+        $errs.Count | Should -Be 1
+        $errs[0] | Should -Be ("Private path '{0}' must not be a drive root." -f $Path)
+    }
+
+    It 'Stopped must be a boolean when present: <Kind>' -TestCases @(
+        @{ Kind = 'pair'; O = @{ Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = 'D/X'; Priority = 1; Stopped = 'yes' }) }; Msg = "Pair 'X' Stopped must be `$true or `$false." }
+        @{ Kind = 'private'; O = @{ PrivatePaths = @(@{ Name = 'S'; Path = 'D:\S'; Stopped = 'yes' }) }; Msg = "Private path 'D:\S' Stopped must be `$true or `$false." }
+    ) {
+        param($Kind, $O, $Msg)
+        $errs = @(Get-Errors $O)
+        $errs.Count | Should -Be 1
+        $errs[0] | Should -Be $Msg
+    }
+
+    It 'accepts Stopped = $true and $false' {
+        Get-Errors @{
+            Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = 'D/X'; Priority = 1; Stopped = $true })
+            PrivatePaths = @(@{ Name = 'S'; Path = 'D:\S'; Stopped = $false })
+        } | Should -BeNullOrEmpty
+    }
+
+    It "Layout must be 'tree' when present" {
+        $errs = @(Get-Errors @{ Layout = 'flat' })
+        $errs.Count | Should -Be 1
+        $errs[0] | Should -Be "Layout must be 'tree'."
+        Get-Errors @{ Layout = 'tree' } | Should -BeNullOrEmpty
+    }
+
+    It "with Layout = 'tree' a pair's Remote must be its place" {
+        $pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'X/Y'; Priority = 1 }
+        $errs = @(Get-Errors @{ Layout = 'tree'; Pairs = @($pair) })
+        $errs.Count | Should -Be 1
+        $errs[0] | Should -Be "Pair 'Music' remote 'X/Y' must be 'D/Music' (the folder's place in PikPak follows its path)."
+    }
+
+    It "with Layout = 'tree' the Remote is compared the way remotes are (case, slashes)" {
+        Get-Errors @{ Layout = 'tree'; Pairs = @(@{ Name = 'Music'; Local = 'D:\Music'; Remote = ' d/music/ '; Priority = 1 }) } | Should -BeNullOrEmpty
+    }
+
+    It 'without Layout a Remote that is not the place passes' {
+        Get-Errors @{ Pairs = @(@{ Name = 'Music'; Local = 'D:\Music'; Remote = 'X/Y'; Priority = 1 }) } | Should -BeNullOrEmpty
     }
 
     It 'I3: an empty private name is rejected' {

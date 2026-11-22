@@ -150,6 +150,12 @@ function Test-MirrorConfig {
         $errors.Add("SyncIntervalMinutes must be one of 0, 15, 30, 60, 180 or 360 (got '$($Config['SyncIntervalMinutes'])').")
     }
 
+    # Layout: absent (the older flat layout) or 'tree' (a pair's Remote follows its path, see below).
+    if ($Config.ContainsKey('Layout') -and ([string]$Config['Layout'] -cne 'tree')) {
+        $errors.Add("Layout must be 'tree'.")
+    }
+    $treeLayout = ($Config.ContainsKey('Layout') -and ([string]$Config['Layout'] -ceq 'tree'))
+
     # Remote roots (all on the main remote, together with the private crypt's base folder PC-Private)
     # must be distinct and not nested, or a sync/prune of one would touch another.
     $roots = New-Object System.Collections.Generic.List[object]
@@ -193,6 +199,7 @@ function Test-MirrorConfig {
         if ($pair.ContainsKey('Id') -and -not (Test-FolderId ([string]$pair['Id']))) { $errors.Add("$label has an invalid Id '$($pair['Id'])'.") }
         if ($pair.ContainsKey('Paused') -and $pair['Paused'] -isnot [bool]) { $errors.Add("$label Paused must be `$true or `$false.") }
         if ($pair.ContainsKey('PausedForKey') -and $pair['PausedForKey'] -isnot [bool]) { $errors.Add("$label PausedForKey must be `$true or `$false.") }
+        if ($pair.ContainsKey('Stopped') -and $pair['Stopped'] -isnot [bool]) { $errors.Add("$label Stopped must be `$true or `$false.") }
 
         $v = [string]$pair.Local
         if (-not [string]::IsNullOrWhiteSpace($v) -and ($v -notmatch '^[A-Za-z]:\\' -or $v.Contains('%'))) {
@@ -206,17 +213,27 @@ function Test-MirrorConfig {
                 $errors.Add("$label remote '$r' must be a relative folder path using '/' (no leading '/', no '\', no '..').")
             }
         }
+
+        # In the tree layout the folder's place in PikPak follows its path, so its Remote is that place.
+        if ($treeLayout -and $v -match '^[A-Za-z]:\\' -and -not $v.Contains('%') -and -not [string]::IsNullOrWhiteSpace($r)) {
+            $derived = $null
+            try { $derived = Get-PlainPlace -Path $v } catch { }
+            if ($null -ne $derived -and (ConvertTo-RemoteKey $r) -ne (ConvertTo-RemoteKey $derived)) {
+                $errors.Add("Pair '$($pair.Name)' remote '$r' must be '$derived' (the folder's place in PikPak follows its path).")
+            }
+        }
     }
+    # The same folder (or the same remote folder) twice is a mistake; nesting is how the tree works.
     for ($i = 0; $i -lt $pairs.Count; $i++) {
         for ($j = $i + 1; $j -lt $pairs.Count; $j++) {
             $a = $pairs[$i]; $b = $pairs[$j]
             if (-not [string]::IsNullOrWhiteSpace([string]$a.Local) -and -not [string]::IsNullOrWhiteSpace([string]$b.Local) -and
-                (& $overlaps (& $localKey $a.Local) (& $localKey $b.Local))) {
-                $errors.Add("Pair '$($a.Name)' local '$($a.Local)' and pair '$($b.Name)' local '$($b.Local)' overlap (same or nested folder).")
+                ((& $localKey $a.Local) -eq (& $localKey $b.Local))) {
+                $errors.Add("Pair '$($a.Name)' local '$($a.Local)' and pair '$($b.Name)' local '$($b.Local)' overlap (same folder).")
             }
             $ra = ConvertTo-RemoteKey $a.Remote; $rb = ConvertTo-RemoteKey $b.Remote
-            if ($ra -ne '' -and $rb -ne '' -and (& $overlaps ($ra + '/') ($rb + '/'))) {
-                $errors.Add("Pair '$($a.Name)' remote '$($a.Remote)' and pair '$($b.Name)' remote '$($b.Remote)' overlap (same or nested remote folder).")
+            if ($ra -ne '' -and $ra -eq $rb) {
+                $errors.Add("Pair '$($a.Name)' remote '$($a.Remote)' and pair '$($b.Name)' remote '$($b.Remote)' overlap (same remote folder).")
             }
         }
     }
@@ -230,6 +247,7 @@ function Test-MirrorConfig {
         elseif ($name -match $badNameChars) { $errors.Add("Private name '$name' must not contain any of \ / : * ? `" < > |.") }
         if ($priv.ContainsKey('Id') -and -not (Test-FolderId ([string]$priv['Id']))) { $errors.Add("Private path '$v' has an invalid Id '$($priv['Id'])'.") }
         if ($priv.ContainsKey('Paused') -and $priv['Paused'] -isnot [bool]) { $errors.Add("Private path '$v' Paused must be `$true or `$false.") }
+        if ($priv.ContainsKey('Stopped') -and $priv['Stopped'] -isnot [bool]) { $errors.Add("Private path '$v' Stopped must be `$true or `$false.") }
         $key = $name.Trim().ToLowerInvariant()
         if ($key -eq '_holding') { $errors.Add("Private path '$v' uses the reserved name '_holding'.") }
         if ($key -ne '') {
@@ -239,6 +257,10 @@ function Test-MirrorConfig {
         if ($v -notmatch '^[A-Za-z]:\\' -or $v.Contains('%')) {
             $errors.Add("Private path '$v' ($name) must be an absolute drive path (like D:\Folder) with no undefined %VARIABLE%.")
         }
+        elseif ((ConvertTo-MirrorPath $v) -match '^[A-Za-z]:\\$') {
+            # its crypt remote is based on the folder's parent in PikPak, and a drive root has none
+            $errors.Add("Private path '$v' must not be a drive root.")
+        }
         elseif (Test-Path -LiteralPath $v -PathType Leaf) {
             $errors.Add("Private path '$v' ($name) is a file; it must be a folder.")
         }
@@ -247,9 +269,6 @@ function Test-MirrorConfig {
         for ($j = $i + 1; $j -lt $privs.Count; $j++) {
             $ka = & $localKey $privs[$i].Path; $kb = & $localKey $privs[$j].Path
             if ($ka -eq $kb) { $errors.Add("Duplicate private path '$($privs[$j].Path)'.") }
-            elseif (& $overlaps $ka $kb) {
-                $errors.Add("Private paths '$($privs[$i].Path)' and '$($privs[$j].Path)' are nested; list only the outer one.")
-            }
         }
     }
 
@@ -278,18 +297,15 @@ function Test-MirrorConfig {
         }
     }
 
-    # A pair must not be (or sit inside) a private path. A private path nested under a pair is fine.
+    # A folder is in one list only: a pair at a private path's own path is a duplicate (keep it in PrivatePaths).
+    # A pair inside a private path (or the other way round) is fine: the tree nests both kinds.
     foreach ($pair in $pairs) {
         if ([string]::IsNullOrWhiteSpace([string]$pair.Local)) { continue }
         $pl = & $localKey $pair.Local
         foreach ($priv in $privs) {
             if ([string]::IsNullOrWhiteSpace([string]$priv.Path)) { continue }
-            $vl = & $localKey $priv.Path
-            if ($pl -eq $vl) {
+            if ($pl -eq (& $localKey $priv.Path)) {
                 $errors.Add("Pair '$($pair.Name)' local '$($pair.Local)' is itself a private path: delete this folder's line from Pairs (keep it in PrivatePaths).")
-            }
-            elseif ($pl.StartsWith($vl)) {
-                $errors.Add("Pair '$($pair.Name)' local '$($pair.Local)' is inside private path '$($priv.Path)'; it would sync private data unencrypted.")
             }
         }
     }
