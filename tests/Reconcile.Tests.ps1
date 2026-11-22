@@ -1030,13 +1030,19 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
             PrivatePaths = @()
         }
         $script:TreeCryptCache = $null
+        $script:CryptCodes = $false
         $script:log = 'C:\logs\run.log'
         Set-Remote @()
         Mock Invoke-RcloneOutput {
             $a = @($Arguments)
             $script:Calls.Add($a)
             if ($a[0] -eq 'cryptdecode' -and $a[1] -eq '--reverse') {
-                $out = @(foreach ($s in $a[3..($a.Count - 1)]) { "$s `t enc-$s" })
+                # Case-sensitive fake crypt; with $script:CryptCodes the name is its code points, so names differing
+                # only in case also differ on the case-insensitive fake store (as real encrypted names do).
+                $out = @(foreach ($s in $a[3..($a.Count - 1)]) {
+                        if ($script:CryptCodes) { "$s `t enc-" + ((@($s.ToCharArray()) | ForEach-Object { [int]$_ }) -join '.') }
+                        else { "$s `t enc-$s" }
+                    })
                 return [pscustomobject]@{ ExitCode = 0; Output = $out }
             }
             $li = [array]::IndexOf($a, '--log-file')
@@ -1047,13 +1053,16 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
             }
             if ($a[0] -eq 'moveto') {
                 $f = $a[1]; $t = $a[2]
-                if (& $script:FailMove $f $t) { return [pscustomobject]@{ ExitCode = 1; Output = @() } }
+                # FailMove: $true = fails; 'moved' = moves but reports a failure.
+                $fr = & $script:FailMove $f $t
+                if ($fr -is [bool] -and $fr) { return [pscustomobject]@{ ExitCode = 1; Output = @() } }
                 foreach ($d in @($script:Dirs)) {
                     if ($d.Equals($f, [StringComparison]::OrdinalIgnoreCase)) { [void]$script:Dirs.Remove($d); [void]$script:Dirs.Add($t) }
                     elseif ($d.StartsWith($f + '/', [StringComparison]::OrdinalIgnoreCase)) {
                         [void]$script:Dirs.Remove($d); [void]$script:Dirs.Add($t + $d.Substring($f.Length))
                     }
                 }
+                if ($fr -is [string] -and $fr -eq 'moved') { return [pscustomobject]@{ ExitCode = 1; Output = @() } }
                 return [pscustomobject]@{ ExitCode = 0; Output = @() }
             }
             throw ('unexpected rclone call: ' + ($a -join ' '))
@@ -1270,6 +1279,11 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
         $r.Failed[0].Kind | Should -Be 'move-failed'
         @($r.Deferred | ForEach-Object { $_.Id }) | Should -Be @('IA')
         $r.Deferred[0].FromPath | Should -Be 'Q:\P\a'
+        # The destination is checked free before the move back.
+        $n = [int]$script:Calls.Count
+        $prev = @($script:Calls[$n - 2])
+        ($prev[0] + ' ' + $prev[1]) | Should -Be 'lsf pikpak:PC-Mirror/Q/P/a'
+        @($script:Calls[$n - 1])[0] | Should -Be 'moveto'
         $ix['IA'].Path | Should -Be 'Q:\P\a'
         $ix['IB'].Path | Should -Be 'Q:\P\b'
         Has 'pikpak:PC-Mirror/Q/P/a' | Should -BeTrue
@@ -1282,6 +1296,110 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
         $plan = @{ Moves = @((M 'IB' 'Q:\P\b' '00' 'Q:\P\a' '00'), (M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00')); Unknown = @() }
         $null = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
         $plan.Moves[1].FromPath | Should -Be 'Q:\P\a'
+    }
+
+    It 'an encrypted case-only rename of a folder on disk is moved from its old spelling and the entry survives' {
+        $script:CryptCodes = $true
+        $root = Join-Path $TestDrive ('cs' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path (Join-Path $root 'ABC') -Force | Out-Null
+        $script:cfg.Pairs = @(@{ Name = 'R'; Local = $root; Remote = 'R'; Priority = 1 })
+        $zero = '0' * (@($root.Split('\') | Where-Object { $_ }).Count - 1)
+        $base = ConvertTo-RawPlace -Config $script:cfg -Path $root -Flags $zero
+        $encOld = 'enc-97.98.99'; $encNew = 'enc-65.66.67'
+        Set-Remote @(($base + '/' + $encOld))
+        $ix = Idx @{ 'I1' = (E ($root + '\abc') ($zero + '1')) }
+        $plan = @{ Moves = @((M 'I1' ($root + '\abc') ($zero + '1') ($root + '\ABC') ($zero + '1') $true)); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Dropped).Count | Should -Be 0
+        @($r.Failed).Count | Should -Be 0
+        @($r.Moved).Count | Should -Be 1
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 2
+        $m[0][1] | Should -BeExactly ($base + '/' + $encOld)
+        $m[1][2] | Should -BeExactly ($base + '/' + $encNew)
+        Has ($base + '/' + $encNew) | Should -BeTrue
+        $script:Dirs.Count | Should -Be 1
+        $ix.ContainsKey('I1') | Should -BeTrue
+        $ix['I1'].Path | Should -BeExactly ($root + '\ABC')
+    }
+
+    It 'ConvertTo-RawPlace -AsGiven keeps the given spelling of a folder spelled differently on disk' {
+        $root = Join-Path $TestDrive ('ag' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+        New-Item -ItemType Directory -Path (Join-Path $root 'ABC') -Force | Out-Null
+        $script:cfg.Pairs = @(@{ Name = 'R'; Local = $root; Remote = 'R'; Priority = 1 })
+        $zero = '0' * (@($root.Split('\') | Where-Object { $_ }).Count)
+        (ConvertTo-RawPlace -Config $script:cfg -Path ($root + '\abc') -Flags $zero) | Should -MatchExactly '/ABC$'
+        (ConvertTo-RawPlace -Config $script:cfg -Path ($root + '\abc') -Flags $zero -AsGiven) | Should -MatchExactly '/abc$'
+    }
+
+    It 'a target that only matches a later move From case-insensitively is a mismatch and nothing is parked' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b')
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00') }
+        $plan = @{ Moves = @((M 'IA' 'Q:\P\a' '00' 'Q:\P\B' '00'), (M 'IB' 'Q:\P\b' '00' 'Q:\P\z' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Failed).Count | Should -Be 1
+        $r.Failed[0].Kind | Should -Be 'folder-identity-mismatch'
+        @($r.Deferred | ForEach-Object { $_.Id }) | Should -Be @('IB')
+        $r.Deferred[0].FromPath | Should -Be 'Q:\P\b'
+        @(Get-Calls 'moveto').Count | Should -Be 0
+        Has 'pikpak:PC-Mirror/Q/P/a' | Should -BeTrue
+        Has 'pikpak:PC-Mirror/Q/P/b' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 2
+        $ix['IA'].Path | Should -Be 'Q:\P\a'
+        $ix['IB'].Path | Should -Be 'Q:\P\b'
+    }
+
+    It 'a parked folder whose place got taken stays parked and the index points at it' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/a', 'pikpak:PC-Mirror/Q/P/b')
+        # b -> a reports a failure although PikPak did move it: a is taken again.
+        $script:FailMove = { param($f, $t) if ($f -like '*/P/b') { 'moved' } else { $false } }
+        $ix = Idx @{ 'IA' = (E 'Q:\P\a' '00'); 'IB' = (E 'Q:\P\b' '00') }
+        $plan = @{ Moves = @((M 'IB' 'Q:\P\b' '00' 'Q:\P\a' '00'), (M 'IA' 'Q:\P\a' '00' 'Q:\P\b' '00')); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        @(Get-Calls 'moveto').Count | Should -Be 2
+        $ix['IA'].Path | Should -Match '^Q:\\P\\a\.pikpak-move-[0-9a-f]{8}$'
+        $r.Deferred[0].FromPath | Should -Be $ix['IA'].Path
+        Has ('pikpak:PC-Mirror/Q/P/' + $ix['IA'].Path.Substring(5)) | Should -BeTrue
+    }
+
+    It 'a case-only rename whose second step fails is moved back to its free old place' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/abc')
+        $script:FailMove = { param($f, $t) $f -like '*.pikpak-move-*' -and $t -clike '*/ABC' }
+        $ix = Idx @{ 'I1' = (E 'Q:\P\abc' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\abc' '00' 'Q:\P\ABC' '00' $true)); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        $m = @(Get-Calls 'moveto')
+        $m.Count | Should -Be 3
+        $m[2][2] | Should -BeExactly 'pikpak:PC-Mirror/Q/P/abc'
+        Has 'pikpak:PC-Mirror/Q/P/abc' | Should -BeTrue
+        $script:Dirs.Count | Should -Be 1
+        $ix['I1'].Path | Should -BeExactly 'Q:\P\abc'
+    }
+
+    It 'a case-only rename is left at its temporary place when its old place got taken' {
+        Set-Remote @('pikpak:PC-Mirror/Q/P/abc')
+        # The second step fails, and meanwhile another folder appeared at the old place.
+        $script:FailMove = {
+            param($f, $t)
+            if ($f -like '*.pikpak-move-*') { [void]$script:Dirs.Add('pikpak:PC-Mirror/Q/P/abc'); return $true }
+            $false
+        }
+        $ix = Idx @{ 'I1' = (E 'Q:\P\abc' '00') }
+        $plan = @{ Moves = @((M 'I1' 'Q:\P\abc' '00' 'Q:\P\ABC' '00' $true)); Unknown = @() }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        $r.Failed[0].Kind | Should -Be 'move-failed'
+        @(Get-Calls 'moveto').Count | Should -Be 2
+        $ix['I1'].Path | Should -MatchExactly '^Q:\\P\\ABC\.pikpak-move-[0-9a-f]{8}$'
+        Has ('pikpak:PC-Mirror/Q/P/' + $ix['I1'].Path.Substring(5)) | Should -BeTrue
+    }
+
+    It 'a Dropped move is logged' {
+        Set-Remote @()
+        $ix = Idx @{ 'I1' = (E 'Q:\P\a' '00') }
+        $null = Invoke-ReconcileMoves -Config $script:cfg -Plan @{ Moves = @((M 'I1' 'Q:\P\a' '00' 'Q:\P\x' '00')); Unknown = @() } -Index $ix -LogFile $script:log
+        Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Message -like '*Q:\P\a*dropped*' }
     }
 
     It 'an empty plan makes no rclone call' {

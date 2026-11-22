@@ -353,12 +353,21 @@ function ConvertTo-RawPlace {
     # throw propagates). Segments are spelled the way the sync's places are (Get-TreeSpelledSegments: the configured
     # entry's spelling, else the folder's on-disk spelling, else as given), because encrypted names are case-sensitive
     # and a mis-cased stored path must still give the name the sync created.
+    # -AsGiven: every segment is spelled exactly as -Path gives it (no configured/on-disk respelling), for places
+    # that are where a folder WAS (a move's From, a stored index path): the folder on disk now may be spelled
+    # differently (a case-only rename), but PikPak still holds the old spelling.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)][AllowEmptyString()][string]$Flags
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Flags,
+        [switch]$AsGiven
     )
-    $segs = @(Get-TreeSpelledSegments -Entries @(Get-TreeEntries -Config $Config) -Path $Path)
+    if ($AsGiven) {
+        $p = ConvertTo-MirrorPath $Path
+        if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
+        $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
+    }
+    else { $segs = @(Get-TreeSpelledSegments -Entries @(Get-TreeEntries -Config $Config) -Path $Path) }
     if ($Flags.Length -ne $segs.Count - 1) {
         throw ("flags '{0}' do not match the {1} folder segments of '{2}'" -f $Flags, ($segs.Count - 1), $Path)
     }
@@ -637,8 +646,15 @@ function Invoke-ReconcileMoves {
     #      A failure is 'move-failed' (any parked folder is moved back first).
     #   4. On success the index entries at FromPath or under it are rewritten to ToPath (and ToFlags).
     # The first Failed move stops the run: the moves after it are returned as Deferred (their From may be stale).
+    # From places (and the parked and temporary places derived from them) are spelled as given (ConvertTo-RawPlace
+    # -AsGiven): they name where a folder was, whatever its spelling on disk now; To places take the tree spelling.
+    # The target must be the occupant's raw place or lie under it (exact, checked before parking), else
+    # 'folder-identity-mismatch' and nothing is parked.
+    # A move back (of a parked folder, or of a case-only source) happens only when `lsf` finds its destination free
+    # (exit 3); otherwise the folder stays at its temporary place and the index points there.
     # A temporary place is the raw place of the PC path '<path>.pikpak-move-<hex>' with the same flags, so an index
-    # entry left there (a move back that failed) still names where the folder is.
+    # entry left there (a move back that failed or was not made) still names where the folder is. So a returned
+    # move's FromPath (Failed, Deferred) may be such a temporary path.
     # Returns @{ Moved = @(<move>); Failed = @(@{ Move; Kind; Message }); Dropped = @(<move>); Deferred = @(<move>) }.
     # The moves returned are copies; the plan given is not changed.
     param(
@@ -669,13 +685,14 @@ function Invoke-ReconcileMoves {
         $fail = $null
         $park = $null
         try {
-            $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags
+            $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags -AsGiven
             $to = ConvertTo-RawPlace -Config $Config -Path $m.ToPath -Flags $m.ToFlags
             $s = Invoke-RcloneOutput -Arguments (@('lsf', $from, '--max-depth', '1') + $logArgs)
             if ([int]$s.ExitCode -eq 3) {
                 Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $m.FromPath -ToFlags $m.FromFlags -Remove
                 if ($Index.ContainsKey($m.Id)) { $Index.Remove($m.Id) }
                 $dropped.Add($m)
+                try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} is no longer on PikPak ({1}); the move to {2} was dropped' -f $m.FromPath, $from, $m.ToPath) } catch { }
                 continue
             }
             if ([int]$s.ExitCode -ne 0) { throw ('rclone lsf exit code {0} for {1}' -f $s.ExitCode, $from) }
@@ -683,16 +700,23 @@ function Invoke-ReconcileMoves {
 
             if ($m.CaseOnly) {
                 $tempPath = $m.ToPath.TrimEnd('\') + '.pikpak-move-' + $hex
-                $temp = ConvertTo-RawPlace -Config $Config -Path $tempPath -Flags $m.ToFlags
+                $temp = ConvertTo-RawPlace -Config $Config -Path $tempPath -Flags $m.ToFlags -AsGiven
                 $r = Invoke-RcloneOutput -Arguments (@('moveto', $from, $temp) + $logArgs)
                 if ([int]$r.ExitCode -ne 0) { throw ('rclone moveto exit code {0}' -f $r.ExitCode) }
                 $t = Invoke-RcloneOutput -Arguments (@('lsf', $to, '--max-depth', '1') + $logArgs)
                 $r2 = $null
                 if ([int]$t.ExitCode -eq 3) { $r2 = Invoke-RcloneOutput -Arguments (@('moveto', $temp, $to) + $logArgs) }
                 if ($null -eq $r2 -or [int]$r2.ExitCode -ne 0) {
-                    # Send the source back; when that fails too, the index follows it to the temporary place.
-                    $b = Invoke-RcloneOutput -Arguments (@('moveto', $temp, $from) + $logArgs)
-                    if ([int]$b.ExitCode -ne 0) {
+                    # Send the source back, only onto a free place; otherwise (or when that fails) the index follows
+                    # it to the temporary place.
+                    $back = $false
+                    $f = Invoke-RcloneOutput -Arguments (@('lsf', $from, '--max-depth', '1') + $logArgs)
+                    if ([int]$f.ExitCode -eq 3) {
+                        $b = Invoke-RcloneOutput -Arguments (@('moveto', $temp, $from) + $logArgs)
+                        $back = ([int]$b.ExitCode -eq 0)
+                    }
+                    if (-not $back) {
+                        try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} stays at {1}' -f $m.FromPath, $tempPath) } catch { }
                         Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $tempPath -ToFlags $m.ToFlags
                     }
                     if ([int]$t.ExitCode -eq 0) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
@@ -716,8 +740,16 @@ function Invoke-ReconcileMoves {
                     if ($null -eq $occ) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
                     else {
                         $park = @{ Path = $occ.FromPath; Flags = $occ.FromFlags; TempPath = ($occ.FromPath.TrimEnd('\') + '.pikpak-move-' + $hex) }
-                        $park.Raw = ConvertTo-RawPlace -Config $Config -Path $park.Path -Flags $park.Flags
-                        $park.TempRaw = ConvertTo-RawPlace -Config $Config -Path $park.TempPath -Flags $park.Flags
+                        $park.Raw = ConvertTo-RawPlace -Config $Config -Path $park.Path -Flags $park.Flags -AsGiven
+                        $park.TempRaw = ConvertTo-RawPlace -Config $Config -Path $park.TempPath -Flags $park.Flags -AsGiven
+                        # The target must really be that place or lie under it (raw names, exact), or parking it
+                        # would not clear the target.
+                        if (-not ($to -ceq $park.Raw -or $to.StartsWith($park.Raw + '/', [StringComparison]::Ordinal))) {
+                            $park = $null
+                            $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) }
+                        }
+                    }
+                    if ($null -ne $park) {
                         $r = Invoke-RcloneOutput -Arguments (@('moveto', $park.Raw, $park.TempRaw) + $logArgs)
                         if ([int]$r.ExitCode -ne 0) { $park = $null; throw ('rclone moveto exit code {0}' -f $r.ExitCode) }
                         # The parked folder's index entries and the From of the moves still to run follow it.
@@ -726,7 +758,7 @@ function Invoke-ReconcileMoves {
                             $n = Move-ReconcilePlace -Path $moves[$j].FromPath -Flags $moves[$j].FromFlags -FromPath $park.Path -FromFlags $park.Flags -ToPath $park.TempPath -ToFlags $park.Flags
                             if ($null -ne $n) { $moves[$j].FromPath = $n.Path; $moves[$j].FromFlags = $n.Flags }
                         }
-                        $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags
+                        $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags -AsGiven
                     }
                 }
                 elseif ([int]$t.ExitCode -ne 3) { throw ('rclone lsf exit code {0} for {1}' -f $t.ExitCode, $to) }
@@ -750,7 +782,11 @@ function Invoke-ReconcileMoves {
         # Failed: move a parked folder back (and its entries and the later Froms with it), then stop.
         if ($null -ne $park) {
             $b = $null
-            try { $b = Invoke-RcloneOutput -Arguments (@('moveto', $park.TempRaw, $park.Raw) + $logArgs) } catch { $b = $null }
+            try {
+                $f = Invoke-RcloneOutput -Arguments (@('lsf', $park.Raw, '--max-depth', '1') + $logArgs)
+                if ([int]$f.ExitCode -eq 3) { $b = Invoke-RcloneOutput -Arguments (@('moveto', $park.TempRaw, $park.Raw) + $logArgs) }
+            }
+            catch { $b = $null }
             if ($null -ne $b -and [int]$b.ExitCode -eq 0) {
                 Move-ReconcileIndexPlaces -Index $Index -FromPath $park.TempPath -FromFlags $park.Flags -ToPath $park.Path -ToFlags $park.Flags
                 for ($j = $k; $j -lt $moves.Count; $j++) {
