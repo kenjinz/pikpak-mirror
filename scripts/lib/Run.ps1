@@ -28,52 +28,118 @@ function New-RunLogFile {
 function New-SyncFolder {
     # One folder that a run syncs both ways with bisync: a synced folder (a Pairs entry, plain remote) or an
     # encrypted folder (a PrivatePaths entry, crypt remote). Keys: Kind ('pair'|'private'), Name, Local,
-    # RemotePath, StateKey (key in State.Pairs, notification keys, -Resync), HoldLocal (folder under
-    # <LocalHolding>\<day>), HoldRemote (remote holding root), Priority, Remote (pair's relative remote; $null
-    # for an encrypted folder), Id (the folder ID; $null when the entry has none), Paused ([bool]). An encrypted
+    # RemotePath (Get-RemotePlace; $null when its encrypted names could not be had, CryptError then says why),
+    # StateKey (key in State.Pairs, notification keys, -Resync), HoldLocal (folder under <LocalHolding>\<day>),
+    # HoldRemote (remote holding root; $null for an encrypted folder: it has no PikPak holding), Priority,
+    # Remote (a pair's plain place, Get-PlainPlace of its Local; $null for an encrypted folder), Id (the folder
+    # ID; $null when the entry has none), Paused / Stopped ([bool], effective: its own or an enclosing entry's),
+    # Depth (number of enclosing entries), TopPriority (Priority of the top-most enclosing entry, itself when
+    # top-level; 0 for an encrypted one), CryptError ($null or a crypt-names-failed message). An encrypted
     # folder's state key and holding folder carry a 'private' prefix, so a synced folder and an encrypted folder
     # of the same Name never share anything.
+    # Takes a Get-TreeEntries item (-TreeEntry), or a config entry (-Pair / -Private) whose tree entry is looked
+    # up in -Config (or placed into it when the config does not hold that entry).
+    # -Entries / -Names / -NamesError: prefetched tree entries and encrypted names (see Get-RemotePlace).
     [CmdletBinding(DefaultParameterSetName = 'Pair')]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory, ParameterSetName = 'Pair')][hashtable]$Pair,
-        [Parameter(Mandatory, ParameterSetName = 'Private')][hashtable]$Private
+        [Parameter(Mandatory, ParameterSetName = 'Private')][hashtable]$Private,
+        [Parameter(Mandatory, ParameterSetName = 'Tree')][hashtable]$TreeEntry,
+        [object[]]$Entries,
+        [hashtable]$Names,
+        [string]$NamesError
     )
-    $entry = $Pair
-    if ($PSCmdlet.ParameterSetName -eq 'Private') { $entry = $Private }
-    $id = [string]$entry['Id']
-    if ([string]::IsNullOrWhiteSpace($id)) { $id = $null }
-    $paused = [bool]$entry['Paused']
-    if ($PSCmdlet.ParameterSetName -eq 'Private') {
-        $name = [string]$Private.Name
-        return @{
-            Kind = 'private'; Name = $name; Local = [string]$Private.Path
-            RemotePath = (Join-RemotePath $Config['PrivateRemote'] @($name))
-            StateKey = 'private:' + $name
-            HoldLocal = '_private\' + $name
-            HoldRemote = (Join-RemotePath $Config['PrivateRemote'] @('_holding'))
-            Priority = 0; Remote = $null; Id = $id; Paused = $paused
+    if ($PSCmdlet.ParameterSetName -ne 'Tree') {
+        $entry = $Pair; $list = 'Pairs'
+        if ($PSCmdlet.ParameterSetName -eq 'Private') { $entry = $Private; $list = 'PrivatePaths' }
+        $Entries = @(Get-TreeEntries -Config $Config)
+        $TreeEntry = @($Entries | Where-Object { [object]::ReferenceEquals($_.Entry, $entry) }) | Select-Object -First 1
+        if ($null -eq $TreeEntry) {
+            $c = @{} + $Config
+            $c[$list] = @(@($Config[$list]) | Where-Object { $_ }) + @($entry)
+            $Entries = @(Get-TreeEntries -Config $c)
+            $TreeEntry = @($Entries | Where-Object { [object]::ReferenceEquals($_.Entry, $entry) }) | Select-Object -First 1
+            if ($null -eq $TreeEntry) { throw 'the folder has no local path' }
         }
     }
-    @{
-        Kind = 'pair'; Name = [string]$Pair.Name; Local = [string]$Pair.Local
-        RemotePath = (Join-RemotePath $Config['Remote'] @($Config['MirrorRoot'], $Pair.Remote))
-        StateKey = [string]$Pair.Name
-        HoldLocal = [string]$Pair.Name
-        HoldRemote = (Join-RemotePath $Config['Remote'] @($Config['HoldingRoot']))
-        Priority = [int]$Pair.Priority; Remote = [string]$Pair.Remote; Id = $id; Paused = $paused
+    elseif (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+
+    $e = $TreeEntry.Entry
+    $id = [string]$e['Id']
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = $null }
+    $depth = 0
+    $top = $TreeEntry
+    while ($null -ne $top.Parent) { $top = $top.Parent; $depth++ }
+    $topPriority = 0
+    if ($top.Kind -eq 'pair') { $topPriority = [int]$top.Entry['Priority'] }
+
+    $place = $null; $cryptError = $null
+    $placeArgs = @{ Config = $Config; TreeEntry = $TreeEntry; Entries = $Entries }
+    if ($PSBoundParameters.ContainsKey('Names')) { $placeArgs.Names = $Names; $placeArgs.NamesError = $NamesError }
+    try { $place = Get-RemotePlace @placeArgs }
+    catch {
+        if (-not $_.Exception.Message.StartsWith('crypt-names-failed')) { throw }
+        $cryptError = $_.Exception.Message
     }
+
+    $f = @{
+        Kind = $TreeEntry.Kind; Name = [string]$e['Name']; RemotePath = $place; Id = $id
+        Paused = [bool]$TreeEntry.Paused; Stopped = [bool]$TreeEntry.Stopped
+        Depth = $depth; TopPriority = $topPriority; CryptError = $cryptError
+    }
+    if ($TreeEntry.Kind -eq 'private') {
+        $f.Local = [string]$e['Path']
+        $f.StateKey = 'private:' + $f.Name
+        $f.HoldLocal = '_private\' + $f.Name
+        $f.HoldRemote = $null
+        $f.Priority = 0
+        $f.Remote = $null
+        return $f
+    }
+    $f.Local = [string]$e['Local']
+    $f.StateKey = $f.Name
+    $f.HoldLocal = $f.Name
+    $f.HoldRemote = (Join-RemotePath $Config['Remote'] @($Config['HoldingRoot']))
+    $f.Priority = [int]$e['Priority']
+    $f.Remote = Get-PlainPlace -Path $TreeEntry.Local
+    $f
+}
+
+function Get-SyncFolderItems {
+    # Internal (Get-SyncFolders, Get-SyncRegions): @{ Items = @(@{ Tree; Folder }) in Get-SyncFolders order;
+    # Batch = Get-EncryptedNameBatch result }. Every encrypted name the places need, plus -ExtraNames, is
+    # fetched in a single batch.
+    param([Parameter(Mandatory)][hashtable]$Config, [object[]]$Entries, [string[]]$ExtraNames = @())
+    if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+    $need = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $Entries) { foreach ($n in @(Get-RemotePlaceNames -TreeEntry $t -Entries $Entries)) { $need.Add($n) } }
+    foreach ($n in @($ExtraNames)) { if ($null -ne $n) { $need.Add($n) } }
+    $batch = Get-EncryptedNameBatch -Config $Config -Names $need.ToArray()
+
+    $rows = New-Object System.Collections.Generic.List[hashtable]
+    $i = 0
+    foreach ($t in $Entries) {
+        $f = New-SyncFolder -Config $Config -TreeEntry $t -Entries $Entries -Names $batch.Names -NamesError ([string]$batch.Error)
+        $top = $t
+        while ($null -ne $top.Parent) { $top = $top.Parent }
+        $rows.Add(@{ Tree = $t; Folder = $f; TopName = [string]$top.Entry['Name']; TopKey = $top.Key; Index = $i })
+        $i++
+    }
+    $sorted = @($rows.ToArray() | Sort-Object -Property @{ Expression = { $_.Folder.TopPriority } },
+        @{ Expression = { $_.TopName } }, @{ Expression = { $_.TopKey } }, @{ Expression = { $_.Folder.Depth } },
+        @{ Expression = { $_.Folder.Name } }, @{ Expression = { $_.Index } })
+    @{ Items = $sorted; Batch = $batch }
 }
 
 function Get-SyncFolders {
-    # Every folder a run syncs: encrypted folders first (config order), then pairs by Priority, then Name.
-    # Emitted unrolled; callers wrap in @().
+    # Every configured folder (one per config entry, stopped ones included), as New-SyncFolder items: by
+    # TopPriority (top-level encrypted folders 0, else the top-level synced folder's Priority), then the top-level
+    # folder's Name, then Depth (a folder before the ones inside it). Never throws over encrypted names: such an
+    # item has RemotePath $null and CryptError. Emitted unrolled; callers wrap in @().
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
-    foreach ($entry in @($Config['PrivatePaths']) | Where-Object { $_ }) { New-SyncFolder -Config $Config -Private $entry }
-    $pairs = @(@($Config['Pairs']) | Where-Object { $_ } |
-        Sort-Object -Property @{ Expression = { [int]$_.Priority } }, @{ Expression = { [string]$_.Name } })
-    foreach ($p in $pairs) { New-SyncFolder -Config $Config -Pair $p }
+    foreach ($row in (Get-SyncFolderItems -Config $Config).Items) { $row.Folder }
 }
 
 function Get-FolderFilterPath {

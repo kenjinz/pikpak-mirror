@@ -65,6 +65,18 @@ BeforeAll {
         if ($i -ge 0) { $A[$i + 1] }
     }
 
+    function Get-PairPlace {
+        # A synced folder's PikPak place: it follows the folder's path (Get-PlainPlace), whatever the config's Remote says.
+        param([string]$Local)
+        'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $Local)
+    }
+
+    function Get-PrivPlace {
+        # An encrypted folder's place (its parent plain): the crypt remote rooted at the parent's PikPak folder.
+        param([string]$Local)
+        "private,remote='pikpak:PC-Mirror/" + (Get-PlainPlace -Path (Split-Path -Path $Local -Parent)) + "':" + (Split-Path -Path $Local -Leaf)
+    }
+
     function Get-Bisyncs { @($script:calls | Where-Object { $_[0] -eq 'bisync' }) }
     function Get-Purges { @($script:calls | Where-Object { $_[0] -eq 'purge' }) }
 }
@@ -127,7 +139,7 @@ Describe 'Get-FolderConversionPlan' {
         @($p.NewConfig.PrivatePaths).Count | Should -Be 1
         $p.NewConfig.PrivatePaths[0].Path | Should -Be $docs
         $p.NewConfig.PrivatePaths[0].Name | Should -BeExactly 'Docs'
-        $p.OldRemote | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
+        $p.OldRemote | Should -BeExactly (Get-PairPlace $docs)
         $p.NewKind | Should -Be 'private'
         $p.NewName | Should -BeExactly 'Docs'
         $p.NewStateKey | Should -BeExactly 'private:Docs'
@@ -152,7 +164,7 @@ Describe 'Get-FolderConversionPlan' {
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Music'; Dir = 'Music'; Remote = 'D/Music' }) -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
         $docs = Join-Path $root 'watch\Docs'
         $p = Get-FolderConversionPlan -Config $raw -Path $docs -To 'plain'
-        $p.OldRemote | Should -BeExactly 'private:Docs'
+        $p.OldRemote | Should -BeExactly (Get-PrivPlace $docs)
         $p.From.Kind | Should -Be 'private'
         $p.From.StateKey | Should -BeExactly 'private:Docs'
         @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
@@ -176,7 +188,7 @@ Describe 'Get-FolderConversionPlan' {
         @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
         $p.NewKind | Should -Be 'pair'
         $p.NewStateKey | Should -BeExactly 'Docs'
-        $p.OldRemote | Should -BeExactly 'private:Secret'
+        $p.OldRemote | Should -BeExactly (Get-PrivPlace (Join-Path $root 'watch\Docs\Secret'))
     }
 
     It 'carries Id and Paused to the new entry' {
@@ -237,9 +249,9 @@ Describe 'Get-FolderConversionPlan' {
             $msg | Should -Not -BeNullOrEmpty -Because "case $($c.P) $($c.To)"
             $msg | Should -MatchExactly '^[A-Z]' -Because $msg
         }
-        $raw2 = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = '//' })
+        $raw2 = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
         $msg = $null
-        try { $null = Get-FolderConversionPlan -Config $raw2 -Path (Join-Path $root 'watch\Docs') -To 'encrypted' -DeleteOldCopy } catch { $msg = $_.Exception.Message }
+        try { $null = Get-FolderConversionPlan -Config $raw2 -Path (Join-Path $root 'watch\Docs') -To 'plain' -DeleteOldCopy } catch { $msg = $_.Exception.Message }
         $msg | Should -MatchExactly '^[A-Z]'
     }
 
@@ -249,31 +261,28 @@ Describe 'Get-FolderConversionPlan' {
         { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted' } | Should -Throw '*contains the encrypted folder*'
     }
 
-    It 'builds the old copy from the pair''s own Remote (unusual remotes)' {
+    It 'builds the old copy from the folder''s path, whatever its Remote says' {
         $root = New-TestRoot
-        $cases = @(
-            @{ Remote = 'D'; Expected = 'pikpak:PC-Mirror/D' }
-            @{ Remote = 'C-Users/Documents'; Expected = 'pikpak:PC-Mirror/C-Users/Documents' }
-            @{ Remote = 'H/New folder/My Docs.2024'; Expected = 'pikpak:PC-Mirror/H/New folder/My Docs.2024' }
-            @{ Remote = '/D/Docs/'; Expected = 'pikpak:PC-Mirror/D/Docs' }
-        )
-        foreach ($c in $cases) {
-            $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = $c.Remote })
-            (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote | Should -BeExactly $c.Expected -Because $c.Remote
+        foreach ($r in @('D', 'C-Users/Documents', 'H/New folder/My Docs.2024', '/D/Docs/')) {
+            $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = $r })
+            (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote |
+                Should -BeExactly (Get-PairPlace (Join-Path $root 'watch\Docs')) -Because $r
         }
     }
 
     It 'refuses to plan a purge of a root' {
         $root = New-TestRoot
+        # (a pair's place now follows its path, so odd Remote values are checked on the target itself)
+        $cfg0 = New-RawConfig -Root $root
         foreach ($r in @('', '/', ' ', '//', '../x', 'D/../..')) {
-            $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-            $raw.Pairs[0].Remote = $r
-            { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted' -DeleteOldCopy } | Should -Throw '*cannot be deleted safely*' -Because "Remote '$r'"
+            $odd = @{ Kind = 'pair'; Name = 'Docs'; Remote = $r; RemotePath = (Join-RemotePath 'pikpak' @('PC-Mirror', $r)) }
+            { Assert-ConversionPurgeTarget -Config $cfg0 -Folder $odd } | Should -Throw -Because "Remote '$r'"
         }
-        # renamed roots are followed: MirrorRoot 'Mirror2' gives pikpak:Mirror2/D
+        # renamed roots are followed: MirrorRoot 'Mirror2' gives pikpak:Mirror2/<the folder's path>
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D' })
         $raw.MirrorRoot = 'Mirror2'
-        (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote | Should -BeExactly 'pikpak:Mirror2/D'
+        (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote |
+            Should -BeExactly ('pikpak:Mirror2/' + (Get-PlainPlace -Path (Join-Path $root 'watch\Docs')))
 
         $cfg = New-RawConfig -Root $root
         $pair = @{ Kind = 'pair'; Name = 'X'; Remote = 'D' }
@@ -294,13 +303,11 @@ Describe 'Get-FolderConversionPlan' {
 
     It 'does not let an odd old-copy path block a change that keeps the old copy' {
         $root = New-TestRoot
-        foreach ($r in @('D/ Docs', 'D/Docs ', ' D/Docs')) {
-            $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-            $raw.Pairs[0].Remote = $r
-            $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted'
-            $p.PurgeRefusal | Should -Not -BeNullOrEmpty -Because "Remote '$r'"
-            $p.NewKind | Should -Be 'private'
-        }
+        # an encrypted folder's old copy (its crypt place) is not deleted by a change until Part 4
+        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Vault'; Dir = 'Vault' })
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Vault') -To 'plain'
+        $p.PurgeRefusal | Should -Not -BeNullOrEmpty
+        $p.NewKind | Should -Be 'pair'
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
         (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').PurgeRefusal | Should -BeNullOrEmpty
     }
@@ -424,6 +431,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         Test-Path -LiteralPath $oldFilter | Should -BeTrue
         $work = Join-Path $cfg.StateDir 'bisync'
         New-Item -ItemType Directory -Path $work -Force | Out-Null
+        # derived places make real session names longer than a Windows file name can be under TestDrive
+        Mock Get-BisyncSessionName { 'L' + (Get-TextHash -Lines @($Local)).Substring(0, 12) + '..R' + (Get-TextHash -Lines @($RemotePath)).Substring(0, 12) }
         $docsFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'Docs' })[0]
         $musicFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'Music' })[0]
         $docsSession = Get-BisyncSessionName -Local $docsFolder.Local -RemotePath $docsFolder.RemotePath
@@ -440,14 +449,14 @@ Describe 'Invoke-MirrorFolderConversion' {
         $c = $script:calls.ToArray()
         $c.Count | Should -Be 4
         $c[0][0] | Should -Be 'bisync'
-        $c[0][2] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
+        $c[0][2] | Should -BeExactly (Get-PairPlace $script:docs)
         $c[0] | Should -Not -Contain '--resync'
         $c[1][0] | Should -Be 'purge'
-        $c[1][1] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
+        $c[1][1] | Should -BeExactly (Get-PairPlace $script:docs)
         $c[2][0] | Should -Be 'copyto'
-        $c[2][2] | Should -BeExactly 'private:Docs/RCLONE_TEST'
+        $c[2][2] | Should -BeExactly ((Get-PrivPlace $script:docs) + '/RCLONE_TEST')
         $c[3][0] | Should -Be 'bisync'
-        $c[3][2] | Should -BeExactly 'private:Docs'
+        $c[3][2] | Should -BeExactly (Get-PrivPlace $script:docs)
         $c[3] | Should -Contain '--resync'
         $new = Get-MirrorConfig -Path $path
         @($new.Pairs | ForEach-Object { $_.Name }) | Should -Be @('Music')
@@ -471,11 +480,11 @@ Describe 'Invoke-MirrorFolderConversion' {
         @($script:toasts).Count | Should -Be 1
         $script:toasts[0] | Should -BeExactly $r.Message
         $r.Message | Should -Match 'Docs is now an encrypted folder'
-        $r.Message | Should -Match ([regex]::Escape('PikPak/PC-Mirror/D/Docs'))
+        $r.Message | Should -Match ([regex]::Escape('PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs)))
         $r.Message | Should -Not -Match ([regex]::Escape('pikpak:'))
         $log = [IO.File]::ReadAllText((Join-Path $cfg.StateDir ('logs\' + (Get-Date).ToString('yyyy-MM-dd') + '.log')))
         $log | Should -Match 'purge'
-        $log | Should -Match ([regex]::Escape('pikpak:PC-Mirror/D/Docs'))
+        $log | Should -Match ([regex]::Escape((Get-PairPlace $script:docs)))
     }
 
     It 'keeps the old copy when not asked to delete it' {
@@ -485,7 +494,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeFalse
         @(Get-Purges).Count | Should -Be 0
-        $r.Message | Should -Match ([regex]::Escape('The old copy is still in PikPak at PikPak/PC-Mirror/D/Docs.'))
+        $r.Message | Should -Match ([regex]::Escape('The old copy is still in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + '.'))
         $r.Message | Should -Not -Match ([regex]::Escape('pikpak:'))
         (Get-MirrorState -StateDir $raw.StateDir).Pairs.ContainsKey('Docs') | Should -BeFalse
     }
@@ -499,26 +508,37 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.OldCopyDeleted | Should -BeFalse
         $r.Message | Should -Match 'could not be deleted'
         @((Get-MirrorConfig -Path $path).PrivatePaths).Count | Should -Be 1
-        @(Get-Bisyncs)[-1][2] | Should -BeExactly 'private:Docs'
+        @(Get-Bisyncs)[-1][2] | Should -BeExactly (Get-PrivPlace $script:docs)
     }
 
     It 'counts a missing old copy as nothing to delete' {
-        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
         $path = New-ConfigFile -Root $script:root -Raw $raw
         $script:responder = { param($a) if ($a[0] -eq 'purge') { @{ ExitCode = 3 } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeTrue
-        @(Get-Purges)[0][1] | Should -BeExactly 'private:Docs'
+        @(Get-Purges)[0][1] | Should -BeExactly (Get-PairPlace $script:docs)
         $r.Message | Should -Match 'no old copy'
-        $r.Message | Should -Match ([regex]::Escape('under PC-Private, with a scrambled name'))
-        $r.Message | Should -Not -Match 'private:Docs'
+        $r.Message | Should -Not -Match 'pikpak:'
+    }
+
+    It 'refuses to delete an encrypted folder''s old copy (its crypt place) and changes nothing' {
+        # Part 4 rebuilds deleting the old copy of an encrypted folder for the tree places.
+        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $path = New-ConfigFile -Root $script:root -Raw $raw
+        $before = [IO.File]::ReadAllBytes($path)
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -Match 'cannot be deleted safely'
+        $script:calls.Count | Should -Be 0
+        [IO.File]::ReadAllBytes($path) | Should -Be $before
     }
 
     It 'says the upload continues when the first sync in the new form hits the transfer limit' {
         $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
         $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Docs') { @{ ExitCode = 7; BudgetHit = $true } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 7; BudgetHit = $true } } }
         $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeTrue
         $r.Message | Should -Match 'continues at the next syncs'
@@ -530,15 +550,14 @@ Describe 'Invoke-MirrorFolderConversion' {
         $cfg = Get-MirrorConfig -Path $path
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
         $script:calls.Clear()
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path (Join-Path $script:docs 'Secret') -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path (Join-Path $script:docs 'Secret') -To 'plain' -Now $script:Now
         $r.Changed | Should -BeTrue
         $c = @($script:calls | Where-Object { $_[0] -ne 'copyto' })
-        $c[0][2] | Should -BeExactly 'private:Secret'
-        $c[1][0] | Should -Be 'purge'
-        $c[1][1] | Should -BeExactly 'private:Secret'
-        $c[2][0] | Should -Be 'bisync'
-        $c[2][2] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
-        $c[2] | Should -Contain '--resync'   # its filters lost the exclude of Secret
+        $c[0][2] | Should -BeExactly (Get-PrivPlace (Join-Path $script:docs 'Secret'))
+        $c[1][0] | Should -Be 'bisync'
+        $c[1][2] | Should -BeExactly (Get-PairPlace $script:docs)
+        $c[1] | Should -Contain '--resync'   # its filters lost the exclude of Secret
+        @(Get-Purges).Count | Should -Be 0
         $new = Get-MirrorConfig -Path $path
         @($new.Pairs).Count | Should -Be 1
         @($new.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
@@ -552,15 +571,14 @@ Describe 'Invoke-MirrorFolderConversion' {
         $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
         $path = New-ConfigFile -Root $script:root -Raw $raw
         $secret = Join-Path $script:docs 'Secret'
-        $null = Write-FolderMarker -Folder @{ Kind = 'private'; Name = 'Secret'; Local = $secret; RemotePath = 'private:Secret'; Id = (New-FolderId) } -Now $script:Now
+        $null = Write-FolderMarker -Folder @{ Kind = 'private'; Name = 'Secret'; Local = $secret; RemotePath = (Get-PrivPlace $secret); Id = (New-FolderId) } -Now $script:Now
         $marker = Join-Path $secret '.pikpak-encrypted.json'
-        $script:markerAtPurge = $null
-        $script:responder = { param($a) if ($a[0] -eq 'purge') { $script:markerAtPurge = [IO.File]::Exists($marker) } }
+        # Part 4: deleting the old copy of an encrypted folder (its crypt place) is refused for now, nothing is touched
         $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $secret -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeTrue
-        $script:markerAtPurge | Should -BeFalse
-        [IO.File]::Exists($marker) | Should -BeFalse
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -Match 'cannot be deleted safely'
+        @(Get-Purges).Count | Should -Be 0
+        [IO.File]::Exists($marker) | Should -BeTrue
     }
 
     It 'C1: when the encrypted ID file cannot be removed, the old copy is not purged and the message says so' {
@@ -568,12 +586,12 @@ Describe 'Invoke-MirrorFolderConversion' {
         $path = New-ConfigFile -Root $script:root -Raw $raw
         $secret = Join-Path $script:docs 'Secret'
         Mock Remove-FolderMarkerFile { throw 'access denied' }
+        # Part 4: deleting the old copy of an encrypted folder (its crypt place) is refused for now, before the ID file
         $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $secret -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -Match 'cannot be deleted safely'
         @(Get-Purges).Count | Should -Be 0
-        $r.Message | Should -Match ([regex]::Escape('.pikpak-encrypted.json'))
-        $r.Message | Should -Match 'access denied'
+        Should -Invoke Remove-FolderMarkerFile -Times 0
     }
 
     It 'C1: a standalone encrypted folder made normal keeps no encrypted ID file problem (the run rewrites it as synced)' {
@@ -597,6 +615,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         $privBefore = $s.Pairs['private:Docs']
         $privFilter = Join-Path $cfg.StateDir 'filters\private\Docs.txt'
         $privFilterBytes = [IO.File]::ReadAllBytes($privFilter)
+        # derived places make real session names longer than a Windows file name can be under TestDrive
+        Mock Get-BisyncSessionName { 'L' + (Get-TextHash -Lines @($Local)).Substring(0, 12) + '..R' + (Get-TextHash -Lines @($RemotePath)).Substring(0, 12) }
         $privFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'private:Docs' })[0]
         $privSession = Get-BisyncSessionName -Local $privFolder.Local -RemotePath $privFolder.RemotePath
         $work = Join-Path $cfg.StateDir 'bisync'
@@ -608,8 +628,9 @@ Describe 'Invoke-MirrorFolderConversion' {
 
         $r.Changed | Should -BeTrue
         @(Get-Purges).Count | Should -Be 1
-        @(Get-Purges)[0][1] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
-        @(Get-Bisyncs | ForEach-Object { $_[2] }) | Should -Be @('pikpak:PC-Mirror/D/Docs', 'private:Docs (2)')
+        @(Get-Purges)[0][1] | Should -BeExactly (Get-PairPlace $script:docs)
+        # the new encrypted folder 'Docs (2)' is the crypt place of its own folder (leaf = the folder's name)
+        @(Get-Bisyncs | ForEach-Object { $_[2] }) | Should -Be @((Get-PairPlace $script:docs), (Get-PrivPlace $script:docs))
         $new = Get-MirrorConfig -Path $path
         @($new.PrivatePaths | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('Docs', 'Docs (2)')
         $st = Get-MirrorState -StateDir $cfg.StateDir
@@ -631,13 +652,14 @@ Describe 'Invoke-MirrorFolderConversion' {
         # the new pair gets a fresh remote; keep the test on the same plain remote as before
         Mock New-MirrorPair { @{ Name = 'Docs'; Local = (ConvertTo-MirrorPath $Path); Remote = 'D/Docs'; Priority = 3 } }
         $script:calls.Clear()
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
+        # (back without deleting the encrypted old copy: deleting a crypt place waits for Part 4)
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -Now $script:Now
         $r.Changed | Should -BeTrue
         $b = @(Get-Bisyncs)
-        $b[0][2] | Should -BeExactly 'private:Docs'
+        $b[0][2] | Should -BeExactly (Get-PrivPlace $script:docs)
         $b[0] | Should -Not -Contain '--resync'
-        @(Get-Purges)[0][1] | Should -BeExactly 'private:Docs'
-        $b[-1][2] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
+        @(Get-Purges).Count | Should -Be 0
+        $b[-1][2] | Should -BeExactly (Get-PairPlace $script:docs)
         $b[-1] | Should -Contain '--resync'
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $st.Pairs.ContainsKey('private:Docs') | Should -BeFalse
@@ -664,7 +686,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $cfg = Get-MirrorConfig -Path $path
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
         # everything after the switch breaks: the delete and the first sync in the new form
-        $script:responder = { param($a) if ($a[0] -eq 'purge' -or ($a -join ' ') -match 'private:Docs') { throw 'interrupted' } }
+        $script:responder = { param($a) if ($a[0] -eq 'purge' -or ($a -join ' ') -match 'private,remote=') { throw 'interrupted' } }
         $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeFalse
@@ -681,7 +703,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         @($run.Errors) | Should -BeNullOrEmpty
         $b = @(Get-Bisyncs)
         $b.Count | Should -Be 1
-        $b[0][2] | Should -BeExactly 'private:Docs'
+        $b[0][2] | Should -BeExactly (Get-PrivPlace $script:docs)
         $b[0] | Should -Contain '--resync'
         @($script:calls | Where-Object { $_[1] -like 'pikpak:PC-Mirror*' }).Count | Should -Be 0
     }
@@ -694,11 +716,11 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeFalse
         $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/D/Docs was not deleted because the old sync state could not be cleared'))
+        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' was not deleted because the old sync state could not be cleared'))
         $r.Message | Should -Match 'disk full'
         @(Get-Purges).Count | Should -Be 0   # never delete the old copy while its old state may linger
         # F1: the first sync in the new form is not run on top of state that was not cleared
-        @(Get-Bisyncs | Where-Object { $_[2] -ceq 'private:Docs' }).Count | Should -Be 0
+        @(Get-Bisyncs | Where-Object { $_[2] -ceq (Get-PrivPlace $script:docs) }).Count | Should -Be 0
         $r.Message | Should -Match 'first encrypted sync did not run'
         $r.Message | Should -Match 'it runs at the next sync'
         @($script:toasts).Count | Should -Be 1
@@ -714,7 +736,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeFalse
         $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/D/Docs may not have been deleted'))
+        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' may not have been deleted'))
         $r.Message | Should -Match 'rclone missing'
         $r.Message | Should -Match 'It was synced in its new form'
         @($script:toasts).Count | Should -Be 1
@@ -728,7 +750,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Changed | Should -BeTrue
         $r.OldCopyDeleted | Should -BeTrue
         $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape("The old copy in PikPak at PikPak/PC-Mirror/D/Docs was deleted"))
+        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' was deleted'))
         $r.Message | Should -Match 'The first encrypted sync did not run \(state\.json is locked\); it runs at the next sync\.'
         @($script:toasts).Count | Should -Be 1
     }
@@ -759,19 +781,20 @@ Describe 'Invoke-MirrorFolderConversion' {
         [IO.File]::ReadAllBytes($path) | Should -Be $before
     }
 
-    It 'changes a folder with an odd old-copy path when the old copy is kept, and refuses when it is to be deleted' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/ Docs' })
+    It 'changes a folder with an old copy that cannot be deleted when it is kept, and refuses when it is to be deleted' {
+        # the old copy that cannot be deleted safely: an encrypted folder's crypt place (until Part 4)
+        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
         $path = New-ConfigFile -Root $script:root -Raw $raw
         $before = [IO.File]::ReadAllBytes($path)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
         $r.Message | Should -Match 'cannot be deleted safely'
         $script:calls.Count | Should -Be 0
         [IO.File]::ReadAllBytes($path) | Should -Be $before
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -Now $script:Now
+        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -Now $script:Now
         $r.Changed | Should -BeTrue
         @(Get-Purges).Count | Should -Be 0
-        $r.Message | Should -Match ([regex]::Escape('The old copy is still in PikPak at PikPak/PC-Mirror/D/ Docs.'))
+        $r.Message | Should -Match 'The old copy is still in PikPak'
         $r.Message | Should -Not -Match 'delete'
     }
 

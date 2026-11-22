@@ -541,10 +541,11 @@ Describe 'Invoke-GuiRequest' {
             $raw.PrivatePaths = @(@{ Path = $spaced; Name = 'My Photos' })
             Save-MirrorConfig -Path $s.Path -Config $raw | Should -BeNullOrEmpty
             Mock Start-GuiDetached { }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $spaced; to = 'plain'; deleteOldCopy = $true }) $s.Path
+            # (without deleting the old copy: an encrypted folder's crypt place is not deleted until Part 4)
+            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $spaced; to = 'plain'; deleteOldCopy = $false }) $s.Path
             $r.ok | Should -BeTrue
             Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
-                $Arguments.EndsWith('-Path "' + $spaced + '" -To plain -DeleteOldCopy')
+                $Arguments.EndsWith('-Path "' + $spaced + '" -To plain')
             }
         }
         It 'folders.convert refuses what the plan refuses, and starts nothing' {
@@ -565,12 +566,12 @@ Describe 'Invoke-GuiRequest' {
             $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -Match 'contains the encrypted folder'
-            # an old copy that cannot be deleted safely, when deleting was asked for
+            # an old copy that cannot be deleted safely, when deleting was asked for (an encrypted folder's crypt
+            # place, until Part 4)
             $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.PrivatePaths = @()
-            $raw.Pairs = @(@{ Name = 'Docs'; Local = $s.Docs; Remote = '//'; Priority = 1 })
-            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true }) $s.Path
+            $raw.PrivatePaths = @(@{ Path = $s.Photos; Name = 'Photos' })
+            Save-MirrorConfig -Path $s.Path -Config $raw | Should -BeNullOrEmpty
+            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Photos; to = 'plain'; deleteOldCopy = $true }) $s.Path
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -Match 'cannot be deleted safely'
             Should -Invoke Start-GuiDetached -Times 0 -Exactly
@@ -610,7 +611,7 @@ Describe 'Invoke-GuiRequest' {
             $text = @($r.data.preview) -join "`n"
             $text | Should -Match 'sync it one last time'
             $text | Should -Match 'encrypted'
-            $text | Should -Match ([regex]::Escape('in PikPak at PikPak/PC-Mirror/T/Docs'))
+            $text | Should -Match ([regex]::Escape('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs)))
             $text | Should -Not -Match ([regex]::Escape('pikpak:'))
             $text | Should -Match 'would be deleted'
             $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $false } -Preview) $s.Path
@@ -625,8 +626,9 @@ Describe 'Invoke-GuiRequest' {
             $r.ok | Should -BeTrue
             $r.data.name | Should -Be 'Docs'
             $r.data.path | Should -Be $s.Docs
-            $r.data.oldRemote | Should -Be 'pikpak:PC-Mirror/T/Docs'
-            $r.data.oldCopyPlace | Should -Be 'in PikPak at PikPak/PC-Mirror/T/Docs'
+            # the old copy's place follows the folder's path
+            $r.data.oldRemote | Should -Be ('pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs))
+            $r.data.oldCopyPlace | Should -Be ('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs))
             $r.data.sizeComplete | Should -BeTrue
             [double]$r.data.sizeGB | Should -BeGreaterThan 0.0009
             [double]$r.data.sizeGB | Should -BeLessThan 0.0011
@@ -636,17 +638,15 @@ Describe 'Invoke-GuiRequest' {
             $s2 = New-TestSetup -Private
             $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Photos; to = 'plain' } -Preview) $s2.Path
             $r.ok | Should -BeTrue
-            $r.data.oldRemote | Should -Be 'private:Photos'
+            $r.data.oldRemote | Should -Be ("private,remote='pikpak:PC-Mirror/" + (Get-PlainPlace -Path $s2.Root) + "':Photos")
             $r.data.oldCopyPlace | Should -Match 'under PC-Private, with a scrambled name'
             $r.data.oldCopyPlace | Should -Not -Match 'private:'
             (Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Docs; to = 'plain' }) $s2.Path).error.code | Should -Be 'refused'
         }
         It 'folders.convertReview reports an old copy that cannot be deleted safely, with the reason' {
-            $s = New-TestSetup
-            $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.Pairs = @(@{ Name = 'Docs'; Local = $s.Docs; Remote = '//'; Priority = 1 })
-            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
-            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
+            # an encrypted folder's crypt place is not deleted until Part 4
+            $s = New-TestSetup -Private
+            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s.Photos; to = 'plain' }) $s.Path
             $r.ok | Should -BeTrue
             $r.data.canDeleteOldCopy | Should -BeFalse
             $r.data.purgeRefusal | Should -Match 'refusing to'
@@ -1733,8 +1733,9 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         }
         It 'locateReview: newRemote is null when the derived remote is the current one' {
             $s = New-MovedSetup
-            $derived = Get-DerivedRemote $s.Pics
-            Set-TestRaw $s { param($raw) @($raw.Pairs | Where-Object { $_.Name -eq 'Gone' })[0]['Remote'] = $derived }
+            # the current place follows the folder's old path: the new path's derived remote is made to match it
+            $script:goneRemote = Get-PlainPlace -Path $s.Gone
+            Mock Get-GuiFreePairRemote { $script:goneRemote }
             $r = Invoke-Req (New-Req 'folders.locateReview' @{ name = 'Gone'; private = $false; path = $s.Pics }) $s.Path
             $r.ok | Should -BeTrue
             $r.data.newRemote | Should -BeNullOrEmpty
@@ -1795,7 +1796,8 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e.Local | Should -Be $s.Pics
             $e.Remote | Should -Be $newRemote
             Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq $newPlace }
-            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq 'pikpak:PC-Mirror/T/Gone' -and $RcloneArgs[2] -eq $newPlace }
+            $oldPlace = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Gone)   # the place follows the old path
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq $oldPlace -and $RcloneArgs[2] -eq $newPlace }
         }
         It 'locate with movePikpak: a taken target or a failed move saves nothing' {
             $s = New-MovedSetup
@@ -2349,7 +2351,8 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
         It 'adopts the id of the ID file at the PikPak place when it is valid and unused' {
             $s = New-TestSetup
             $x = New-FolderId
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @((New-MarkerJson $x)) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq 'pikpak:PC-Mirror/T/Docs/.pikpak-sync.json' }
+            $script:docsMarker = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs) + '/.pikpak-sync.json'
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @((New-MarkerJson $x)) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq $script:docsMarker }
             $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
             $r.data.assigned | Should -Be 1
             [string](Get-TestPair $s 'Docs').Id | Should -Be $x
@@ -2357,7 +2360,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
         It 'a failed PikPak read leaves that entry without an id (later), the others get one' {
             $s = New-TestSetup -Private
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('dial tcp') } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -like 'pikpak:*' }
-            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -like 'private:*' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -like 'private,*' }
             $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
             $r.ok | Should -BeTrue
             $r.data.assigned | Should -Be 1
@@ -2473,6 +2476,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             Set-TestRaw $script:s6 { param($raw) $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Gone'; Local = $gone; Remote = 'T/Gone'; Priority = 2; Id = $g }) }
             Write-TestMarker -Path $script:s6.Pics -Id $g -Name 'Gone'
             $script:newPlace = 'pikpak:PC-Mirror/' + (Get-DerivedRemote $script:s6.Pics)
+            $script:oldPlace = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $gone)   # the place follows the old path
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
             Mock Save-GuiConfig { throw (New-GuiException 'config-invalid' 'disk full') }
         }
@@ -2481,9 +2485,9 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $script:s6.Pics; movePikpak = $true }) $script:s6.Path
             $r.ok | Should -BeFalse
             $r.error.message | Should -Match 'disk full'
-            $np = $script:newPlace
-            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq 'pikpak:PC-Mirror/T/Gone' -and $RcloneArgs[2] -eq $np }
-            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq $np -and $RcloneArgs[2] -eq 'pikpak:PC-Mirror/T/Gone' }
+            $np = $script:newPlace; $op = $script:oldPlace
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq $op -and $RcloneArgs[2] -eq $np }
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'moveto' -and $RcloneArgs[1] -eq $np -and $RcloneArgs[2] -eq $op }
         }
         It 'says plainly where the folder is when moving it back fails too' {
             $script:moves = 0

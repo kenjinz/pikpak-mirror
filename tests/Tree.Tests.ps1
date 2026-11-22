@@ -138,3 +138,135 @@ Describe 'Tree encrypted names' {
         Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments -ccontains 'Foo' -and $Arguments -ccontains 'foo' }
     }
 }
+
+Describe 'Tree places and regions' {
+    BeforeAll {
+        $script:pcfg = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            Pairs = @(
+                @{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 },
+                @{ Name = 'B'; Local = 'D:\Parent\E\B'; Remote = 'D/Parent/E/B'; Priority = 1 },
+                @{ Name = 'Q'; Local = 'D:\Parent\Q'; Remote = 'D/Parent/Q'; Priority = 1; Stopped = $true }
+            )
+            PrivatePaths = @(
+                @{ Name = 'E'; Path = 'D:\Parent\E' },
+                @{ Name = 'T'; Path = 'D:\Top' }
+            )
+        }
+    }
+    BeforeEach {
+        $script:TreeCryptCache = @{}
+        Mock Invoke-RcloneOutput {
+            $i = [array]::IndexOf($Arguments, '--')
+            $names = @($Arguments | Select-Object -Skip ($i + 1))
+            [pscustomobject]@{ ExitCode = 0; Output = @($names | ForEach-Object { "$_ `t enc-$_" }) }
+        }
+        $cfg = $script:pcfg
+    }
+
+    It 'places a plain folder inside an encrypted one' {
+        (@(Get-SyncFolders -Config $cfg) | Where-Object Name -eq 'B').RemotePath | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+    }
+    It 'places an encrypted folder through the overridden crypt remote' {
+        (@(Get-SyncFolders -Config $cfg) | Where-Object Name -eq 'E').RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent':E"
+    }
+    It 'places an encrypted folder at a drive root' {
+        (@(Get-SyncFolders -Config $cfg) | Where-Object Name -eq 'T').RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D':Top"
+    }
+    It 'regions: P excludes E on both sides and the stopped Q; E excludes B' {
+        $r = @(Get-SyncRegions -Config $cfg)
+        # T: top-level private (TopPriority 0). P, E, B share top-level P (Priority 1): then depth 0, 1, 2.
+        ($r | ForEach-Object Name) -join ',' | Should -Be 'T,P,E,B'
+        $p = $r | Where-Object Name -eq 'P'
+        ($p.Excludes | ForEach-Object { '{0}|{1}' -f $_.PcRel, $_.EncLeaf }) -join ';' | Should -Be 'E|enc-E;Q|'
+        (($r | Where-Object Name -eq 'E').Excludes | ForEach-Object PcRel) -join ';' | Should -Be 'B'
+    }
+    It 'a same-kind nested folder is not its own region' {
+        $c = $cfg.Clone(); $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1 })
+        @(Get-SyncRegions -Config $c | Where-Object Name -eq 'N').Count | Should -Be 0
+    }
+    It 'quotes an apostrophe in the base' {
+        $c = @{ Remote='pikpak'; PrivateRemote='private'; MirrorRoot='PC-Mirror'; Pairs=@(); PrivatePaths=@(@{Name='A';Path="D:\Bob's\A"}) }
+        (@(Get-SyncFolders -Config $c))[0].RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Bob''s':A"
+    }
+    It 'marks a region CryptError when names cannot be fetched' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        $script:TreeCryptCache = @{}
+        (@(Get-SyncRegions -Config $cfg) | Where-Object Name -eq 'P').CryptError | Should -BeLike 'crypt-names-failed*'
+    }
+
+    It 'lists every folder without throwing when names cannot be fetched' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        $f = @(Get-SyncFolders -Config $cfg)
+        $f.Count | Should -Be 5
+        $b = $f | Where-Object Name -eq 'B'
+        $b.RemotePath | Should -BeNullOrEmpty
+        $b.CryptError | Should -BeLike 'crypt-names-failed*'
+        ($f | Where-Object Name -eq 'E').RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent':E"
+        ($f | Where-Object Name -eq 'P').CryptError | Should -BeNullOrEmpty
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+    }
+    It 'fetches encrypted names in one batch, and none when no segment needs one' {
+        $null = @(Get-SyncRegions -Config $cfg)
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+        $script:TreeCryptCache = @{}
+        $c = @{ Remote='pikpak'; PrivateRemote='private'; MirrorRoot='PC-Mirror'; Pairs=@(@{Name='P';Local='D:\Parent';Remote='x';Priority=1}); PrivatePaths=@(@{Name='T';Path='D:\Top'}) }
+        $null = @(Get-SyncRegions -Config $c)
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+    }
+    It 'places a same-kind nested encrypted folder under its region root' {
+        $c = $cfg.Clone(); $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'S'; Path = 'D:\Parent\E\x\S' })
+        $s = @(Get-SyncFolders -Config $c) | Where-Object Name -eq 'S'
+        $s.RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent':E/x/S"
+        $s.Depth | Should -Be 2
+        Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments -contains 'x' -or $Arguments -contains 'S' }
+    }
+    It 'places an encrypted folder inside a plain folder inside an encrypted one' {
+        $c = $cfg.Clone(); $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'Z'; Path = 'D:\Parent\E\B\Z' })
+        (@(Get-SyncFolders -Config $c) | Where-Object Name -eq 'Z').RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent/enc-E/B':Z"
+    }
+    It 'keeps the folder keys and adds the tree keys' {
+        $f = @(Get-SyncFolders -Config $cfg)
+        $b = $f | Where-Object Name -eq 'B'
+        $b.Remote | Should -Be 'D/Parent/E/B'
+        $b.StateKey | Should -Be 'B'
+        $b.HoldLocal | Should -Be 'B'
+        $b.HoldRemote | Should -Be 'pikpak:PC-Holding'
+        $b.Depth | Should -Be 2
+        $b.TopPriority | Should -Be 1
+        $b.Priority | Should -Be 1
+        $e = $f | Where-Object Name -eq 'E'
+        $e.StateKey | Should -Be 'private:E'
+        $e.HoldLocal | Should -Be '_private\E'
+        $e.HoldRemote | Should -BeNullOrEmpty
+        $e.Remote | Should -BeNullOrEmpty
+        $e.Priority | Should -Be 0
+        ($f | Where-Object Name -eq 'T').TopPriority | Should -Be 0
+        ($f | Where-Object Name -eq 'Q').Stopped | Should -BeTrue
+        ($f | Where-Object Name -eq 'P').Stopped | Should -BeFalse
+        ($f | ForEach-Object Name) -join ',' | Should -Be 'T,P,E,Q,B'
+    }
+    It 'derives a pair Remote from its local path' {
+        $c = @{ Remote='pikpak'; PrivateRemote='private'; MirrorRoot='PC-Mirror'; Pairs=@(@{Name='Docs';Local='C:\Users\me\Docs';Remote='Docs';Priority=1}); PrivatePaths=@() }
+        $d = @(Get-SyncFolders -Config $c)[0]
+        $d.Remote | Should -Be 'C/Users/me/Docs'
+        $d.RemotePath | Should -Be 'pikpak:PC-Mirror/C/Users/me/Docs'
+    }
+    It 'New-SyncFolder still takes a config entry' {
+        (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[1]).RemotePath | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+        $e = New-SyncFolder -Config $cfg -Private $cfg.PrivatePaths[0]
+        $e.RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent':E"
+        $e.Depth | Should -Be 1
+        $x = New-SyncFolder -Config $cfg -Pair @{ Name = 'X'; Local = 'D:\Parent\E\X'; Remote = 'whatever'; Priority = 2 }
+        $x.RemotePath | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/X'
+        $x.Depth | Should -Be 2
+    }
+    It 'a paused nested folder is excluded from its region, an inherited stop is not a region' {
+        $c = $cfg.Clone()
+        $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1; Paused = $true })
+        $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'W'; Path = 'D:\Parent\Q\W' })
+        $r = @(Get-SyncRegions -Config $c)
+        @($r | Where-Object Name -eq 'W').Count | Should -Be 0
+        (($r | Where-Object Name -eq 'P').Excludes | ForEach-Object PcRel) -join ';' | Should -Be 'E;N;Q'
+    }
+}

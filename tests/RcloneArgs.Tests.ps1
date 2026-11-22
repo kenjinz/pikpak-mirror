@@ -92,10 +92,11 @@ Describe 'New-BisyncArgs for an encrypted folder' {
     It 'builds bisync arguments for an encrypted folder' {
         $f = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq 'private' })[0]   # entry Name 'Photos', Path D:\Photos
         $a = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date ([datetime]'2026-11-15') -BudgetBytes 1 -LogFile 'l.log')
-        $a[0..2] | Should -Be @('bisync', 'D:\Photos', 'private:Photos')
+        $a[0..2] | Should -Be @('bisync', 'D:\Photos', "private,remote='pikpak:PC-Mirror/D':Photos")
         (Get-ArgValue $a '--backup-dir1') | Should -Be (Join-Path $script:cfg.LocalHolding '2026-11-15\_private\Photos')
-        (Get-ArgValue $a '--backup-dir2') | Should -Be 'private:_holding/2026-11-15/Photos'
-        # nothing of an encrypted folder may point at the plain remote
+        # an encrypted folder has no PikPak holding: no --backup-dir2
+        $a | Should -Not -Contain '--backup-dir2'
+        # nothing of an encrypted folder may point at the plain remote directly (only through the crypt remote)
         foreach ($x in $a) { $x | Should -Not -BeLike 'pikpak:*' }
     }
 
@@ -105,6 +106,8 @@ Describe 'New-BisyncArgs for an encrypted folder' {
         $a = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log' -Resync)
         $b = @(New-BisyncArgs -Config $script:cfg -Folder $script:folder -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log' -Resync)
         $b = @($b | Where-Object { $_ -cne '--exclude-if-present' -and $_ -cne '.pikpak-encrypted.json' })
+        # (and the synced folder's --backup-dir2: an encrypted folder has no PikPak holding)
+        $i = [array]::IndexOf($b, '--backup-dir2'); $b = @($b[0..($i - 1)] + $b[($i + 2)..($b.Count - 1)])
         $a.Count | Should -Be $b.Count
         @($a | Where-Object { $_.StartsWith('--') }) | Should -Be @($b | Where-Object { $_.StartsWith('--') })
     }

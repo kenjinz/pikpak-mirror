@@ -23,7 +23,7 @@ BeforeAll {
             if ($p.ContainsKey('Dir')) { $dir = $p.Dir }
             $local = Join-Path $watch $dir
             if ($p.ContainsKey('Create') -and -not $p.Create) { } else { New-Item -ItemType Directory -Path $local -Force | Out-Null }
-            $entry = @{ Name = $p.Name; Local = $local; Remote = 'D/' + $p.Name; Priority = $p.Priority }
+            $entry = @{ Name = $p.Name; Local = $local; Remote = (Get-PlainPlace -Path $local); Priority = $p.Priority }
             if ($p.ContainsKey('Id')) { $entry.Id = $p.Id }
             if ($p.ContainsKey('Paused')) { $entry.Paused = $p.Paused }
             $pairList += $entry
@@ -36,6 +36,12 @@ BeforeAll {
             StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
             PrivatePaths = @($PrivatePaths); Pairs = $pairList
         }
+    }
+
+    function Get-TestPlace {
+        # The PikPak place (RemotePath) of the configured folder whose StateKey is -Key.
+        param($Config, [string]$Key)
+        @(Get-SyncFolders -Config $Config | Where-Object { [string]$_.StateKey -ceq $Key })[0].RemotePath
     }
 
     function Set-Confirmed {
@@ -153,7 +159,7 @@ Describe 'Invoke-MirrorRun' {
         $seq = Get-NonSentinel
         $seq[0][0] | Should -Be 'bisync'
         $seq[0][1] | Should -Be $secret
-        $seq[0][2] | Should -Be 'private:Secret'
+        $seq[0][2] | Should -Be (Get-TestPlace $cfg 'private:Secret')
         $seq[1][0] | Should -Be 'bisync'
         $seq[1][1] | Should -Be $cfg.Pairs[1].Local
         $seq[2][0] | Should -Be 'bisync'
@@ -173,7 +179,7 @@ Describe 'Invoke-MirrorRun' {
         $sentIdx | Should -BeLessThan $bisyncIdx
         $sent = [string[]]$script:calls[$sentIdx]
         $sent[1] | Should -Be (Join-Path $cfg.Pairs[0].Local 'RCLONE_TEST')
-        $sent[2] | Should -Be 'pikpak:PC-Mirror/D/Alpha/RCLONE_TEST'
+        $sent[2] | Should -Be ((Get-TestPlace $cfg 'Alpha') + '/RCLONE_TEST')
         $sent | Should -Contain '--ignore-existing'
         Get-ArgValue $sent '--log-file' | Should -Not -BeNullOrEmpty
         @($script:calls | Where-Object { $_[0] -eq 'touch' }).Count | Should -Be 0
@@ -234,11 +240,11 @@ Describe 'Invoke-MirrorRun' {
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
         $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
         Set-Confirmed $cfg
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Secret') { @{ ExitCode = 0; Bytes = 8 * 1073741824 } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 0; Bytes = 8 * 1073741824 } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 1
-        $b[0][2] | Should -Be 'private:Secret'
+        $b[0][2] | Should -Be (Get-TestPlace $cfg 'private:Secret')
         @($script:calls | Where-Object { $_[0] -eq 'delete' }).Count | Should -Be 3
     }
 
@@ -248,10 +254,10 @@ Describe 'Invoke-MirrorRun' {
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
         $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
         Set-Confirmed $cfg
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Secret') { @{ ExitCode = 0; Bytes = 1000 } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 0; Bytes = 1000 } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
-        $sync = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -eq 'private:Secret' })[0]
-        $bis = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -ne 'private:Secret' })[0]
+        $sync = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -like 'private,*' })[0]
+        $bis = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -notlike 'private,*' })[0]
         Get-ArgValue $sync '--max-transfer' | Should -Be ([string](8 * $script:GB) + 'B')
         Get-ArgValue $bis '--max-transfer' | Should -Be ([string](8 * $script:GB - 1000) + 'B')
     }
@@ -265,11 +271,11 @@ Describe 'Invoke-MirrorRun' {
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         # the pair's bisync (Hidden itself now also runs through bisync, as an encrypted folder, before it)
-        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -eq 'pikpak:PC-Mirror/D/Alpha' })
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -eq (Get-TestPlace $cfg 'Alpha') })
         $b.Count | Should -Be 1
         $b[0] | Should -Contain '--resync'
         ($script:toasts -join "`n") | Should -Match 'delete any plain copy'
-        ($script:toasts -join "`n") | Should -Match ([regex]::Escape('pikpak:PC-Mirror/D/Alpha'))
+        ($script:toasts -join "`n") | Should -Match ([regex]::Escape((Get-TestPlace $cfg 'Alpha')))
         $filterFile = Get-ArgValue $b[0] '--filters-file'
         ([IO.File]::ReadAllLines($filterFile)) | Should -Contain '- /Hidden/**'
     }
@@ -277,7 +283,7 @@ Describe 'Invoke-MirrorRun' {
     It 'I6: a changed folder mapping forces a resync, toasts, and records the new identity' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $f = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
-        $old = Get-FolderIdentity -Folder (New-SyncFolder -Config $cfg -Pair @{ Name = 'Alpha'; Local = $cfg.Pairs[0].Local; Remote = 'D/OldPlace'; Priority = 1 })
+        $old = Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = $cfg.Pairs[0].Local; Remote = 'D/OldPlace' }
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = $f.Hash; Identity = $old; LastExit = 0; LastRun = $null } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
@@ -352,7 +358,9 @@ Describe 'Invoke-MirrorRun' {
         Set-Confirmed $cfg { param($s) $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = $f.Hash; Identity = 'old'; LastExit = 0; LastRun = $null } }
         $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 7; BudgetHit = $true } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
-        $cfg.Pairs[0].Remote = 'D/Moved'
+        $moved = Join-Path (Split-Path -Path $cfg.Pairs[0].Local -Parent) 'Moved'
+        New-Item -ItemType Directory -Path $moved -Force | Out-Null
+        $cfg.Pairs[0].Local = $moved
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(1) | Out-Null
         @($script:toasts | Where-Object { $_ -match 'mapping changed' }).Count | Should -Be 2
     }
@@ -486,7 +494,7 @@ Describe 'Invoke-MirrorRun' {
             New-Item -ItemType Directory -Path $secret -Force | Out-Null
             $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
             Set-Confirmed $cfg
-            $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Secret') { $script:res } }
+            $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { $script:res } }
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
             @($r.Errors).Count | Should -Be 0
             $script:toasts.Count | Should -Be 0
@@ -750,7 +758,7 @@ Describe 'Invoke-MirrorRun' {
         Set-Confirmed $cfg { param($s) foreach ($k in $seed.Keys) { $s.Pairs[$k] = $seed[$k] } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $order = @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { $_[2] })
-        $order | Should -Be @('private:EncOld', 'pikpak:PC-Mirror/D/PairOld', 'private:EncNew', 'pikpak:PC-Mirror/D/PairNew')
+        $order | Should -Be @(@('private:EncOld', 'PairOld', 'private:EncNew', 'PairNew') | ForEach-Object { Get-TestPlace $cfg $_ })
     }
 
     It 'prunes all three holding areas' {
@@ -1010,7 +1018,7 @@ Describe 'Invoke-MirrorRun' {
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
         $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
         Set-Confirmed $cfg
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Secret') { @{ ExitCode = 1 } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 1 } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $i = $st.LastRunInfo
@@ -1036,19 +1044,19 @@ Describe 'Invoke-MirrorRun' {
         $sent = @($script:calls | Where-Object { $_[0] -eq 'copyto' })
         $sent.Count | Should -Be 1
         $sent[0][1] | Should -Be (Join-Path $secret 'RCLONE_TEST')
-        $sent[0][2] | Should -BeExactly 'private:Secret/RCLONE_TEST'
+        $sent[0][2] | Should -BeExactly ((Get-TestPlace $cfg 'private:Secret') + '/RCLONE_TEST')
         $sent[0] | Should -Contain '--ignore-existing'
         Get-ArgValue $sent[0] '--log-file' | Should -Match 'sentinel-private-Secret'
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 1
         $b[0][1] | Should -Be $secret
-        $b[0][2] | Should -BeExactly 'private:Secret'
+        $b[0][2] | Should -BeExactly (Get-TestPlace $cfg 'private:Secret')
         $b[0] | Should -Contain '--resync'
         Get-ArgValue $b[0] '--backup-dir1' | Should -Be ([IO.Path]::Combine($cfg.LocalHolding, '2026-10-24', '_private', 'Secret'))
-        Get-ArgValue $b[0] '--backup-dir2' | Should -BeExactly 'private:_holding/2026-10-24/Secret'
+        $b[0] | Should -Not -Contain '--backup-dir2'
         Get-ArgValue $b[0] '--filters-file' | Should -Be ([IO.Path]::Combine($cfg.StateDir, 'filters', 'private', 'Secret.txt'))
         # no call of an encrypted folder touches the plain remote
-        foreach ($c in @($script:calls | Where-Object { $_[0] -ne 'delete' })) { ($c -join ' ') | Should -Not -Match 'pikpak:' }
+        foreach ($c in @($script:calls | Where-Object { $_[0] -ne 'delete' })) { foreach ($x in $c) { [string]$x | Should -Not -BeLike 'pikpak:*' } }
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $st.Pairs['private:Secret'].Seeded | Should -BeTrue
         $st.Pairs['private:Secret'].LastExit | Should -Be 0
@@ -1071,7 +1079,7 @@ Describe 'Invoke-MirrorRun' {
         New-Item -ItemType Directory -Path $secret -Force | Out-Null
         $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Docs'; Priority = 1 }) -PrivatePaths @(@{ Path = $secret; Name = 'Docs' })
         Set-Confirmed $cfg
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -eq 'private:Docs') { @{ ExitCode = 1 } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 1 } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $st.Pairs['Docs'].LastExit | Should -Be 0
@@ -1084,8 +1092,8 @@ Describe 'Invoke-MirrorRun' {
         @($st.Notified.Keys) | Should -Be @('private:Docs|other-exit1')
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 2
-        $enc = @($b | Where-Object { $_[2] -eq 'private:Docs' })[0]
-        $pair = @($b | Where-Object { $_[2] -eq 'pikpak:PC-Mirror/D/Docs' })[0]
+        $enc = @($b | Where-Object { $_[2] -like 'private,*' })[0]
+        $pair = @($b | Where-Object { $_[2] -like 'pikpak:*' })[0]
         (Get-ArgValue $enc '--filters-file') | Should -Not -Be (Get-ArgValue $pair '--filters-file')
         (Get-ArgValue $enc '--backup-dir1') | Should -Not -Be (Get-ArgValue $pair '--backup-dir1')
         (Get-ArgValue $enc '--backup-dir2') | Should -Not -Be (Get-ArgValue $pair '--backup-dir2')
@@ -1098,8 +1106,8 @@ Describe 'Invoke-MirrorRun' {
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $st.Notified.Count | Should -Be 0
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
-        @($b | Where-Object { $_[2] -eq 'private:Docs' })[0] | Should -Contain '--resync'
-        @($b | Where-Object { $_[2] -eq 'pikpak:PC-Mirror/D/Docs' })[0] | Should -Not -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'private,*' })[0] | Should -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'pikpak:*' })[0] | Should -Not -Contain '--resync'
     }
 
     It 'applies the delete safety stop to an encrypted folder' {
@@ -1137,14 +1145,14 @@ Describe 'Invoke-MirrorRun' {
         Invoke-MirrorRun -Config $cfg -Now $script:Now -ForceResync @('PRIVATE:docs') | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 2
-        @($b | Where-Object { $_[2] -eq 'private:Docs' })[0] | Should -Contain '--resync'
-        @($b | Where-Object { $_[2] -eq 'pikpak:PC-Mirror/D/Docs' })[0] | Should -Not -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'private,*' })[0] | Should -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'pikpak:*' })[0] | Should -Not -Contain '--resync'
 
         $script:calls.Clear()
         Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -ForceResync @('Docs') | Out-Null
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
-        @($b | Where-Object { $_[2] -eq 'private:Docs' })[0] | Should -Not -Contain '--resync'
-        @($b | Where-Object { $_[2] -eq 'pikpak:PC-Mirror/D/Docs' })[0] | Should -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'private,*' })[0] | Should -Not -Contain '--resync'
+        @($b | Where-Object { $_[2] -like 'pikpak:*' })[0] | Should -Contain '--resync'
     }
 
     It 'does not toast about plain copies when the global filters change for an encrypted folder' {
@@ -1171,7 +1179,7 @@ Describe 'Invoke-MirrorRun' {
         Get-ArgValue $b[0] '--filters-file' | Should -Be ([IO.Path]::Combine($cfg.StateDir, 'filters', 'Alpha.txt'))
         Get-ArgValue $b[0] '--backup-dir1' | Should -Be ([IO.Path]::Combine($cfg.LocalHolding, '2026-10-24', 'Alpha'))
         Get-ArgValue $b[0] '--backup-dir2' | Should -BeExactly 'pikpak:PC-Holding/2026-10-24/Alpha'
-        $b[0][2] | Should -BeExactly 'pikpak:PC-Mirror/D/Alpha'
+        $b[0][2] | Should -BeExactly (Get-TestPlace $cfg 'Alpha')
         Get-ArgValue $b[0] '--log-file' | Should -Match 'bisync-Alpha-'
         $st = Get-MirrorState -StateDir $cfg.StateDir
         @($st.Pairs.Keys) | Should -Be @('Alpha')
@@ -1200,7 +1208,7 @@ Describe 'Invoke-MirrorRun' {
         $i.Issues[0].Pair | Should -BeExactly 'Secret'
         $i.Issues[0].Private | Should -BeTrue
         $i.Issues[0].Message | Should -BeExactly ('Encrypted folder missing, skipped: ' + (Join-Path $root 'nope'))
-        @($script:calls | Where-Object { ($_[0] -eq 'bisync' -or $_[0] -eq 'copyto') -and ($_ -join ' ') -match 'private:' }).Count | Should -Be 0
+        @($script:calls | Where-Object { ($_[0] -eq 'bisync' -or $_[0] -eq 'copyto') -and ($_ -join ' ') -match 'private,remote=' }).Count | Should -Be 0
         (Get-MirrorState -StateDir $cfg.StateDir).Notified.ContainsKey('private:Secret|folder-missing') | Should -BeTrue
     }
 
@@ -1232,7 +1240,7 @@ Describe 'Invoke-MirrorRun' {
         $r = Invoke-MirrorRun -Config $cfg -Now $later -OnlyFolders @('PRIVATE:b')
         $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
         $b.Count | Should -Be 1
-        $b[0][2] | Should -BeExactly 'private:B'
+        $b[0][2] | Should -BeExactly (Get-TestPlace $cfg 'private:B')
         @($script:calls | Where-Object { $_[0] -eq 'delete' }).Count | Should -Be 0
         @($r.Ran) | Should -Be @('private:B')
         $after = Get-MirrorState -StateDir $cfg.StateDir
@@ -1254,7 +1262,7 @@ Describe 'Invoke-MirrorRun' {
         $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'A'; Priority = 1 }, @{ Name = 'B'; Priority = 2 }) `
             -PrivatePaths @(@{ Path = $secret; Name = 'A' })
         Set-Confirmed $cfg
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and ($a[2] -like '*/B' -or $a[2] -eq 'private:A')) { @{ ExitCode = 1 } } }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and ($a[2] -like '*/B' -or $a[2] -like 'private,*')) { @{ ExitCode = 1 } } }
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         $script:responder = $null
         $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('a')
@@ -1366,13 +1374,13 @@ Describe 'Invoke-MirrorRun' {
             $m.FileKind | Should -Be 'pair'
             $m.Kind | Should -Be 'synced'
             $m.Name | Should -Be 'Alpha'
-            $m.PikPak | Should -BeExactly 'pikpak:PC-Mirror/D/Alpha'
+            $m.PikPak | Should -BeExactly (Get-TestPlace $cfg 'Alpha')
             $m.LastPath | Should -Be $cfg.Pairs[0].Local
             ([IO.File]::GetAttributes($m.File) -band [IO.FileAttributes]::Hidden) | Should -Be ([IO.FileAttributes]::Hidden)
             $e = Read-FolderMarker -Path $secret
             $e.Id | Should -Be $script:id2
             $e.FileKind | Should -Be 'private'
-            $e.PikPak | Should -BeExactly 'private:Secret'
+            $e.PikPak | Should -BeExactly (Get-TestPlace $cfg 'private:Secret')
             $st = Get-MirrorState -StateDir $cfg.StateDir
             $st.Pairs['Alpha'].MarkerWritten | Should -BeTrue
             $st.Pairs['private:Secret'].MarkerWritten | Should -BeTrue
@@ -1505,14 +1513,14 @@ Describe 'Invoke-MirrorRun' {
             }
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
             $targets = @($script:catCalls | ForEach-Object { $_[1] })
-            $targets | Should -Be @('private:Secret/.pikpak-encrypted.json', 'pikpak:PC-Mirror/D/Beta/.pikpak-sync.json',
-                'pikpak:PC-Mirror/D/Gamma/.pikpak-sync.json', 'pikpak:PC-Mirror/D/Delta/.pikpak-sync.json')
+            $targets | Should -Be @(((Get-TestPlace $cfg 'private:Secret') + '/.pikpak-encrypted.json'), ((Get-TestPlace $cfg 'Beta') + '/.pikpak-sync.json'),
+                ((Get-TestPlace $cfg 'Gamma') + '/.pikpak-sync.json'), ((Get-TestPlace $cfg 'Delta') + '/.pikpak-sync.json'))
             foreach ($c in $script:catCalls) { $c[0] | Should -Be 'cat'; Get-ArgValue $c '--log-file' | Should -Not -BeNullOrEmpty }
             $script:logDirOk | Should -BeTrue
             @($r.Ran) | Should -Be @('Alpha', 'private:Secret', 'Beta')
             @(Get-FolderCalls $cfg.Pairs[2].Local).Count | Should -Be 0
             @(Get-FolderCalls $cfg.Pairs[3].Local).Count | Should -Be 0
-            $gmsg = "Gamma: the PikPak copy at pikpak:PC-Mirror/D/Gamma belongs to another folder ('Elsewhere'). Nothing was synced. Open PikPak Sync to sort it out."
+            $gmsg = "Gamma: the PikPak copy at $(Get-TestPlace $cfg 'Gamma') belongs to another folder ('Elsewhere'). Nothing was synced. Open PikPak Sync to sort it out."
             $dmsg = "Delta: couldn't read the ID file in PikPak, so nothing was synced. It is tried again at the next sync."
             $issues = @((Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo.Issues)
             $issues.Count | Should -Be 2
@@ -1613,7 +1621,7 @@ Describe 'Get-FolderIdentity' {
 
     It 'changes when either side of the mapping changes' {
         $a = Get-PairId 'D:\Music' 'D/Music'
-        Get-PairId 'D:\Music' 'D/Musik' | Should -Not -Be $a
+        Get-FolderIdentity -Folder @{ Kind = 'pair'; Local = 'D:\Music'; Remote = 'D/Musik' } | Should -Not -Be $a
         Get-PairId 'E:\Music' 'D/Music' | Should -Not -Be $a
     }
 
@@ -1622,13 +1630,13 @@ Describe 'Get-FolderIdentity' {
         Get-PairId 'D:\Music' 'D/Music' | Should -BeExactly 'a9d5e3599475a06ddd423bb37d5d53bbca5f97f1b459fdba6f1e5b45e307cb8d'
     }
 
-    It 'gives an encrypted folder its own identity, from its local path and private:<Name>' {
+    It 'gives an encrypted folder its own identity, from its local path and its place' {
         $p = Get-FolderIdentity -Folder (New-SyncFolder -Config $script:icfg -Private @{ Path = 'D:\Music'; Name = 'Music' })
         $p | Should -Match '^[0-9a-f]{64}$'
         $p | Should -Not -Be (Get-PairId 'D:\Music' 'D/Music')
-        $p | Should -BeExactly (Get-TextHash -Lines @('d:\music|private:music'))
+        $p | Should -BeExactly (Get-TextHash -Lines @("d:\music|private,remote='pikpak:pc-mirror/d':music"))
         Get-FolderIdentity -Folder (New-SyncFolder -Config $script:icfg -Private @{ Path = 'd:/music/'; Name = 'MUSIC' }) | Should -Be $p
-        Get-FolderIdentity -Folder (New-SyncFolder -Config $script:icfg -Private @{ Path = 'D:\Music'; Name = 'Other' }) | Should -Not -Be $p
+        Get-FolderIdentity -Folder (New-SyncFolder -Config $script:icfg -Private @{ Path = 'D:\Other'; Name = 'Music' }) | Should -Not -Be $p
     }
 }
 
@@ -1670,7 +1678,7 @@ Describe 'Update-FolderFilterFile' {
 }
 
 Describe 'Get-SyncFolders' {
-    It 'lists encrypted folders first, then pairs by priority and name' {
+    It 'lists top-level encrypted folders first (by name), then pairs by priority and name' {
         $cfg = @{
             Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
             PrivatePaths = @(@{ Path = 'D:\Zed'; Name = 'Zed' }, @{ Path = 'D:\Abc'; Name = 'Abc' })
@@ -1680,14 +1688,14 @@ Describe 'Get-SyncFolders' {
                 @{ Name = 'Beta'; Local = 'D:\Beta'; Remote = 'D/Beta'; Priority = 1 })
         }
         $f = @(Get-SyncFolders -Config $cfg)
-        @($f | ForEach-Object { $_.StateKey }) | Should -Be @('private:Zed', 'private:Abc', 'Beta', 'Alpha', 'Zeta')
-        $f[0].Kind | Should -BeExactly 'private'
-        $f[0].Name | Should -BeExactly 'Zed'
-        $f[0].Local | Should -BeExactly 'D:\Zed'
-        $f[0].RemotePath | Should -BeExactly 'private:Zed'
-        $f[0].HoldLocal | Should -BeExactly '_private\Zed'
-        $f[0].HoldRemote | Should -BeExactly 'private:_holding'
-        $f[0].Priority | Should -Be 0
+        @($f | ForEach-Object { $_.StateKey }) | Should -Be @('private:Abc', 'private:Zed', 'Beta', 'Alpha', 'Zeta')
+        $f[1].Kind | Should -BeExactly 'private'
+        $f[1].Name | Should -BeExactly 'Zed'
+        $f[1].Local | Should -BeExactly 'D:\Zed'
+        $f[1].RemotePath | Should -BeExactly "private,remote='pikpak:PC-Mirror/D':Zed"
+        $f[1].HoldLocal | Should -BeExactly '_private\Zed'
+        $f[1].HoldRemote | Should -BeNullOrEmpty
+        $f[1].Priority | Should -Be 0
         $f[2].Kind | Should -BeExactly 'pair'
         $f[2].Name | Should -BeExactly 'Beta'
         $f[2].Local | Should -BeExactly 'D:\Beta'
@@ -1806,7 +1814,7 @@ Describe 'Invoke-MirrorRun notifies once per problem' {
         $script:bisyncFail = @{}
         $script:bisyncBudget = @{ secret = $true }
         $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
-        @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { $_[2] }) | Should -Be @('pikpak:PC-Mirror/D/Alpha', 'private:Alpha')
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' } | ForEach-Object { $_[2] }) | Should -Be @((Get-TestPlace $cfg 'Alpha'), (Get-TestPlace $cfg 'private:Alpha'))
         @($r.Skipped) | Should -Contain 'budget'
         $st = Get-MirrorState -StateDir $cfg.StateDir
         $st.Notified.ContainsKey('private:Alpha|delete-safety') | Should -BeTrue
@@ -1883,7 +1891,7 @@ Describe 'Invoke-MirrorRun notifies once per problem' {
 }
 
 Describe 'Get-UnknownPairNames' {
-    BeforeAll { $script:cfgN = @{ Pairs = @(@{ Name = 'Holiday Photos' }, @{ Name = 'Music' }) } }
+    BeforeAll { $script:cfgN = @{ Pairs = @(@{ Name = 'Holiday Photos'; Local = 'D:\Holiday Photos'; Priority = 1 }, @{ Name = 'Music'; Local = 'D:\Music'; Priority = 1 }) } }
     It 'returns nothing when every name matches (case-insensitive)' {
         @(Get-UnknownPairNames -Config $script:cfgN -Names @('holiday photos', 'MUSIC')).Count | Should -Be 0
     }

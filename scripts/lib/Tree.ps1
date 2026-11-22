@@ -58,20 +58,27 @@ function Get-TreeEntries {
     $items.ToArray()
 }
 
+function Get-TreeKindOf {
+    # Internal: the kind of the nearest of -Entries (Get-TreeEntries items) whose Key is a prefix of -Key
+    # (itself included); 'pair' when none encloses it.
+    param([object[]]$Entries, [string]$Key)
+    $best = $null
+    foreach ($t in $Entries) {
+        if ($null -eq $t) { continue }
+        if (-not $Key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
+        if ($null -eq $best -or $t.Key.Length -gt $best.Key.Length) { $best = $t }
+    }
+    if ($null -eq $best) { return 'pair' }
+    return $best.Kind
+}
+
 function Get-DirectoryKind {
     # 'pair' or 'private': the kind of the nearest entry whose Key is a prefix of the path's key
     # (itself included); 'pair' when no entry encloses the path.
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path)
 
-    $key = ConvertTo-PrefixKey (ConvertTo-MirrorPath $Path)
-    $best = $null
-    foreach ($t in @(Get-TreeEntries -Config $Config)) {
-        if (-not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
-        if ($null -eq $best -or $t.Key.Length -gt $best.Key.Length) { $best = $t }
-    }
-    if ($null -eq $best) { return 'pair' }
-    return $best.Kind
+    Get-TreeKindOf -Entries @(Get-TreeEntries -Config $Config) -Key (ConvertTo-PrefixKey (ConvertTo-MirrorPath $Path))
 }
 
 function Get-PlainPlace {
@@ -94,6 +101,13 @@ function Get-PlaceSegments {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path)
 
+    Get-TreePlaceSegments -Entries @(Get-TreeEntries -Config $Config) -Path $Path
+}
+
+function Get-TreePlaceSegments {
+    # Internal: Get-PlaceSegments against already built tree entries.
+    param([object[]]$Entries, [Parameter(Mandatory)][string]$Path)
+
     $p = ConvertTo-MirrorPath $Path
     if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
     $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
@@ -103,7 +117,7 @@ function Get-PlaceSegments {
         if ($i -eq 0) { $name = $name.Substring(0, 1) }
         else {
             $dir = ($segs[0..$i] -join '\')
-            $enc = ((Get-DirectoryKind -Config $Config -Path $dir) -eq 'private')
+            $enc = ((Get-TreeKindOf -Entries $Entries -Key (ConvertTo-PrefixKey $dir)) -eq 'private')
         }
         @{ Name = $name; Encrypted = $enc }
     }
@@ -167,4 +181,172 @@ function ConvertTo-EncryptedNames {
         $result[$n] = $parsed[$n]
     }
     return $result
+}
+
+function Get-TreePlaceRoot {
+    # Internal: the entry a tree entry's place is built from. A private entry inside another private entry (a
+    # same-kind nested entry) hangs off the top-most private entry of that chain; anything else is itself.
+    param([Parameter(Mandatory)][hashtable]$TreeEntry)
+    $root = $TreeEntry
+    if ($root.Kind -eq 'private') {
+        while ($null -ne $root.Parent -and $root.Parent.Kind -eq 'private') { $root = $root.Parent }
+    }
+    $root
+}
+
+function Get-TreePlaceParts {
+    # Internal: what a tree entry's place is made of. @{ Root (Get-TreePlaceRoot); Segments (Get-TreePlaceSegments
+    # of a pair root, or of a private root's parent directory); Leaf (a private root's own folder name);
+    # Rel (the entry's path below a private root, split at '\'; empty for the root itself) }.
+    param([Parameter(Mandatory)][hashtable]$TreeEntry, [object[]]$Entries)
+    $root = Get-TreePlaceRoot -TreeEntry $TreeEntry
+    if ($root.Kind -eq 'pair') {
+        return @{ Root = $root; Segments = @(Get-TreePlaceSegments -Entries $Entries -Path $root.Local); Leaf = $null; Rel = @() }
+    }
+    $local = ([string]$root.Local).TrimEnd('\')
+    $cut = $local.LastIndexOf('\')
+    if ($cut -lt 2) { throw ("an encrypted folder cannot be a drive root: '{0}'" -f $root.Local) }
+    $parentDir = $local.Substring(0, $cut)
+    if ($parentDir.Length -eq 2) { $parentDir += '\' }
+    $rel = @()
+    if (-not [object]::ReferenceEquals($root, $TreeEntry)) {
+        $rel = @(([string]$TreeEntry.Local).Substring($root.Key.Length - 1).Split('\') | Where-Object { $_.Length -gt 0 })
+    }
+    @{
+        Root = $root; Segments = @(Get-TreePlaceSegments -Entries $Entries -Path $parentDir)
+        Leaf = $local.Substring($cut + 1); Rel = $rel
+    }
+}
+
+function Get-RemotePlaceNames {
+    # The plain folder names whose encrypted names a tree entry's place needs (its encrypted segments only).
+    # Emitted unrolled; callers wrap in @().
+    param([Parameter(Mandatory)][hashtable]$TreeEntry, [object[]]$Entries)
+    $parts = Get-TreePlaceParts -TreeEntry $TreeEntry -Entries $Entries
+    foreach ($s in $parts.Segments) { if ($s.Encrypted) { [string]$s.Name } }
+}
+
+function Get-RemotePlace {
+    # The entry's bisync path (path2). A pair: <Remote>:<MirrorRoot>/<segments>, each encrypted segment written
+    # with its encrypted name. A private entry whose parent directory is plain:
+    # <PrivateRemote>,remote='<Remote>:<MirrorRoot>/<segments of the parent>':<leaf> (the named crypt remote, its
+    # base overridden: the key never reaches a command line). A private entry inside another private entry: that
+    # region root's place joined with the relative path (no extra names needed). Encrypted names are looked up
+    # only for segments that need one: in -Names (a prefetched name -> encrypted name table) when given, else
+    # through ConvertTo-EncryptedNames. Throws 'crypt-names-failed: ...' when a name cannot be had (-NamesError
+    # is the message used for a name missing from -Names). -Entries: Get-TreeEntries of -Config, if at hand.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][hashtable]$TreeEntry,
+        [object[]]$Entries,
+        [hashtable]$Names,
+        [string]$NamesError
+    )
+    if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+    $parts = Get-TreePlaceParts -TreeEntry $TreeEntry -Entries $Entries
+    $need = [string[]]@($parts.Segments | Where-Object { $_.Encrypted } | ForEach-Object { [string]$_.Name })
+    if ($need.Count -gt 0) {
+        if ($null -eq $Names) { $Names = ConvertTo-EncryptedNames -Config $Config -Names $need }
+        foreach ($n in $need) {
+            if (-not $Names.ContainsKey($n)) {
+                if ($NamesError) { throw $NamesError }
+                throw ("crypt-names-failed: no encrypted name for '{0}'" -f $n)
+            }
+        }
+    }
+    $mapped = @($parts.Segments | ForEach-Object { if ($_.Encrypted) { $Names[[string]$_.Name] } else { [string]$_.Name } })
+    $base = Join-RemotePath ([string]$Config['Remote']) (@([string]$Config['MirrorRoot']) + $mapped)
+    if ($parts.Root.Kind -eq 'pair') { return $base }
+
+    $crypt = [string]$Config['PrivateRemote']
+    if ([string]::IsNullOrWhiteSpace($crypt)) { $crypt = 'private' }
+    $place = '{0},remote={1}:{2}' -f $crypt, (ConvertTo-RcloneQuoted $base), $parts.Leaf
+    if ($parts.Rel.Count -gt 0) { $place = Join-RemoteChild -Base $place -Parts $parts.Rel }
+    $place
+}
+
+function Get-EncryptedNameBatch {
+    # Internal: one ConvertTo-EncryptedNames call for all of -Names. @{ Names (ordinal table of what could be had);
+    # Error ($null, or the crypt-names-failed message: Names then holds only the names already cached) }.
+    param([Parameter(Mandatory)][hashtable]$Config, [string[]]$Names)
+    $list = [string[]]@($Names | Where-Object { $null -ne $_ })
+    try { return @{ Names = (ConvertTo-EncryptedNames -Config $Config -Names $list); Error = $null } }
+    catch {
+        $msg = $_.Exception.Message
+        if (-not $msg.StartsWith('crypt-names-failed')) { throw }
+        $remote = [string]$Config['PrivateRemote']
+        if ([string]::IsNullOrWhiteSpace($remote)) { $remote = 'private' }
+        $t = New-OrdinalTable
+        foreach ($n in $list) {
+            $k = $remote + "`t" + $n
+            if ($null -ne $script:TreeCryptCache -and $script:TreeCryptCache.ContainsKey($k)) { $t[$n] = $script:TreeCryptCache[$k] }
+        }
+        return @{ Names = $t; Error = $msg }
+    }
+}
+
+function Test-TreeRegionRoot {
+    # Internal: a tree entry starts a region when it is not Stopped and its nearest enclosing entry has the other
+    # kind or there is none.
+    param([Parameter(Mandatory)][hashtable]$TreeEntry)
+    (-not $TreeEntry.Stopped) -and ($null -eq $TreeEntry.Parent -or $TreeEntry.Parent.Kind -ne $TreeEntry.Kind)
+}
+
+function Get-SyncRegions {
+    # The Get-SyncFolders items (same order) that are region roots (Test-TreeRegionRoot). Each gets Excludes: one
+    # @{ PcRel; EncLeaf } per entry strictly inside it that is a region root of the other kind or is
+    # (effectively) Stopped or Paused, skipping entries inside an excluded one, sorted by PcRel (ordinal, case-
+    # insensitive). EncLeaf (the encrypted leaf name) is set only for an encrypted entry excluded from a plain
+    # region. A region whose place or excludes could not get encrypted names has CryptError (the message), never
+    # a throw. All names (places and leaves) are fetched in one batch. Emitted unrolled; callers wrap in @().
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+
+    $entries = @(Get-TreeEntries -Config $Config)
+    $plans = New-Object System.Collections.Generic.List[hashtable]
+    $leafNames = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $entries) {
+        if (-not (Test-TreeRegionRoot -TreeEntry $t)) { continue }
+        $cands = @($entries | Where-Object {
+                $_.Key.Length -gt $t.Key.Length -and $_.Key.StartsWith($t.Key, [StringComparison]::Ordinal) -and
+                ((($_.Kind -ne $t.Kind) -and (Test-TreeRegionRoot -TreeEntry $_)) -or $_.Stopped -or $_.Paused)
+            })
+        $items = New-Object System.Collections.Generic.List[hashtable]
+        foreach ($c in $cands) {
+            $inside = $false
+            foreach ($o in $cands) {
+                if ($o.Key.Length -lt $c.Key.Length -and $c.Key.StartsWith($o.Key, [StringComparison]::Ordinal)) { $inside = $true; break }
+            }
+            if ($inside) { continue }
+            $rel = ([string]$c.Local).Substring($t.Key.Length - 1).Trim('\')
+            $leaf = $null
+            if ($t.Kind -eq 'pair' -and $c.Kind -eq 'private') { $leaf = $rel.Substring($rel.LastIndexOf('\') + 1); $leafNames.Add($leaf) }
+            $items.Add(@{ PcRel = $rel; Leaf = $leaf })
+        }
+        $plans.Add(@{ Tree = $t; Items = @($items.ToArray() | Sort-Object -Property @{ Expression = { $_.PcRel.ToUpperInvariant() } }) })
+    }
+
+    $built = Get-SyncFolderItems -Config $Config -Entries $entries -ExtraNames $leafNames.ToArray()
+    foreach ($fi in $built.Items) {
+        $plan = $null
+        foreach ($p in $plans) { if ([object]::ReferenceEquals($p.Tree, $fi.Tree)) { $plan = $p; break } }
+        if ($null -eq $plan) { continue }
+        $folder = $fi.Folder
+        $excludes = New-Object System.Collections.Generic.List[hashtable]
+        foreach ($it in $plan.Items) {
+            $enc = $null
+            if ($null -ne $it.Leaf) {
+                if ($built.Batch.Names.ContainsKey($it.Leaf)) { $enc = $built.Batch.Names[$it.Leaf] }
+                elseif ($null -eq $folder.CryptError) {
+                    $msg = $built.Batch.Error
+                    if (-not $msg) { $msg = "crypt-names-failed: no encrypted name for '{0}'" -f $it.Leaf }
+                    $folder.CryptError = $msg
+                }
+            }
+            $excludes.Add(@{ PcRel = $it.PcRel; EncLeaf = $enc })
+        }
+        $folder.Excludes = $excludes.ToArray()
+        $folder
+    }
 }

@@ -56,7 +56,11 @@ function New-BisyncArgs {
     $day = $Date.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     $remote = [string]$Folder.RemotePath
     $holdLocal = Join-Path (Join-Path $Config.LocalHolding $day) $Folder.HoldLocal
-    $holdRemote = Join-RemoteChild -Base ([string]$Folder.HoldRemote) -Parts @($day, [string]$Folder.Name)
+    # An encrypted folder has no PikPak holding (HoldRemote $null): no --backup-dir2, PikPak's trash takes it.
+    $holdRemote = $null
+    if (-not [string]::IsNullOrEmpty([string]$Folder.HoldRemote)) {
+        $holdRemote = Join-RemoteChild -Base ([string]$Folder.HoldRemote) -Parts @($day, [string]$Folder.Name)
+    }
 
     $a = New-Object System.Collections.Generic.List[string]
     $a.AddRange([string[]]@('bisync', $Folder.Local, $remote))
@@ -65,8 +69,10 @@ function New-BisyncArgs {
         '--conflict-resolve', 'path1',
         '--conflict-loser', 'num',
         '--max-delete', [string]$Config.MaxDeletePercent,
-        '--backup-dir1', $holdLocal,
-        '--backup-dir2', $holdRemote,
+        '--backup-dir1', $holdLocal
+    ))
+    if ($null -ne $holdRemote) { $a.AddRange([string[]]@('--backup-dir2', $holdRemote)) }
+    $a.AddRange([string[]]@(
         '--max-transfer', ($BudgetBytes.ToString([Globalization.CultureInfo]::InvariantCulture) + 'B'),
         '--cutoff-mode', 'cautious',
         '--bwlimit', [string]$Config.BwLimit,
