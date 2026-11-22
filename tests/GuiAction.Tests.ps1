@@ -3719,6 +3719,35 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             @($raw.PrivatePaths)[0].ContainsKey('FromPath') | Should -BeFalse
         }
 
+        It 'finish with restore in the tree layout gives moved folders the PikPak place of their new path' {
+            $c = New-RestoreCase -WithKey
+            $c.Restore.settings['Layout'] = 'tree'
+            $moved = Join-Path (Split-Path -Parent $c.Docs) 'Elsewhere\Vault'
+            $c.Restore.privatePaths[0]['FromPath'] = $c.Vault
+            $c.Restore.privatePaths[0]['Path'] = $moved
+            $c.Restore['encryptedPairs'] = @(@{ Name = 'Inner'; Local = (Join-Path $c.Vault 'Inner'); Remote = (Get-PlainPlace -Path (Join-Path $c.Vault 'Inner')); Priority = 2; Id = $script:Gid9 })
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            $inner = @($raw.Pairs) | Where-Object { $_.Name -eq 'Inner' }
+            $inner.Local | Should -Be (Join-Path $moved 'Inner')
+            $inner.Remote | Should -BeExactly (Get-PlainPlace -Path (Join-Path $moved 'Inner'))
+            # a synced folder placed elsewhere on the restore screen (its backup Remote is the old place)
+            (@($raw.Pairs) | Where-Object { $_.Name -eq 'Docs' }).Remote | Should -BeExactly (Get-PlainPlace -Path $c.Docs)
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $c.ConfigPath)) | Should -BeNullOrEmpty
+        }
+
+        It 'ConvertTo-GuiRestoredEncryptedPairs rewrites a moved pair''s Remote only in the tree layout' {
+            $pairs = @(@{ Name = 'Inner'; Local = 'D:\P\E\Inner'; Remote = 'D/P/E/Inner' })
+            $entries = @(@{ Path = 'F:\New\E'; FromPath = 'D:\P\E'; Name = 'E' })
+            $t = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs $pairs -Entries $entries -Layout 'tree')[0]
+            $t.Local | Should -Be 'F:\New\E\Inner'
+            $t.Remote | Should -BeExactly 'F/New/E/Inner'
+            $f = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs $pairs -Entries $entries)[0]
+            $f.Local | Should -Be 'F:\New\E\Inner'
+            $f.Remote | Should -BeExactly 'D/P/E/Inner'
+        }
+
         It 'finish with restore leaves those folders out when the key was skipped' {
             $c = New-RestoreCase -KeySkipped
             $c.Restore['encryptedPairs'] = @(@{ Name = 'Inner'; Local = (Join-Path $c.Vault 'Inner'); Remote = 'x'; Priority = 2; Id = $script:Gid9 })

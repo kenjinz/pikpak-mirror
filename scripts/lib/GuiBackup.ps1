@@ -283,8 +283,10 @@ function ConvertTo-GuiRestoredEncryptedPairs {
     # The pairs inside restored encrypted folders, ready for the config: only a pair whose Local lies under one of
     # -Entries (restored PrivatePaths entries) is kept, with that part of its path moved to the entry's new Path (the
     # owner may place the folder elsewhere on this PC). An entry's FromPath is where the backup had it; without one
-    # the entry was not moved. The deepest matching entry wins. Emitted unrolled; callers wrap in @().
-    param([AllowNull()][object[]]$Pairs, [AllowNull()][object[]]$Entries)
+    # the entry was not moved. The deepest matching entry wins. With -Layout 'tree' (the restored config's) a moved
+    # pair's Remote becomes the PikPak place of its new path (Get-PlainPlace), as the tree layout requires.
+    # Emitted unrolled; callers wrap in @().
+    param([AllowNull()][object[]]$Pairs, [AllowNull()][object[]]$Entries, [AllowNull()][string]$Layout)
     $targets = New-Object System.Collections.Generic.List[hashtable]
     foreach ($e in @($Entries)) {
         if ($null -eq $e) { continue }
@@ -307,7 +309,10 @@ function ConvertTo-GuiRestoredEncryptedPairs {
         }
         if ($null -eq $best) { continue }
         $copy = @{} + $p
-        if ($best.FromKey -cne $best.ToKey) { $copy['Local'] = $best.ToPath + $local.Substring($best.FromPath.Length) }
+        if ($best.FromKey -cne $best.ToKey) {
+            $copy['Local'] = $best.ToPath + $local.Substring($best.FromPath.Length)
+            if ($Layout -ceq 'tree') { try { $copy['Remote'] = Get-PlainPlace -Path ([string]$copy['Local']) } catch { } }
+        }
         $copy
     }
 }
@@ -395,7 +400,7 @@ function Invoke-GuiActionPrivateRestore {
     $addedPairs = New-Object System.Collections.Generic.List[string]
     $pairList = New-Object System.Collections.Generic.List[object]
     foreach ($x in @(@($raw['Pairs']) | Where-Object { $_ })) { $pairList.Add($x) }
-    $hiddenPairs = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs @(Get-GuiEncryptedPairRows -Rows @(Get-GuiArg $Ctx 'encryptedPairs' @())) -Entries $added.ToArray())
+    $hiddenPairs = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs @(Get-GuiEncryptedPairRows -Rows @(Get-GuiArg $Ctx 'encryptedPairs' @())) -Entries $added.ToArray() -Layout ([string]$raw['Layout']))
     foreach ($hp in $hiddenPairs) {
         $dup = $false
         $hpKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$hp['Local']))
@@ -588,10 +593,14 @@ function New-GuiRestoreSetupConfig {
     $defaults = New-GuiSetupConfig -Folders @() -Preset $Preset -DriveRoot $DriveRoot -Holding $Holding
     # Where the restored encrypted folders are. One whose path cannot be resolved counts as not restored (fail closed).
     $privateKeys = @(Get-GuiPrivateKeys -Entries @($Restore.privatePaths))
+    $layout = [string]$Restore.settings['Layout']
     $pairs = New-Object System.Collections.Generic.List[hashtable]
     foreach ($p in @($Restore.pairs)) {
         $row = @{} + $p
         $row.Remove('Resolved')
+        # In the tree layout a folder's PikPak place follows its path: one placed elsewhere on the restore screen
+        # gets the place of its new path.
+        if ($layout -ceq 'tree') { try { $row['Remote'] = Get-PlainPlace -Path ([string]$row['Local']) } catch { } }
         # A synced folder that held encrypted folders keeps them out of PikPak only through the filter rules of
         # restored PrivatePaths entries under it. With none (key skipped, folder unticked or moved elsewhere) it
         # is restored paused for the key. A folder the owner paused stays paused as it was, so entering the key
@@ -608,7 +617,7 @@ function New-GuiRestoreSetupConfig {
         $priv.Add($c)
     }
     # The synced folders inside the restored encrypted folders (left out of the readable backup), moved with them.
-    $hidden = [hashtable[]]@(ConvertTo-GuiRestoredEncryptedPairs -Pairs @($Restore['encryptedPairs']) -Entries @($Restore.privatePaths))
+    $hidden = [hashtable[]]@(ConvertTo-GuiRestoredEncryptedPairs -Pairs @($Restore['encryptedPairs']) -Entries @($Restore.privatePaths) -Layout $layout)
     $cfg = New-RestoreConfig -Settings $Restore.settings -Pairs $pairs.ToArray() -PrivatePaths $priv.ToArray() -EncryptedPairs $hidden -Defaults $defaults `
         -PathExists { param($p) Test-Path -LiteralPath $p }
     $cfg['Remote'] = $defaults['Remote']
