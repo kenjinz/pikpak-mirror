@@ -74,8 +74,15 @@ Describe 'Reconcile: Get-RegionDirectories lists a region through its filters' -
         $got.Count | Should -Be 4
     }
 
+    It 'applies the filter file case-insensitively, as the sync does' {
+        $root = Join-Path $TestDrive 'r5'
+        foreach ($d in @('e\inner', 'Node_Modules\x', 'keep')) { New-Item -ItemType Directory -Path (Join-Path $root $d) -Force | Out-Null }
+        $region = @{ Kind = 'private'; Local = $root; StateKey = 'k'; Excludes = @() }
+        @(Get-RegionDirectories -Region $region -FilterFile $script:Filter) | Should -Be @('', 'keep')
+    }
+
     It 'throws dir-list-failed when the folder does not exist' {
         $region = @{ Kind = 'private'; Local = (Join-Path $TestDrive 'nope'); StateKey = 'k'; Excludes = @() }
-        { Get-RegionDirectories -Region $region -FilterFile $script:Filter } | Should -Throw 'dir-list-failed:*'
+        { Get-RegionDirectories -Region $region -FilterFile $script:Filter } | Should -Throw 'dir-list-failed: rclone lsf exit code * for *nope'
     }
 }

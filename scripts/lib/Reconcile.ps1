@@ -10,14 +10,13 @@ function Get-RegionDirectories {
         [Parameter(Mandatory)]$Region,
         [Parameter(Mandatory)][string]$FilterFile
     )
-    $args1 = @('lsf', '-R', '--dirs-only', '--filter-from', $FilterFile)
+    $args1 = @('lsf', '-R', '--dirs-only', '--filter-from', $FilterFile, '--ignore-case')
     if ([string]$Region.Kind -eq 'pair') { $args1 += @('--exclude-if-present', '.pikpak-encrypted.json') }
     $args1 += [string]$Region.Local
     $r = Invoke-RcloneOutput -Arguments $args1
     if ([int]$r.ExitCode -ne 0) {
-        $detail = (@($r.Output | Where-Object { $_ }) -join ' ').Trim()
-        if (-not $detail) { $detail = ('rclone lsf exit code {0}' -f $r.ExitCode) }
-        throw ('dir-list-failed: ' + $detail)
+        # Invoke-RcloneOutput drops stderr, so the exit code and the folder are the detail.
+        throw ('dir-list-failed: rclone lsf exit code {0} for {1}' -f $r.ExitCode, [string]$Region.Local)
     }
     $rels = New-Object System.Collections.Generic.List[string]
     foreach ($line in @($r.Output)) {
