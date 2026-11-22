@@ -31,3 +31,110 @@ function Get-RegionDirectories {
     }
     @('') + @($keyed.Values)
 }
+
+function Get-IdIndexPath {
+    param([Parameter(Mandatory)]$Config)
+    [IO.Path]::Combine([string]$Config.StateDir, 'id-index.json')
+}
+
+function Get-IdIndex {
+    # Where each directory ID was last seen on the PC: an ordinal hashtable ID -> @{ Path; Flags; Kind }, read from
+    # <StateDir>\id-index.json. Path is the PC path; Flags one '0'/'1' per segment after the drive ('1' = that
+    # segment is stored encrypted on PikPak); Kind 'pair'|'private'. An empty table when the file is missing; also
+    # when it is unreadable (logged). Malformed entries are dropped. Never throws.
+    param([Parameter(Mandatory)]$Config)
+    $index = New-OrdinalTable
+    $file = Get-IdIndexPath -Config $Config
+    if (-not [IO.File]::Exists($file)) { return $index }
+    try {
+        $text = [IO.File]::ReadAllText($file, (New-Object Text.UTF8Encoding $false))
+        $j = $text | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $j) { throw 'the index file is empty' }
+        foreach ($p in $j.PSObject.Properties) {
+            $v = $p.Value
+            if ($null -eq $v -or $v -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            $path = $v.PSObject.Properties['path']
+            $flags = $v.PSObject.Properties['flags']
+            $kind = $v.PSObject.Properties['kind']
+            if ($null -eq $path -or $null -eq $flags -or $null -eq $kind) { continue }
+            if ($null -eq $path.Value -or $null -eq $flags.Value -or $null -eq $kind.Value) { continue }
+            $k = [string]$kind.Value
+            $f = [string]$flags.Value
+            if ($k -ne 'pair' -and $k -ne 'private') { continue }
+            if ($f -notmatch '^[01]*$' -or [string]::IsNullOrWhiteSpace([string]$path.Value)) { continue }
+            $index[[string]$p.Name] = @{ Path = [string]$path.Value; Flags = $f; Kind = $k }
+        }
+    }
+    catch {
+        try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty: ' + $_.Exception.Message) } catch { }
+        return (New-OrdinalTable)
+    }
+    $index
+}
+
+function Save-IdIndex {
+    # Writes the index to <StateDir>\id-index.json (UTF-8 without BOM): to a .tmp first, then moved over the file.
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Index)
+    $doc = [ordered]@{}
+    foreach ($id in @($Index.Keys | Sort-Object)) {
+        $e = $Index[$id]
+        $doc[[string]$id] = [ordered]@{ path = [string]$e.Path; flags = [string]$e.Flags; kind = [string]$e.Kind }
+    }
+    $text = '{}'
+    if ($doc.Count -gt 0) { $text = ($doc | ConvertTo-Json -Depth 4) }
+    $file = Get-IdIndexPath -Config $Config
+    $dir = [IO.Path]::GetDirectoryName($file)
+    if (-not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $enc = New-Object Text.UTF8Encoding $false
+    $tmp = $file + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, $text, $enc)
+        if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $file) }
+    }
+    finally {
+        if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
+    }
+}
+
+function Get-PlaceFlags {
+    # The flags string of a PC path: one '1' (encrypted) or '0' per segment after the drive.
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Path)
+    $segs = @(Get-PlaceSegments -Config $Config -Path $Path)
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 1; $i -lt $segs.Count; $i++) {
+        if ($segs[$i].Encrypted) { [void]$sb.Append('1') } else { [void]$sb.Append('0') }
+    }
+    $sb.ToString()
+}
+
+function ConvertTo-RawPlace {
+    # The raw PikPak place of a PC path: '<Remote>:<MirrorRoot>/<drive>/<seg>/...', each segment whose flag is '1'
+    # replaced by its encrypted name (one ConvertTo-EncryptedNames call for all of them; its 'crypt-names-failed'
+    # throw propagates). Segments are spelled from -Path as given.
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Flags
+    )
+    $p = ConvertTo-MirrorPath $Path
+    if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
+    $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
+    if ($Flags.Length -ne $segs.Count - 1) {
+        throw ("flags '{0}' do not match the {1} folder segments of '{2}'" -f $Flags, ($segs.Count - 1), $Path)
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add($segs[0].Substring(0, 1))
+    $names = New-Object System.Collections.Generic.List[string]
+    for ($i = 1; $i -lt $segs.Count; $i++) {
+        $parts.Add($segs[$i])
+        if ($Flags[$i - 1] -eq '1') { $names.Add($segs[$i]) }
+    }
+    if ($names.Count -gt 0) {
+        $enc = ConvertTo-EncryptedNames -Config $Config -Names $names.ToArray()
+        for ($i = 1; $i -lt $segs.Count; $i++) {
+            if ($Flags[$i - 1] -eq '1') { $parts[$i] = [string]$enc[$segs[$i]] }
+        }
+    }
+    Join-RemotePath -Remote ([string]$Config.Remote) -Parts (@([string]$Config.MirrorRoot) + $parts.ToArray())
+}

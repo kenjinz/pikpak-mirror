@@ -86,3 +86,118 @@ Describe 'Reconcile: Get-RegionDirectories lists a region through its filters' -
         { Get-RegionDirectories -Region $region -FilterFile $script:Filter } | Should -Throw 'dir-list-failed: rclone lsf exit code * for *nope'
     }
 }
+
+Describe 'Reconcile: ID index and places' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    }
+    BeforeEach {
+        $script:cfg = @{
+            Remote       = 'pikpak'
+            MirrorRoot   = 'PC-Mirror'
+            StateDir     = (Join-Path $TestDrive ('state' + [guid]::NewGuid().ToString('N')))
+            Pairs        = @(
+                @{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 },
+                @{ Name = 'B'; Local = 'D:\Parent\E\B'; Remote = 'D/Parent/E/B'; Priority = 1 }
+            )
+            PrivatePaths = @(@{ Name = 'E'; Path = 'D:\Parent\E' })
+        }
+        New-Item -ItemType Directory -Path $script:cfg.StateDir -Force | Out-Null
+        $script:TreeCryptCache = $null
+    }
+
+    It 'round-trips an index through Save-IdIndex and Get-IdIndex' {
+        $a = [guid]::NewGuid().ToString(); $b = [guid]::NewGuid().ToString()
+        $idx = New-OrdinalTable
+        $idx[$a] = @{ Path = 'D:\Parent\E'; Flags = '01'; Kind = 'private' }
+        $idx[$b] = @{ Path = ('D:\Caf' + [char]0xE9 + ' [x]\it''s'); Flags = '00'; Kind = 'pair' }
+        Save-IdIndex -Config $script:cfg -Index $idx
+        $file = Join-Path $script:cfg.StateDir 'id-index.json'
+        [IO.File]::Exists($file) | Should -BeTrue
+        [IO.File]::Exists($file + '.tmp') | Should -BeFalse
+        $bytes = [IO.File]::ReadAllBytes($file)
+        ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB) | Should -BeFalse
+        $got = Get-IdIndex -Config $script:cfg
+        $got.Count | Should -Be 2
+        $got[$a].Path | Should -Be 'D:\Parent\E'
+        $got[$a].Flags | Should -Be '01'
+        $got[$a].Kind | Should -Be 'private'
+        $got[$b].Path | Should -Be ('D:\Caf' + [char]0xE9 + ' [x]\it''s')
+        $got[$b].Flags | Should -Be '00'
+        $got[$b].Kind | Should -Be 'pair'
+        # Ordinal: an upper-cased ID is a different key.
+        $got.ContainsKey($a.ToUpperInvariant()) | Should -BeFalse
+    }
+
+    It 'saving again replaces the file' {
+        $a = [guid]::NewGuid().ToString()
+        $idx = New-OrdinalTable
+        $idx[$a] = @{ Path = 'D:\x'; Flags = '0'; Kind = 'pair' }
+        Save-IdIndex -Config $script:cfg -Index $idx
+        $idx[$a] = @{ Path = 'D:\y'; Flags = '0'; Kind = 'pair' }
+        Save-IdIndex -Config $script:cfg -Index $idx
+        (Get-IdIndex -Config $script:cfg)[$a].Path | Should -Be 'D:\y'
+        Save-IdIndex -Config $script:cfg -Index (New-OrdinalTable)
+        (Get-IdIndex -Config $script:cfg).Count | Should -Be 0
+    }
+
+    It 'a missing index file gives an empty table without a log line' {
+        Mock Write-MirrorLog { }
+        $got = Get-IdIndex -Config $script:cfg
+        $got.Count | Should -Be 0
+        Should -Invoke Write-MirrorLog -Times 0 -Exactly
+    }
+
+    It 'a corrupt index file gives an empty table, logs it, and does not throw' {
+        Mock Write-MirrorLog { }
+        [IO.File]::WriteAllText((Join-Path $script:cfg.StateDir 'id-index.json'), '{ not json ][')
+        $got = $null
+        { $script:got = Get-IdIndex -Config $script:cfg } | Should -Not -Throw
+        $script:got.Count | Should -Be 0
+        Should -Invoke Write-MirrorLog -Times 1 -Exactly
+    }
+
+    It 'drops entries that are malformed' {
+        Mock Write-MirrorLog { }
+        $a = [guid]::NewGuid().ToString()
+        $json = '{"' + $a + '":{"path":"D:\\ok","flags":"0","kind":"pair"},"bad1":{"path":"D:\\x","flags":"0","kind":"weird"},"bad2":5}'
+        [IO.File]::WriteAllText((Join-Path $script:cfg.StateDir 'id-index.json'), $json)
+        $got = Get-IdIndex -Config $script:cfg
+        $got.Count | Should -Be 1
+        $got[$a].Path | Should -Be 'D:\ok'
+    }
+
+    It 'Get-PlaceFlags marks the encrypted segments after the drive' {
+        Get-PlaceFlags -Config $script:cfg -Path 'D:\Parent\E\B' | Should -Be '010'
+        Get-PlaceFlags -Config $script:cfg -Path 'D:\Parent' | Should -Be '0'
+        Get-PlaceFlags -Config $script:cfg -Path 'D:\' | Should -Be ''
+    }
+
+    It 'ConvertTo-RawPlace swaps flagged segments for their encrypted names with one rclone call' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("E `t enc-E") } }
+        ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E\B' -Flags '010' | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'cryptdecode' -and $Arguments -contains 'E' }
+    }
+
+    It 'ConvertTo-RawPlace encrypts several flagged segments in a single call' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("E `t enc-E", "B `t enc-B") } }
+        ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E\B' -Flags '011' | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/enc-B'
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+    }
+
+    It 'ConvertTo-RawPlace with all-zero flags makes no rclone call and spells the path as given' {
+        Mock Invoke-RcloneOutput { throw 'must not be called' }
+        ConvertTo-RawPlace -Config $script:cfg -Path 'd:\Parent\Some Dir\' -Flags '00' | Should -Be 'pikpak:PC-Mirror/d/Parent/Some Dir'
+        ConvertTo-RawPlace -Config $script:cfg -Path 'D:\' -Flags '' | Should -Be 'pikpak:PC-Mirror/D'
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+
+    It 'ConvertTo-RawPlace lets a crypt-names-failed throw propagate' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
+        { ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E' -Flags '01' } | Should -Throw 'crypt-names-failed*'
+    }
+
+    It 'ConvertTo-RawPlace rejects flags that do not match the path' {
+        { ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E' -Flags '0' } | Should -Throw
+    }
+}
