@@ -253,7 +253,9 @@ function Get-TreePlaceParts {
         return @{ Root = $root; Segments = @(Get-TreePlaceSegments -Entries $Entries -Path $root.Local); Leaf = $null; Rel = @() }
     }
     $all = @(Get-TreePlaceSegments -Entries $Entries -Path $root.Local)
-    if ($all.Count -lt 2) { throw ("an encrypted folder cannot be a drive root: '{0}'" -f $root.Local) }
+    if ($all.Count -lt 2) {
+        throw ("place-invalid: encrypted folder '{0}' is a drive root and has no parent folder to place it in." -f $root.Local)
+    }
     $rel = @()
     if (-not [object]::ReferenceEquals($root, $TreeEntry)) {
         # spelled like every other path of the tree (crypt encrypts these names too)
@@ -278,7 +280,8 @@ function Get-RemotePlace {
     # region root's place joined with the relative path (no extra names needed). Encrypted names are looked up
     # only for segments that need one: in -Names (a prefetched name -> encrypted name table) when given, else
     # through ConvertTo-EncryptedNames. Throws 'crypt-names-failed: ...' when a name cannot be had (-NamesError
-    # is the message used for a name missing from -Names). -Entries: Get-TreeEntries of -Config, if at hand.
+    # is the message used for a name missing from -Names), 'place-invalid: ...' when the entry has no place (an
+    # encrypted folder that is a drive root). -Entries: Get-TreeEntries of -Config, if at hand.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,

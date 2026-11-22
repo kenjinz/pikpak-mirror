@@ -227,6 +227,45 @@ Describe 'Tree places and regions' {
         $c = $cfg.Clone(); $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'Z'; Path = 'D:\Parent\E\B\Z' })
         (@(Get-SyncFolders -Config $c) | Where-Object Name -eq 'Z').RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent/enc-E/B':Z"
     }
+    It 'places a private folder inside a plain folder inside a private folder inside a plain folder' {
+        # private Z in pair B in private E in pair P: Z's base holds enc(E) (encrypted) and B (plain), never enc(B)
+        $c = $cfg.Clone(); $c.PrivatePaths = @($cfg.PrivatePaths) + @(@{ Name = 'Z'; Path = 'D:\Parent\E\B\Z' })
+        @(Test-MirrorConfig -Config @{
+                Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+                LocalHolding = 'C:\hold'; StateDir = 'C:\State'; DailyBudgetGB = 8; MonthlyBudgetGB = 250; HoldingDays = 30
+                Pairs = $c.Pairs; PrivatePaths = $c.PrivatePaths }).Count | Should -Be 0
+        $f = @(Get-SyncFolders -Config $c)
+        $z = $f | Where-Object Name -eq 'Z'
+        $z.RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Parent/enc-E/B':Z"
+        $z.RemotePath | Should -Not -BeLike '*enc-B*'
+        $z.Depth | Should -Be 3
+        $z.TopPriority | Should -Be 1
+        $null = @(Get-SyncRegions -Config $c)
+        (($f | Where-Object Name -eq 'B').RemotePath) | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
+        $z.CryptError | Should -BeNullOrEmpty
+    }
+    It 'a private folder that is a drive root has no place: PlaceError, never a throw' {
+        $c = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            Pairs = @(@{ Name = 'Docs'; Local = 'C:\Docs'; Remote = 'C/Docs'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'Whole'; Path = 'D:\' }, @{ Name = 'Inner'; Path = 'D:\x\Inner' }) }
+        $f = @{}
+        { $script:got = @(Get-SyncFolders -Config $c) } | Should -Not -Throw
+        $f = $script:got
+        $f.Count | Should -Be 3
+        foreach ($n in 'Whole', 'Inner') {
+            $i = $f | Where-Object Name -eq $n
+            $i.RemotePath | Should -BeNullOrEmpty
+            $i.PlaceError | Should -BeLike 'place-invalid:*drive root*'
+            $i.CryptError | Should -BeNullOrEmpty
+        }
+        $d = $f | Where-Object Name -eq 'Docs'
+        $d.PlaceError | Should -BeNullOrEmpty
+        $d.RemotePath | Should -Be 'pikpak:PC-Mirror/C/Docs'
+        { $script:gotR = @(Get-SyncRegions -Config $c) } | Should -Not -Throw
+        $w = $script:gotR | Where-Object Name -eq 'Whole'
+        $w.PlaceError | Should -BeLike 'place-invalid:*'
+        $w.RemotePath | Should -BeNullOrEmpty
+    }
     It 'keeps the folder keys and adds the tree keys' {
         $f = @(Get-SyncFolders -Config $cfg)
         $b = $f | Where-Object Name -eq 'B'

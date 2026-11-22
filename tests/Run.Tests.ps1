@@ -1200,7 +1200,6 @@ Describe 'Invoke-MirrorRun' {
     }
 
     It 'skips a folder whose encrypted names cannot be had, with a crypt-names-failed issue, and syncs the others' {
-        # (until Task 7 the config refuses a pair inside an encrypted folder, so the item comes from Get-SyncFolders)
         $root = New-TestRoot
         $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Inner'; Priority = 2 })
         Set-Confirmed $cfg
@@ -1220,6 +1219,28 @@ Describe 'Invoke-MirrorRun' {
         $issue.Count | Should -Be 1
         $issue[0].Pair | Should -BeExactly 'Inner'
         $issue[0].Message | Should -BeExactly 'crypt-names-failed: rclone cryptdecode exited with code 1'
+    }
+
+    It 'skips a folder that has no PikPak place (PlaceError) with a place-invalid issue, and syncs the others' {
+        $root = New-TestRoot
+        $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Inner'; Priority = 2 })
+        Set-Confirmed $cfg
+        $items = @(Get-SyncFolders -Config $cfg)
+        $inner = @($items | Where-Object { $_.Name -eq 'Inner' })[0]
+        $inner.RemotePath = $null
+        $inner.PlaceError = "place-invalid: encrypted folder 'D:\' is a drive root and has no parent folder to place it in."
+        $script:fakeFolders = $items
+        Mock Get-SyncFolders { $script:fakeFolders }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        @($b | Where-Object { [string]::IsNullOrEmpty($_[2]) }).Count | Should -Be 0
+        @($b | ForEach-Object { $_[1] }) | Should -Not -Contain $cfg.Pairs[1].Local
+        @($b | ForEach-Object { $_[1] }) | Should -Contain $cfg.Pairs[0].Local
+        $i = (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo
+        $issue = @($i.Issues | Where-Object { $_.Kind -eq 'place-invalid' })
+        $issue.Count | Should -Be 1
+        $issue[0].Pair | Should -BeExactly 'Inner'
+        $issue[0].Message | Should -BeLike 'place-invalid:*drive root*'
     }
 
     It 'skips a pair whose nested encrypted folder has no encrypted name: no filter file, no bisync, state untouched, others sync' {

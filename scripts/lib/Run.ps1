@@ -34,7 +34,9 @@ function New-SyncFolder {
     # Remote (a pair's plain place, Get-PlainPlace of its Local; $null for an encrypted folder), Id (the folder
     # ID; $null when the entry has none), Paused / Stopped ([bool], effective: its own or an enclosing entry's),
     # Depth (number of enclosing entries), TopPriority (Priority of the top-most enclosing entry, itself when
-    # top-level; 0 for an encrypted one), CryptError ($null or a crypt-names-failed message). An encrypted
+    # top-level; 0 for an encrypted one), CryptError ($null or a crypt-names-failed message), PlaceError ($null or a
+    # place-invalid message: the folder has no place at all, an encrypted folder at a drive root; RemotePath is
+    # $null then). An encrypted
     # folder's state key and holding folder carry a 'private' prefix, so a synced folder and an encrypted folder
     # of the same Name never share anything.
     # Takes a Get-TreeEntries item (-TreeEntry), or a config entry (-Pair / -Private) whose tree entry is looked
@@ -74,19 +76,21 @@ function New-SyncFolder {
     $topPriority = 0
     if ($top.Kind -eq 'pair') { $topPriority = [int]$top.Entry['Priority'] }
 
-    $place = $null; $cryptError = $null
+    $place = $null; $cryptError = $null; $placeError = $null
     $placeArgs = @{ Config = $Config; TreeEntry = $TreeEntry; Entries = $Entries }
     if ($PSBoundParameters.ContainsKey('Names')) { $placeArgs.Names = $Names; $placeArgs.NamesError = $NamesError }
     try { $place = Get-RemotePlace @placeArgs }
     catch {
-        if (-not $_.Exception.Message.StartsWith('crypt-names-failed')) { throw }
-        $cryptError = $_.Exception.Message
+        $msg = $_.Exception.Message
+        if ($msg.StartsWith('place-invalid')) { $placeError = $msg }
+        elseif ($msg.StartsWith('crypt-names-failed')) { $cryptError = $msg }
+        else { throw }
     }
 
     $f = @{
         Kind = $TreeEntry.Kind; Name = [string]$e['Name']; RemotePath = $place; Id = $id
         Paused = [bool]$TreeEntry.Paused; Stopped = [bool]$TreeEntry.Stopped
-        Depth = $depth; TopPriority = $topPriority; CryptError = $cryptError
+        Depth = $depth; TopPriority = $topPriority; CryptError = $cryptError; PlaceError = $placeError
     }
     if ($TreeEntry.Kind -eq 'private') {
         $f.Local = [string]$e['Path']
@@ -113,7 +117,12 @@ function Get-SyncFolderItems {
     param([Parameter(Mandatory)][hashtable]$Config, [object[]]$Entries, [string[]]$ExtraNames = @())
     if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
     $need = New-Object System.Collections.Generic.List[string]
-    foreach ($t in $Entries) { foreach ($n in @(Get-RemotePlaceNames -TreeEntry $t -Entries $Entries)) { $need.Add($n) } }
+    foreach ($t in $Entries) {
+        $names = @()
+        try { $names = @(Get-RemotePlaceNames -TreeEntry $t -Entries $Entries) }
+        catch { if (-not $_.Exception.Message.StartsWith('place-invalid')) { throw } }   # New-SyncFolder reports it
+        foreach ($n in $names) { $need.Add($n) }
+    }
     foreach ($n in @($ExtraNames)) { if ($null -ne $n) { $need.Add($n) } }
     $batch = Get-EncryptedNameBatch -Config $Config -Names $need.ToArray()
 
@@ -135,8 +144,8 @@ function Get-SyncFolderItems {
 function Get-SyncFolders {
     # Every configured folder (one per config entry, stopped ones included), as New-SyncFolder items: by
     # TopPriority (top-level encrypted folders 0, else the top-level synced folder's Priority), then the top-level
-    # folder's Name, then Depth (a folder before the ones inside it). Never throws over encrypted names: such an
-    # item has RemotePath $null and CryptError. Emitted unrolled; callers wrap in @().
+    # folder's Name, then Depth (a folder before the ones inside it). Never throws over encrypted names or a
+    # missing place: such an item has RemotePath $null and CryptError or PlaceError. Emitted unrolled; callers wrap in @().
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
     foreach ($row in (Get-SyncFolderItems -Config $Config).Items) { $row.Folder }
@@ -415,6 +424,15 @@ function Invoke-MirrorRun {
                 & $notify $key 'crypt-names-failed' $msg
                 $skipped.Add($key)
                 & $addIssue $name 'crypt-names-failed' $msg $null $isPrivate
+                continue
+            }
+            # It has no place in PikPak at all (an encrypted folder at a drive root): nothing is synced.
+            if (-not [string]::IsNullOrEmpty([string]$folder.PlaceError)) {
+                $null = $attempted.Add($key)
+                $msg = [string]$folder.PlaceError
+                & $notify $key 'place-invalid' $msg
+                $skipped.Add($key)
+                & $addIssue $name 'place-invalid' $msg $null $isPrivate
                 continue
             }
             if (-not (Test-Path -LiteralPath $folder.Local -PathType Container)) {
