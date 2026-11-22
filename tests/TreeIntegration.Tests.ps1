@@ -71,6 +71,12 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         # followed by the whole PC path again: with the long GUID folder twice that name passes Windows' 255-character
         # limit ("The filename, directory name, or volume label syntax is incorrect"). The short spelling keeps it under.
         $script:Root = (New-Object -ComObject Scripting.FileSystemObject).GetFolder([string]$TestDrive).ShortPath
+        # Without 8.3 names ShortPath is the long path itself: the suite is skipped (see the It) instead of failing
+        # opaquely inside bisync.
+        $script:SkipReason = $null
+        if ([string]::IsNullOrEmpty($script:Root) -or $script:Root.Length -gt (([string]$TestDrive).Length - 20)) {
+            $script:SkipReason = ("8.3 names are off on this volume (short path '{0}'); the bisync listing-name length limit would be hit" -f $script:Root)
+        }
 
         # The throwaway remotes.
         $script:Cloud = Join-Path $script:Root 'cloud'
@@ -123,10 +129,13 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
     AfterAll {
         $script:TreeCryptCache = $null
         Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
-        foreach ($k in @($script:SavedEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedEnv[$k] }
+        if ($script:SavedEnv) {
+            foreach ($k in @($script:SavedEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedEnv[$k] }
+        }
     }
 
     It 'syncs the plain, encrypted and nested plain folder to their tree places in two runs' {
+        if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
         Assert-ThrowawayConfig
         $r1 = Invoke-MirrorRun -Config $script:Cfg -Now (Get-Date)
         @($r1.Errors) | Should -BeNullOrEmpty
@@ -171,6 +180,12 @@ Describe 'TreeIntegration: end-to-end tree sync with real rclone' -Skip:$script:
         @($script:CloudListing | Where-Object { (Split-Path $_ -Leaf) -ceq 'e.txt' }) | Should -BeNullOrEmpty
         # B exists exactly once (inside enc(E)) and its file once
         @($script:CloudListing | Where-Object { (Split-Path $_ -Leaf) -ceq 'b.txt' }).Count | Should -Be 1
+
+        # the PC files are untouched
+        [IO.File]::ReadAllText((Join-Path $script:Parent 's1.txt')) | Should -BeExactly 'plain one'
+        [IO.File]::ReadAllText((Join-Path $script:Parent 's2.txt')) | Should -BeExactly 'plain two'
+        [IO.File]::ReadAllText((Join-Path $script:E 'e.txt')) | Should -BeExactly 'secret e'
+        [IO.File]::ReadAllText((Join-Path $script:B 'b.txt')) | Should -BeExactly 'plain b'
 
         # the PC tree gained no directory (no encrypted name came down)
         Get-RelDirs $script:Pc | Should -Be $script:PcDirsBefore
