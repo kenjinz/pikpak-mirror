@@ -377,3 +377,68 @@ function ConvertTo-RawPlace {
     }
     Join-RemotePath -Remote ([string]$Config.Remote) -Parts (@([string]$Config.MirrorRoot) + $parts.ToArray())
 }
+
+function Get-ReconcilePlan {
+    # Which PikPak folders must move so PikPak mirrors the PC tree, from the run's directories and the index.
+    #   -Dirs:  Update-DirectoryIds .Dirs (all regions): @{ Path; Id; Kind; Flags; New; ... }.
+    #   -Index: Get-IdIndex (ID -> @{ Path; Flags; Kind }).
+    # Returns @{ Moves = @(@{ Id; FromPath; FromFlags; ToPath; ToFlags; CaseOnly }); Unknown = @(<Id>) }, pure.
+    # Directories are judged ancestor-first (by depth, across regions). An indexed, not-new directory is skipped when
+    # its index path and flags are exactly its current ones, when the index entry's Kind differs (a kind change is
+    # never reconciled), or when a move already planned for an ancestor explains it: its index path lies under that
+    # move's FromPath and its path relative to that is the same as its current path relative to the move's ToPath
+    # (names compared exactly, so a case-only rename of a child is still its own move), with equal flags for the
+    # tail. Otherwise it is a move; CaseOnly when the two paths differ only in case. Unknown: IDs of directories that
+    # are neither new nor indexed.
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Dirs,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index
+    )
+    $moves = New-Object System.Collections.Generic.List[object]
+    $unknown = New-Object System.Collections.Generic.List[string]
+    $ordered = @(
+        for ($n = 0; $n -lt $Dirs.Count; $n++) {
+            $k = ConvertTo-PrefixKey ([string]$Dirs[$n].Path)
+            [pscustomobject]@{ N = $n; Depth = ($k.Length - $k.Replace('\', '').Length); Dir = $Dirs[$n]; Key = $k }
+        }
+    ) | Sort-Object -Property Depth, N
+    $planned = New-Object System.Collections.Generic.List[object]
+    foreach ($o in $ordered) {
+        $d = $o.Dir
+        if ([bool]$d.New) { continue }
+        $id = [string]$d.Id
+        if (-not $Index.ContainsKey($id)) { $unknown.Add($id); continue }
+        $e = $Index[$id]
+        if ([string]$e.Kind -ne [string]$d.Kind) { continue }
+        $path = [string]$d.Path
+        $flags = [string]$d.Flags
+        if ([string]$e.Path -ceq $path -and [string]$e.Flags -ceq $flags) { continue }
+
+        $explained = $false
+        $idxKey = ConvertTo-PrefixKey ([string]$e.Path)
+        foreach ($m in $planned) {
+            if (-not ($o.Key.Length -gt $m.ToKey.Length -and $o.Key.StartsWith($m.ToKey, [StringComparison]::OrdinalIgnoreCase))) { continue }
+            if (-not ($idxKey.Length -gt $m.FromKey.Length -and $idxKey.StartsWith($m.FromKey, [StringComparison]::OrdinalIgnoreCase))) { continue }
+            $curTail = $path.TrimEnd('\').Substring($m.ToKey.Length)
+            $oldTail = ([string]$e.Path).TrimEnd('\').Substring($m.FromKey.Length)
+            if ($curTail -cne $oldTail) { continue }
+            $curFlags = ''
+            if ($flags.Length -ge $m.ToSegs) { $curFlags = $flags.Substring($m.ToSegs) }
+            $oldFlags = ''
+            if (([string]$e.Flags).Length -ge $m.FromSegs) { $oldFlags = ([string]$e.Flags).Substring($m.FromSegs) }
+            if ($curFlags -ceq $oldFlags) { $explained = $true; break }
+        }
+        if ($explained) { continue }
+
+        $moves.Add(@{
+                Id = $id; FromPath = [string]$e.Path; FromFlags = [string]$e.Flags; ToPath = $path; ToFlags = $flags
+                CaseOnly = ([string]$e.Path).Equals($path, [StringComparison]::OrdinalIgnoreCase)
+            })
+        # Segments after the drive: the key's backslashes less the drive's.
+        $planned.Add(@{
+                ToKey = $o.Key; FromKey = $idxKey
+                ToSegs = $o.Depth - 1; FromSegs = ($idxKey.Length - $idxKey.Replace('\', '').Length) - 1
+            })
+    }
+    @{ Moves = $moves.ToArray(); Unknown = $unknown.ToArray() }
+}
