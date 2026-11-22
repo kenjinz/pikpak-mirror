@@ -100,16 +100,18 @@ Describe 'Tree encrypted names' {
         Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } }
         $script:TreeCryptCache = @{}
         { ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('X') } | Should -Throw 'crypt-names-failed*'
+        $script:TreeCryptCache.Count | Should -Be 0
     }
     It 'throws crypt-names-failed when a name is missing from the output' {
         Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("A `t aaa") } }
         $script:TreeCryptCache = @{}
         { ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('A', 'B') } | Should -Throw 'crypt-names-failed*'
+        $script:TreeCryptCache.Count | Should -Be 0
     }
     It 'asks rclone only for names that are not cached, and keeps names with spaces and diacritics' {
         $name = 'Caf' + [char]0xE9 + ' [x] it''s'
         Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("$name `t zzz") } }
-        $script:TreeCryptCache = @{}
+        $script:TreeCryptCache = New-OrdinalTable
         $script:TreeCryptCache['private' + "`t" + 'A'] = 'aaa'
         $r = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('A', $name)
         $r['A'] | Should -Be 'aaa'
@@ -121,5 +123,18 @@ Describe 'Tree encrypted names' {
         $script:TreeCryptCache = @{}
         (ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @()).Count | Should -Be 0
         Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+    }
+    It 'keeps names that differ only in case apart (rclone crypt is case-sensitive)' {
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @("Foo `t upper111", "foo `t lower222") } }
+        $script:TreeCryptCache = @{}
+        $r = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('Foo', 'foo')
+        $r['Foo'] | Should -BeExactly 'upper111'
+        $r['foo'] | Should -BeExactly 'lower222'
+        $r.Count | Should -Be 2
+        # served from the cache the second time, still apart
+        $r2 = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('foo', 'Foo')
+        $r2['Foo'] | Should -BeExactly 'upper111'
+        $r2['foo'] | Should -BeExactly 'lower222'
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments -ccontains 'Foo' -and $Arguments -ccontains 'foo' }
     }
 }

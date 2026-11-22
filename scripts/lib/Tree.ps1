@@ -109,26 +109,41 @@ function Get-PlaceSegments {
     }
 }
 
-$script:TreeCryptCache = @{}
+function New-OrdinalTable {
+    # rclone crypt names are case-sensitive ('Foo' and 'foo' are different folders), so these tables must be too.
+    New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
+}
+
+$script:TreeCryptCache = New-OrdinalTable
 
 function ConvertTo-EncryptedNames {
-    # Plain folder names -> rclone crypt (standard) names, as a hashtable name -> encrypted name. rclone has no
-    # 'cryptencode', so the names go through `cryptdecode --reverse <PrivateRemote>:` (the key stays in rclone.conf,
+    # Plain folder names -> rclone crypt (standard) names, as a case-sensitive hashtable name -> encrypted name. rclone has
+    # no 'cryptencode', so the names go through `cryptdecode --reverse <PrivateRemote>:` (the key stays in rclone.conf,
     # never on the command line). Results are cached for the life of the process; only uncached names are asked for.
-    # Throws 'crypt-names-failed: <detail>' on a non-zero exit or when a name is missing from the output.
+    # Throws 'crypt-names-failed: <detail>' on a non-zero exit or when a name is missing from the output; the whole
+    # output is validated before anything is cached, so a failure leaves the cache untouched.
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names)
 
     $remote = [string]$Config.PrivateRemote
     if ([string]::IsNullOrWhiteSpace($remote)) { $remote = 'private' }
-    if ($null -eq $script:TreeCryptCache) { $script:TreeCryptCache = @{} }
 
-    $result = @{}
+    # A missing or case-insensitive cache (e.g. reset to @{}) is replaced, never used.
+    $ok = ($null -ne $script:TreeCryptCache)
+    if ($ok) {
+        $script:TreeCryptCache['pRoBe'] = 1
+        $ok = -not $script:TreeCryptCache.ContainsKey('PROBE')
+        $script:TreeCryptCache.Remove('pRoBe')
+    }
+    if (-not $ok) { $script:TreeCryptCache = New-OrdinalTable }
+
+    $result = New-OrdinalTable
     $missing = New-Object System.Collections.Generic.List[string]
+    $seen = New-OrdinalTable
     foreach ($n in $Names) {
         $key = $remote + "`t" + $n
         if ($script:TreeCryptCache.ContainsKey($key)) { $result[$n] = $script:TreeCryptCache[$key] }
-        elseif (-not $missing.Contains($n)) { $missing.Add($n) }
+        elseif (-not $seen.ContainsKey($n)) { $seen[$n] = $true; $missing.Add($n) }
     }
     if ($missing.Count -eq 0) { return $result }
 
@@ -136,7 +151,7 @@ function ConvertTo-EncryptedNames {
     $r = Invoke-RcloneOutput -Arguments (@('cryptdecode', '--reverse', ($remote + ':'), '--') + $missing.ToArray())
     if ($r.ExitCode -ne 0) { throw ('crypt-names-failed: rclone cryptdecode exited with code {0}' -f $r.ExitCode) }
 
-    $parsed = @{}
+    $parsed = New-OrdinalTable
     foreach ($line in @($r.Output)) {
         $i = ([string]$line).IndexOf("`t")
         if ($i -lt 0) { continue }
@@ -146,6 +161,8 @@ function ConvertTo-EncryptedNames {
         if (-not $parsed.ContainsKey($n) -or [string]::IsNullOrEmpty($parsed[$n])) {
             throw ("crypt-names-failed: no encrypted name returned for '{0}'" -f $n)
         }
+    }
+    foreach ($n in $missing) {
         $script:TreeCryptCache[$remote + "`t" + $n] = $parsed[$n]
         $result[$n] = $parsed[$n]
     }
