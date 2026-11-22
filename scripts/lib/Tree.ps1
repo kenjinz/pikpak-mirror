@@ -38,7 +38,7 @@ function Get-TreeEntries {
         $best = $null
         foreach ($other in $items) {
             if ($other.Key.Length -ge $item.Key.Length) { continue }
-            if (-not $item.Key.StartsWith($other.Key)) { continue }
+            if (-not $item.Key.StartsWith($other.Key, [StringComparison]::Ordinal)) { continue }
             if ($null -eq $best -or $other.Key.Length -gt $best.Key.Length) { $best = $other }
         }
         $item.Parent = $best
@@ -67,7 +67,7 @@ function Get-DirectoryKind {
     $key = ConvertTo-PrefixKey (ConvertTo-MirrorPath $Path)
     $best = $null
     foreach ($t in @(Get-TreeEntries -Config $Config)) {
-        if (-not $key.StartsWith($t.Key)) { continue }
+        if (-not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
         if ($null -eq $best -or $t.Key.Length -gt $best.Key.Length) { $best = $t }
     }
     if ($null -eq $best) { return 'pair' }

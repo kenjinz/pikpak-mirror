@@ -65,6 +65,22 @@ Describe 'Tree model' {
         ($s | ForEach-Object { '{0}:{1}' -f $_.Name, $_.Encrypted }) -join ' ' |
             Should -Be 'D:False Parent:False E:True B:False'
     }
+    It 'handles names with quotes, brackets, braces, spaces and diacritics' {
+        $parent = 'D:\Caf' + [char]0xE9 + ' [x]\it''s {1}'
+        $child = $parent + '\se-cret [y]'
+        $c = @{
+            Pairs        = @(@{ Name = 'Odd'; Local = $parent; Remote = 'x'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'Sec'; Path = $child })
+        }
+        $sec = @(Get-TreeEntries -Config $c | Where-Object { $_.Entry.Name -eq 'Sec' })[0]
+        $sec.Parent.Entry.Name | Should -Be 'Odd'
+        Get-DirectoryKind -Config $c -Path ($child + '\inner') | Should -Be 'private'
+        Get-DirectoryKind -Config $c -Path ($parent + '\other') | Should -Be 'pair'
+        Get-PlainPlace -Path $child | Should -Be ('D/Caf' + [char]0xE9 + ' [x]/it''s {1}/se-cret [y]')
+        $s = @(Get-PlaceSegments -Config $c -Path $child)
+        ($s | ForEach-Object { '{0}={1}' -f $_.Name, $_.Encrypted }) -join '|' |
+            Should -Be ('D=False|Caf' + [char]0xE9 + ' [x]=False|it''s {1}=False|se-cret [y]=True')
+    }
     It 'a drive-root path has the drive as its only segment' {
         $s = @(Get-PlaceSegments -Config $cfg -Path 'D:\')
         $s.Count | Should -Be 1
