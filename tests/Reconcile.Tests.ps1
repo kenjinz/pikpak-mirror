@@ -244,6 +244,18 @@ Describe 'Reconcile: ID index and places' {
         ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E\B' -Flags '010' -Entries $entries | Should -Be 'pikpak:PC-Mirror/D/Parent/enc-E/B'
     }
 
+    It 'ConvertTo-RawPlace -AsGiven keeps the given case of every segment, also under an 8.3 short folder name' {
+        $long = Join-Path $TestDrive 'A long folder name for 8dot3'
+        New-Item -ItemType Directory -Path (Join-Path $long 'y\X') -Force | Out-Null
+        $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($long).ShortPath
+        if ($short -ceq $long) { Set-ItResult -Skipped -Because '8.3 names are off on this volume'; return }
+        $given = Join-Path $short 'y\x'
+        $flags = '0' * (@($given.Split('\') | Where-Object { $_ }).Count - 1)
+        $raw = ConvertTo-RawPlace -Config $script:cfg -Path $given -Flags $flags -AsGiven
+        $raw | Should -BeLike '*/A long folder name for 8dot3/y/x'
+        $raw.EndsWith('/y/x', [StringComparison]::Ordinal) | Should -BeTrue
+    }
+
     It 'ConvertTo-RawPlace rejects flags that do not match the path' {
         { ConvertTo-RawPlace -Config $script:cfg -Path 'D:\Parent\E' -Flags '0' } | Should -Throw
     }

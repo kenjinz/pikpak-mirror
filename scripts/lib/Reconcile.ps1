@@ -488,6 +488,12 @@ function ConvertTo-RawPlace {
         $p = ConvertTo-MirrorPath $Path
         if ($p -notmatch '^[A-Za-z]:\\') { throw ("not a drive path: '{0}'" -f $Path) }
         $segs = @($p.Split('\') | Where-Object { $_.Length -gt 0 })
+        # Canonicalising an 8.3 short name (GetFullPath) also respells every existing segment the way the disk
+        # has it now; a segment that only changed case (a case-only rename) keeps the spelling given.
+        $given = @($Path.Replace('/', '\').Split('\') | Where-Object { $_.Length -gt 0 })
+        if ($given.Count -eq $segs.Count) {
+            for ($i = 1; $i -lt $segs.Count; $i++) { if ($segs[$i] -ieq $given[$i]) { $segs[$i] = $given[$i] } }
+        }
     }
     else {
         if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
