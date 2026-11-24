@@ -250,6 +250,33 @@ PC folders, so migration moves everything. If a folder with no PC connection is 
 app lists it by its real name and asks the owner: keep it (moved to `PC-Mirror/_unconnected/`, still
 encrypted) or delete it. `PC-Private` is deleted only after every such folder is answered.
 
+## Decisions added during the build (2026-11-22 to 2026-11-24)
+
+The full lists with reasons are in `docs/superpowers/notes/2026-11-22-mirror-tree-part1-carryover.md` (R1–R13) and
+`docs/superpowers/notes/2026-11-22-mirror-tree-part2-carryover.md` (R1–R17). The ones an owner would notice:
+
+- **A folder moved into a folder whose sync will not run this time** (paused, skipped, or not selected) waits: the
+  move inside PikPak is held back and the sync it came from is skipped (`move-deferred`) until both can sync. A
+  folder moved into a paused folder therefore waits until resume instead of being re-uploaded. *(Controller's
+  default; the owner may revisit.)*
+- **Paused folders get their ID files on the PC** (nothing is uploaded), so moves into them are noticed.
+- **Copied folders:** the copy at the recorded place keeps its IDs, the other gets new ones; when the app cannot
+  tell, every folder tied to that copy waits and the owner gets one question per copied folder. When neither copy was
+  ever synced, the first in sync order keeps the IDs.
+- **A failed PikPak search, failed move or unsettled copy never leads to an upload as new:** those folders wait.
+- **A set-up folder's recorded kind is never relabelled**; a plain set-up folder moved into an encrypted one is
+  skipped with a warning.
+- **IDs created on this PC are never searched for in PikPak**, and an ID searched once without result is not searched
+  again, so normal runs make no extra PikPak requests.
+- **A move marks the touched syncs for a careful first sync** (merge, deletes nothing) until one succeeds.
+- **Removing (today's "Stop syncing") a plain folder nested in an encrypted one** leaves its marker, so the
+  encrypted parent no longer syncs it — consistent with "stop means stop"; Part 4 makes it visible as a stopped
+  entry with Start sync.
+- **Folders whose PC path is longer than about 108 characters** fail to sync (rclone's listing file name hits the
+  255-character limit); loud, no data loss. Part 4 adds a warning in the add box.
+- **Merge gate (owner, 2026-11-24):** the branch is merged to `main` only after Part 3 is built and the live
+  migration has succeeded.
+
 ## Left to the builder
 
 - Exact ID file name and body; on-the-fly vs named crypt remotes; how the index is stored in state.

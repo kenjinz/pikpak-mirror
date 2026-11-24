@@ -47,6 +47,19 @@ findings were fixed or ruled on (rulings listed in the two carry-over notes).
    Part 4 items in both carry-over notes; an add-box warning for long paths (bisync listing-name limit, ~108
    characters, Part 1 R10).
 
+5. **Update the owner-facing docs for the new layout** (with Part 3, before merging): `docs/RECOVERY.md`,
+   `docs/README.md`, `docs/HANDOFF.md` and `README.md` still describe `PC-Private`, `private:<Name>`,
+   `private:_holding` and per-folder `Remote` values (18 places). After migration their restore steps would be wrong:
+   encrypted folders live at `PC-Mirror/<path>/<encrypted name>` and are read through
+   `private,remote='pikpak:PC-Mirror/<parent>':<leaf>`; encrypted folders have no PikPak holding; IDs live in
+   `.pikpak-id` files and `<StateDir>\id-index.json`.
+
+## Where every decision is written down
+
+- Owner decisions and the design: the spec, including its section *Decisions added during the build*.
+- Every controller ruling with reasons and costs: the two carry-over notes (Part 1 R1–R13, Part 2 R1–R17).
+- Merge gate and next steps: this note.
+
 ## Owner decisions recorded during the build
 
 - Stopping a parent stops every folder under it; stopping a nested folder keeps it as a stopped entry (start again
