@@ -2436,6 +2436,245 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -or $RcloneArgs[0] -eq 'cat' }
         }
     }
+
+    Context 'private.reconnect' {
+        BeforeAll {
+            function New-EncFound {
+                # A Find-RemoteEncryptedFolders item (as in the Context above).
+                param([string]$Place, [string]$Leaf, [string]$Raw, [string]$Id, [string]$Label, [switch]$Unconnected)
+                if ([string]::IsNullOrEmpty($Raw)) { $Raw = 'enc-' + $Leaf }
+                if ($Unconnected) { $first = @('_unconnected') } else { $first = @($Place.Split('/')) }
+                $parts = @($first) + @($Leaf)
+                $flags = ('0' * ($first.Count - 1)) + '1'
+                @{
+                    RawPath = ((@($first) + @($Raw)) -join '/'); Parts = [string[]]$parts; Flags = $flags; Leaf = $Leaf
+                    Unconnected = [bool]$Unconnected; Id = $(if ($Id) { $Id } else { $null }); Label = $(if ($Label) { $Label } else { $null }); LastPath = $null
+                }
+            }
+            function Get-TestEntryAt { param($S, [string]$Path) @(@((Get-RawMirrorConfig -Path $S.Path).PrivatePaths) | Where-Object { $_ -and $_.Path -eq $Path }) | Select-Object -First 1 }
+        }
+        BeforeEach {
+            $s = New-TestSetup -Private -Tree
+            $target = Join-Path $s.Root 'Target'
+            New-Item -ItemType Directory -Path $target -Force | Out-Null
+            $keptId = New-FolderId
+            $newRaw = (Get-PlainPlace -Path $s.Root) + '/enc-Target'
+            $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected -Id $keptId -Label 'KeptLabel'))
+            # PikPak places that exist (rclone lsf exit 0); every other one is free (exit 3)
+            $script:there = @{ 'pikpak:PC-Mirror/_unconnected/enc-Kept' = 7 }
+            $script:lsfCode = $null
+            $script:moveCode = 0
+            $script:sizeCode = 0
+            $script:sizeAfterMove = $null
+            $script:logLines = New-Object System.Collections.Generic.List[string]
+            Mock Write-GuiLog { $script:logLines.Add([string]$Message) }
+            Mock Write-MirrorLog { $script:logLines.Add([string]$Message) }
+            Mock Find-RemoteEncryptedFolders { $script:found }
+            Mock ConvertTo-EncryptedNames {
+                $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) { $t[$n] = 'enc-' + $n }
+                $t
+            }
+            Mock Invoke-GuiRclone {
+                if ($RcloneArgs[0] -eq 'listremotes') { return (New-RcloneResult -Output @('pikpak:', 'private:')) }
+                throw ('unexpected rclone call: ' + ($RcloneArgs -join ' '))
+            }
+            Mock Invoke-RcloneOutput {
+                $a = $Arguments
+                if ($a[0] -eq 'lsf') {
+                    if ($null -ne $script:lsfCode) { return (New-RcloneResult -ExitCode $script:lsfCode) }
+                    if ($script:there.ContainsKey($a[1])) { return (New-RcloneResult -Output @('a.bin')) }
+                    return (New-RcloneResult -ExitCode 3)
+                }
+                if ($a[0] -eq 'size') {
+                    if ($script:sizeCode -ne 0) { return (New-RcloneResult -ExitCode $script:sizeCode) }
+                    if (-not $script:there.ContainsKey($a[1])) { return (New-RcloneResult -ExitCode 3) }
+                    return (New-RcloneResult -Output @(('{"count":2,"bytes":' + $script:there[$a[1]] + '}')))
+                }
+                if ($a[0] -eq 'moveto') {
+                    if ($script:moveCode -ne 0) { return (New-RcloneResult -ExitCode $script:moveCode) }
+                    $b = $script:there[$a[1]]
+                    if ($null -ne $script:sizeAfterMove) { $b = $script:sizeAfterMove }
+                    $script:there.Remove($a[1])
+                    $script:there[$a[2]] = $b
+                    return (New-RcloneResult)
+                }
+                throw ('unexpected rclone call: ' + ($a -join ' '))
+            }
+        }
+        It 'moves a folder from _unconnected to the place of the chosen PC folder, then saves the entry' {
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.moved | Should -BeTrue
+            $r.data.pikpak | Should -BeExactly ('PC-Mirror/' + $newRaw)
+            $r.data.encrypted | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter {
+                $Arguments[0] -eq 'moveto' -and $Arguments[1] -eq 'pikpak:PC-Mirror/_unconnected/enc-Kept' -and $Arguments[2] -eq ('pikpak:PC-Mirror/' + $newRaw) -and (($Arguments -join ' ') -match 'reconnect-encrypted')
+            }
+            # measured before and after the move
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'size' -and $Arguments[1] -eq 'pikpak:PC-Mirror/_unconnected/enc-Kept' }
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'size' -and $Arguments[1] -eq ('pikpak:PC-Mirror/' + $newRaw) }
+            $e = Get-TestEntryAt $s $target
+            $e.Id | Should -Be $keptId
+            $e.Name | Should -Be 'KeptLabel'
+        }
+        It 'names the entry after the folder when its marker gives no label, and gives it a new ID when it has none' {
+            $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.data.moved | Should -BeTrue
+            $e = Get-TestEntryAt $s $target
+            $e.Name | Should -Be 'Kept'
+            Test-FolderId ([string]$e.Id) | Should -BeTrue
+        }
+        It 'does not move a folder that already sits at the place of the chosen PC folder' {
+            $place = Get-PlainPlace -Path $s.Root
+            # the drive spelled in lower case in PikPak is the same place
+            $lower = $place.Substring(0, 1).ToLowerInvariant() + $place.Substring(1)
+            $script:found = @((New-EncFound -Place $lower -Leaf 'Target' -Id $keptId))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = ($lower + '/enc-Target'); path = $target }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.moved | Should -BeFalse
+            $r.data.pikpak | Should -BeExactly ('PC-Mirror/' + $newRaw)
+            Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' -or $Arguments[0] -eq 'lsf' }
+            (Get-TestEntryAt $s $target).Id | Should -Be $keptId
+        }
+        It 'refuses when PikPak already has a folder at the new place: nothing moved, nothing saved' {
+            $script:there[('pikpak:PC-Mirror/' + $newRaw)] = 1
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly ('PikPak already has a folder where this folder would go (PC-Mirror/' + $newRaw + '). Nothing was changed.')
+            Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'a failed or unverified move is remote-failed and saves nothing' {
+            $prefix = "The folder couldn't be moved to its place in PikPak, so it wasn't reconnected: "
+            # rclone moveto fails
+            $script:moveCode = 1
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message.StartsWith($prefix) | Should -BeTrue
+            $r.error.message | Should -Match 'rclone exit code 1'
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+            # moved, but the size at the new place does not match
+            $script:moveCode = 0
+            $script:sizeAfterMove = 6
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message.StartsWith($prefix) | Should -BeTrue
+            $r.error.message | Should -Match 'size does not match'
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+            # the size cannot be read at all
+            $script:there = @{ 'pikpak:PC-Mirror/_unconnected/enc-Kept' = 7 }
+            $script:sizeAfterMove = $null
+            $script:sizeCode = 1
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message.StartsWith($prefix) | Should -BeTrue
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+            # no move was tried without a size to check it by (the two moves are the two cases above)
+            Should -Invoke Invoke-RcloneOutput -Times 2 -Exactly -ParameterFilter { $Arguments[0] -eq 'moveto' }
+            # the new place cannot be checked
+            $script:sizeCode = 0
+            $script:lsfCode = 1
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'a refusal of the add (path already set up, label taken) comes before any move' {
+            # the chosen folder is already an encrypted folder
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $s.Photos }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Match 'already an encrypted folder'
+            # the label is the name of another encrypted folder
+            $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected -Id $keptId -Label 'Photos'))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Match "The name 'Photos' is already used"
+            # inside a synced folder (refused as today without 'reviewed')
+            $inDocs = Join-Path $s.Docs 'Sub'
+            $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected -Id $keptId -Label 'KeptLabel'))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $inDocs }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            # a folder that is not there
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = (Join-Path $s.Root 'Nope') }) $s.Path
+            $r.error.code | Should -Be 'not-found'
+            Should -Invoke Invoke-RcloneOutput -Times 0
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'refuses a connected folder, a raw path no longer in PikPak, a bad raw path, and the old layout' {
+            $place = Get-PlainPlace -Path $s.Root
+            $script:found = @((New-EncFound -Place $place -Leaf 'Photos'), (New-EncFound -Leaf 'Kept' -Unconnected -Id $keptId))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = ($place + '/enc-Photos'); path = $target }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly ("'Photos' is already connected to {0}." -f $s.Photos)
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/gone'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'not-found'
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/ENC-KEPT'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'not-found'
+            foreach ($bad in @('', '../x', 'a\b', '/x', 'x//y', ' x', '..')) {
+                (Invoke-Req (New-Req 'private.reconnect' @{ rawPath = $bad; path = $target }) $s.Path).error.code | Should -Be 'bad-request'
+            }
+            (Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = 'relative\x' }) $s.Path).error.code | Should -Be 'bad-request'
+            Mock Test-SyncRunning { $true }
+            (Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path).error.code | Should -Be 'locked'
+            Mock Test-SyncRunning { $false }
+            $old = New-TestSetup -Private
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $old.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Match 'old layout'
+            Should -Invoke Invoke-RcloneOutput -Times 0
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'in preview moves and saves nothing and says what it would move' {
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.moved | Should -BeFalse
+            $lines = @($r.data.preview)
+            $lines | Should -Contain ('Would move the encrypted folder in PikPak from PC-Mirror/_unconnected/enc-Kept to PC-Mirror/' + $newRaw + ' (server-side; nothing is uploaded).')
+            Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' -or $Arguments[0] -eq 'size' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'no log line names the decrypted folder or its label' {
+            # scrambled names as rclone's are: hex digits never spell a folder name
+            Mock ConvertTo-EncryptedNames {
+                $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) { $t[$n] = 'x' + (-join @([Text.Encoding]::UTF8.GetBytes($n) | ForEach-Object { $_.ToString('x2') })) }
+                $t
+            }
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected -Id $keptId -Label 'KeptLabel'))
+            $script:there = @{ 'pikpak:PC-Mirror/_unconnected/zq9k2' = 7 }
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/zq9k2'; path = $target }) $s.Path
+            $r.data.moved | Should -BeTrue
+            # a failed move too
+            $other = Join-Path $s.Root 'Other2'
+            New-Item -ItemType Directory -Path $other -Force | Out-Null
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k3' -Unconnected -Label 'KeptLabel2'))
+            $script:there = @{ 'pikpak:PC-Mirror/_unconnected/zq9k3' = 7 }
+            $script:moveCode = 1
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/zq9k3'; path = $other }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -Not -Match 'Kept'
+            # the new place's encrypted name cannot be had: the message of the lookup names the folder, so it is not kept
+            $script:moveCode = 0
+            Mock ConvertTo-EncryptedNames {
+                if (@($Names) -contains 'Other2') { throw "crypt-names-failed: no encrypted name returned for 'Other2'" }
+                $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) { $t[$n] = 'x' + (-join @([Text.Encoding]::UTF8.GetBytes($n) | ForEach-Object { $_.ToString('x2') })) }
+                $t
+            }
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/zq9k3'; path = $other }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -Not -Match 'Other2|Kept'
+            $script:logLines.Count | Should -BeGreaterThan 0
+            @($script:logLines | Where-Object { $_ -match 'Kept|Other2' }).Count | Should -Be 0
+            @($script:logLines | Where-Object { $_ -match 'zq9k2' }).Count | Should -BeGreaterThan 0
+            $logs = @(Get-ChildItem -LiteralPath $s.StateDir -Recurse -File -Filter '*reconnect-encrypted*')
+            $logs.Count | Should -BeGreaterThan 0
+            foreach ($f in $logs) { [IO.File]::ReadAllText($f.FullName) | Should -Not -Match 'Kept' }
+        }
+    }
 }
 
 Describe 'Invoke-GuiRequest: final-review fixes' {

@@ -414,6 +414,7 @@ function Invoke-GuiRequest {
             'private.pikpakNames' { $fn = 'Invoke-GuiActionPrivatePikpakNames' }
             'private.download' { $fn = 'Invoke-GuiActionPrivateDownload' }
             'private.deleteRemote' { $fn = 'Invoke-GuiActionPrivateDeleteRemote' }
+            'private.reconnect' { $fn = 'Invoke-GuiActionPrivateReconnect' }
             'migration.preview' { $fn = 'Invoke-GuiActionMigrationPreview' }
             'migration.run' { $fn = 'Invoke-GuiActionMigrationRun' }
             'sync.start' { $fn = 'Invoke-GuiActionSyncStart' }
@@ -2260,6 +2261,105 @@ function Invoke-GuiActionPrivateDeleteRemote {
         throw (New-GuiException 'remote-failed' "The encrypted folder couldn't be deleted in PikPak. Try again.")
     }
     @{ deleted = $true }
+}
+
+function Invoke-GuiActionPrivateReconnect {
+    # Connects one encrypted folder of PikPak (found by its raw path) to a PC folder. When the place of that PC folder
+    # in the tree differs from where the folder sits, it is moved there server-side first (checked like a migration
+    # move: never onto a place that exists, sizes compared before and after), then the entry is saved by folders.add.
+    # Every refusal of the add comes before anything moves (a dry run of it). Logs name raw places only.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    Assert-GuiTreeLayout -Ctx $Ctx
+    $p = Get-GuiPathArg $Ctx 'path'
+    Assert-GuiPrivateRemote -Ctx $Ctx
+    $isPreview = Test-GuiPreview $Ctx
+    if (-not $isPreview) { Assert-GuiNotSyncing $Ctx }
+    $rawPath = [string](Get-GuiArg $Ctx 'rawPath' '')
+    $row = Get-GuiRemoteEncryptedRow -Ctx $Ctx -RawPath $rawPath
+    $found = $row.Found
+    $label = [string]$found.Leaf
+    if (-not [string]::IsNullOrEmpty([string]$found.Label)) { $label = [string]$found.Label }
+    if ($null -ne $row.Connected) {
+        throw (New-GuiException 'refused' ("'{0}' is already connected to {1}." -f $label, $row.Connected.Local))
+    }
+    $addArgs = @{ path = $p; encrypted = $true; name = $label }
+    if (-not [string]::IsNullOrEmpty([string]$found.Id)) { $addArgs['id'] = [string]$found.Id }
+
+    # The add's refusals (today's, unchanged) throw here, before anything moves.
+    $dryCtx = $Ctx.Clone()
+    $dryCtx.Args = $addArgs.Clone()
+    $dryCtx.Preview = $true
+    $dry = Invoke-GuiActionFoldersAdd -Ctx $dryCtx
+
+    # Where the folder belongs once it is connected to $p.
+    $cfg = $Ctx.Config
+    $mirrorRoot = [string]$cfg['MirrorRoot']
+    $remote = [string]$cfg['Remote']
+    $probe = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+    if ([string]::IsNullOrWhiteSpace([string]$probe['PrivateRemote'])) { $probe['PrivateRemote'] = [string]$cfg['PrivateRemote'] }
+    $entry = @{ Path = $p; Name = $label }
+    if ($addArgs.ContainsKey('id')) { $entry['Id'] = $addArgs['id'] }
+    $probe['PrivatePaths'] = @(@($probe['PrivatePaths']) | Where-Object { $_ }) + @($entry)
+    $newRaw = $null
+    try { $newRaw = [string](Get-RawTreePath -Config $probe -Path $p) }
+    catch {
+        # A crypt-names-failed message may name the folder: only one without a name is kept.
+        $detail = ''
+        if ([string]$_.Exception.Message -match '^crypt-names-failed: rclone cryptdecode exited with code \d+$') { $detail = ' (' + $_.Exception.Message + ')' }
+        Write-GuiLog $cfg ('Working out the new place in PikPak of the encrypted folder at {0}/{1} failed{2}.' -f $mirrorRoot, $rawPath, $detail)
+        throw (New-GuiException 'remote-failed' "The folder's place in PikPak couldn't be worked out, so it wasn't reconnected. Try again.")
+    }
+    $oldShown = $mirrorRoot + '/' + $rawPath
+    $newShown = $mirrorRoot + '/' + $newRaw
+
+    $moved = $false
+    if (-not (Test-GuiSameRawPath $newRaw $rawPath)) {
+        $from = Join-RemotePath $remote @($mirrorRoot, $rawPath)
+        $to = Join-RemotePath $remote @($mirrorRoot, $newRaw)
+        $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'reconnect-encrypted'
+        $taken = $false
+        try { $taken = Test-MigrationPlace -Place $to -LogFile $log }
+        catch {
+            Write-GuiLog $cfg ('Checking {0} in PikPak before a reconnect failed: {1}' -f $to, $_.Exception.Message)
+            throw (New-GuiException 'remote-failed' "PikPak couldn't be checked, so the folder wasn't reconnected. Try again.")
+        }
+        if ($taken) {
+            throw (New-GuiException 'refused' ('PikPak already has a folder where this folder would go ({0}). Nothing was changed.' -f $newShown))
+        }
+        if ($isPreview) {
+            $out = $dry
+            $out['preview'] = @(@($out['preview']) | Where-Object { $null -ne $_ }) + @(('Would move the encrypted folder in PikPak from {0} to {1} (server-side; nothing is uploaded).' -f $oldShown, $newShown))
+            $out['moved'] = $false
+            $out['pikpak'] = $newShown
+            return $out
+        }
+        Write-GuiLog $cfg ('Reconnecting: moving {0} to {1} in PikPak (log {2})' -f $from, $to, $log)
+        $message = $null
+        try {
+            $message = Invoke-MigrationVerifiedMove -Name ('encrypted folder ' + $oldShown) -Key 'reconnect' -From $from -To $to `
+                -FromMeasure $from -ToMeasure $to -Migration @{ Measured = @{} } -SaveState { } -LogFile $log
+        }
+        catch { $message = [string]$_.Exception.Message }
+        if ($null -ne $message) {
+            Write-GuiLog $cfg ('Reconnect move failed: ' + $message)
+            throw (New-GuiException 'remote-failed' ("The folder couldn't be moved to its place in PikPak, so it wasn't reconnected: {0}" -f $message))
+        }
+        Write-GuiLog $cfg ('Reconnect: moved {0} to {1} in PikPak' -f $from, $to)
+        $moved = $true
+    }
+    elseif ($isPreview) {
+        $dry['moved'] = $false
+        $dry['pikpak'] = $newShown
+        return $dry
+    }
+
+    $addCtx = $Ctx.Clone()
+    $addCtx.Args = $addArgs.Clone()
+    $out = Invoke-GuiActionFoldersAdd -Ctx $addCtx
+    if ($addCtx.ContainsKey('Warning') -and $addCtx.Warning) { $Ctx.Warning = $addCtx.Warning }
+    $out['moved'] = $moved
+    $out['pikpak'] = $newShown
+    $out
 }
 
 function Get-GuiSchedule {

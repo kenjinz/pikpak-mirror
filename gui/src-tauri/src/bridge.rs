@@ -98,6 +98,7 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         "private.remoteList"
         | "private.deleteRemote"
         | "private.download"
+        | "private.reconnect"
         | "folders.locate"
         | "setup.scan"
         | "setup.sizes"
@@ -140,6 +141,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "folders.newId"
             | "private.download"
             | "private.deleteRemote"
+            | "private.reconnect"
             | "setup.usekey"
             | "private.usekey"
             | "private.restore"
@@ -475,6 +477,7 @@ mod tests {
         assert_eq!(action_timeout("private.remoteList", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("private.deleteRemote", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("private.download", &none), Duration::from_secs(300));
+        assert_eq!(action_timeout("private.reconnect", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("folders.locate", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.scan", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.sizes", &none), Duration::from_secs(300));
@@ -508,6 +511,7 @@ mod tests {
             "folders.newId",
             "private.download",
             "private.deleteRemote",
+            "private.reconnect",
             "setup.usekey",
             "private.usekey",
             "private.restore",

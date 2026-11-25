@@ -597,10 +597,13 @@ function reconnectRemote(f, btn) {
     if (!path) return;
     say('setRemoteMsg', 'Reconnecting' + ELLIPSIS, 'quiet');
     let r;
-    try { r = await call('folders.add', { path, encrypted: true, name: f.label, id: f.id || undefined }); }
-    catch (e) { failed('setRemoteMsg', e, "The folder couldn't be reconnected."); return; }
+    try { r = await call('private.reconnect', { rawPath: f.rawPath, path }); }
+    catch (e) { await rowFailed(e, "The folder couldn't be reconnected."); return; }
     if (r && r.preview) { say('setRemoteMsg', 'Preview: ' + asList(r.preview).join(' '), 'done'); return; }
-    doneWith("'" + f.name + "' is connected to " + path + '. Its files sync at the next sync.', await refreshRemote());
+    const text = r && r.moved
+      ? "'" + f.name + "' is connected to " + path + '. It was moved in PikPak to the place for that folder; its files sync at the next sync.'
+      : "'" + f.name + "' is connected to " + path + '. Its files sync at the next sync.';
+    doneWith(text, await refreshRemote());
   });
 }
 
