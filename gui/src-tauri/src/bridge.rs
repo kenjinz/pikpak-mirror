@@ -102,6 +102,7 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         | "folders.locate"
         | "setup.scan"
         | "setup.sizes"
+        | "setup.layoutCheck"
         | "setup.usekey"
         | "private.usekey"
         | "migration.preview" => Duration::from_secs(300),
@@ -481,6 +482,7 @@ mod tests {
         assert_eq!(action_timeout("folders.locate", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.scan", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.sizes", &none), Duration::from_secs(300));
+        assert_eq!(action_timeout("setup.layoutCheck", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.usekey", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("private.usekey", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.discover", &none), Duration::from_secs(120));
@@ -540,6 +542,7 @@ mod tests {
             "setup.discover",
             "setup.scan",
             "setup.sizes",
+            "setup.layoutCheck",
             "backup.push",
             "migration.preview",
         ] {

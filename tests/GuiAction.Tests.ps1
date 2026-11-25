@@ -4016,6 +4016,84 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
         }
     }
 
+    Context 'setup.layoutCheck' {
+        BeforeEach {
+            $script:Listing = @()
+            $script:Markers = @{}
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = $script:Listing } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            Mock Invoke-RcloneOutput {
+                $t = $script:Markers[[string]$Arguments[1]]
+                [pscustomobject]@{ ExitCode = 0; Output = @($t -split "`n") }
+            } -ParameterFilter { $Arguments[0] -eq 'cat' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+        }
+
+        It 'setup.layoutCheck names the old synced folders and says when PC-Private holds folders' {
+            $script:Listing = @('D/Music/.pikpak-sync.json', 'C-Users/Documents/.pikpak-sync.json', 'Photos/.pikpak-sync.json')
+            $script:Markers = @{
+                'pikpak:PC-Mirror/D/Music/.pikpak-sync.json'           = (New-MarkerJson -Id $script:Gid2 -Name 'Music' -LastPath 'D:\Music')
+                'pikpak:PC-Mirror/C-Users/Documents/.pikpak-sync.json' = (New-MarkerJson -Id $script:Gid1 -Name 'Documents' -LastPath 'C:\Users\someone\Documents')
+                'pikpak:PC-Mirror/Photos/.pikpak-sync.json'            = (New-MarkerJson -Id $script:Gid3 -Name 'Photos' -LastPath 'E:\Photos')
+            }
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('Locked/') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+            $r = Invoke-Req (New-Req 'setup.layoutCheck') $script:NoCfg
+            $r.ok | Should -BeTrue
+            $r.data.oldLayout | Should -BeTrue
+            (@($r.data.folders) -join ',') | Should -Be 'Documents,Photos'
+            $r.data.encrypted | Should -BeTrue
+        }
+
+        It 'setup.layoutCheck on a tree account answers oldLayout false' {
+            $script:Listing = @('D/Music/.pikpak-sync.json', 'D/Parent/Sub/.pikpak-sync.json')
+            $script:Markers = @{
+                'pikpak:PC-Mirror/D/Music/.pikpak-sync.json'      = (New-MarkerJson -Id $script:Gid2 -Name 'Music' -LastPath 'D:\Music')
+                'pikpak:PC-Mirror/D/Parent/Sub/.pikpak-sync.json' = (New-MarkerJson -Id $script:Gid3 -Name 'Sub' -LastPath 'D:\Parent\Sub')
+            }
+            $r = Invoke-Req (New-Req 'setup.layoutCheck') $script:NoCfg
+            $r.ok | Should -BeTrue
+            $r.data.oldLayout | Should -BeFalse
+            @($r.data.folders).Count | Should -Be 0
+            $r.data.encrypted | Should -BeFalse
+            # A missing PC-Mirror (exit 3) is an empty account too.
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 3; Output = @() } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            (Invoke-Req (New-Req 'setup.layoutCheck') $script:NoCfg).data.oldLayout | Should -BeFalse
+        }
+
+        It 'Get-GuiOldLayoutInfo uses the folders it is given and reads only PC-Private' {
+            $found = @(
+                @{ Id = $script:Gid1; Name = 'Zed'; Remote = 'Zed'; LastPath = $null }
+                @{ Id = $script:Gid2; Name = 'Music'; Remote = 'D/Music'; LastPath = 'D:\Music' }
+                @{ Id = $script:Gid3; Name = 'Alpha'; Remote = 'C-Users/Alpha'; LastPath = 'C:\Users\x\Alpha' }
+            )
+            $i = Get-GuiOldLayoutInfo -Ctx @{ Config = $null } -Found $found
+            $i.Old | Should -BeTrue
+            ($i.Folders -join ',') | Should -Be 'Alpha,Zed'
+            $i.Encrypted | Should -BeFalse
+            $none = Get-GuiOldLayoutInfo -Ctx @{ Config = $null } -Found @()
+            $none.Old | Should -BeFalse
+            Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+        }
+
+        It 'setup.layoutCheck: a failed listing is remote-failed; in preview nothing is read' {
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = @() } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            (Invoke-Req (New-Req 'setup.layoutCheck') $script:NoCfg).error.code | Should -Be 'remote-failed'
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @() } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' }
+            $e = Invoke-Req (New-Req 'setup.layoutCheck') $script:NoCfg
+            $e.error.code | Should -Be 'remote-failed'
+            $e.error.message | Should -Match "couldn't be checked for folders of an older version"
+
+            $pv = Invoke-Req (New-Req 'setup.layoutCheck' -Preview) $script:NoCfg
+            $pv.ok | Should -BeTrue
+            $pv.data.oldLayout | Should -BeFalse
+            @($pv.data.folders).Count | Should -Be 0
+            $pv.data.encrypted | Should -BeFalse
+            @($pv.data.preview).Count | Should -BeGreaterThan 0
+            Should -Invoke Invoke-RcloneOutput -Times 2 -Exactly
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' }
+        }
+    }
+
     Context 'setup.finish with restore' {
         BeforeEach {
             Mock Invoke-GuiRclone { New-RcloneResult -Output @('{"total":6442450944,"used":0}') } -ParameterFilter { $RcloneArgs[0] -eq 'about' }

@@ -26,7 +26,9 @@ const setup = {
   rows: null,            // folder rows; null until folders.suggest answered
   suggesting: false,
   suggestError: null,
-  key: null,             // the new recovery key, 30 characters without spaces
+  layout: null,          // setup.layoutCheck's answer {oldLayout, folders, encrypted}; null until a check succeeded
+  checking: false,       // setup.layoutCheck is running (Continue waits)
+  key: null,            // the new recovery key, 30 characters without spaces
   keyLoading: false,
   finishing: false,
   timedOut: false,       // the last setup.finish timed out (it may still be running)
@@ -140,6 +142,8 @@ async function signIn() {
   setup.signinPreview = previewLines;
   // Another account (or different free space): tick again what fits, keeping what the user chose.
   if (before && freeBytesOf(before) !== freeBytes()) preTick();
+  // A new sign-in (maybe another account): what PikPak holds is asked again before Choose folders goes on.
+  setup.layout = null;
   // An earlier install's folders (backup or ID files) and encrypted folders come first; nothing found: Choose folders.
   restore.afterSignin(setup.account);
 }
@@ -284,7 +288,7 @@ function renderSpace() {
     ? "That's " + fmtSize(t.bytes - free) + ' more than your PikPak has room for. Untick something, or '
       + (a.preset === 'premium' ? 'make room in your PikPak first.' : 'upgrade to PikPak Premium for more space.')
     : '';
-  $('#foldersNext').disabled = !a || over || t.measuring || t.failed > 0 || chosenRows().length === 0 || setup.suggesting;
+  $('#foldersNext').disabled = !a || over || t.measuring || t.failed > 0 || chosenRows().length === 0 || setup.suggesting || setup.checking;
 }
 
 async function addAnotherFolder() {
@@ -313,8 +317,51 @@ async function addAnotherFolder() {
   measure(row);
 }
 
-function foldersNext() {
+/** "Photos, Music and 2 more" (up to 5 names), then ", and encrypted folders" when PC-Private holds some. */
+function oldFoldersText(layout) {
+  const names = asList(layout && layout.folders).map(String);
+  let text = names.slice(0, 5).join(', ');
+  if (names.length > 5) text += ' and ' + (names.length - 5) + ' more';
+  if (layout && layout.encrypted) text += (text ? ', and encrypted folders' : 'encrypted folders');
+  return text;
+}
+
+/**
+ * A new setup writes the tree layout, so it knows nothing of folders an older version left in PikPak: asks once
+ * (cached in setup.layout) whether the account holds any, and warns before going on. Resolves true to go on.
+ * A failed check is not cached and asks the same question in other words.
+ */
+async function confirmLayout() {
+  if (restore.active() || isPreview()) return true;
+  if (setup.layout === null) {
+    setup.checking = true;
+    say('folderListMsg', 'Checking PikPak for folders from an older version' + ELLIPSIS, 'busy');
+    renderSpace();
+    try {
+      const d = (await callFull('setup.layoutCheck')).data || {};
+      setup.layout = { oldLayout: d.oldLayout === true, folders: asList(d.folders).map(String), encrypted: d.encrypted === true };
+    } catch (e) {
+      setup.layout = null;
+    } finally {
+      setup.checking = false;
+      say('folderListMsg', '');
+      renderSpace();
+    }
+  }
+  let body;
+  if (setup.layout === null) {
+    body = "PikPak couldn't be checked for folders from an older version of PikPak Sync. If it holds any, the folders you choose upload again next to them. Set up anyway?";
+  } else if (setup.layout.oldLayout) {
+    body = 'PikPak already holds folders from an older version of PikPak Sync (' + oldFoldersText(setup.layout) + "). A new setup doesn't use them: the folders you choose upload again as new copies next to them and take up your PikPak space twice. To keep using them, go back to Sign in and restore your folders instead.";
+  } else {
+    return true;
+  }
+  return setup.hooks.confirmBox({ title: 'PikPak holds folders from an older version', body: [h('p', { text: body })], ok: 'Set up anyway', cancel: 'Go back' });
+}
+
+async function foldersNext() {
   if ($('#foldersNext').disabled) return;
+  if (!(await confirmLayout())) return;
   setup.hooks.go(anyPrivate() ? 'key' : 'done');
 }
 

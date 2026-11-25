@@ -88,6 +88,13 @@ While the app looks for the backup and restores it, **Set up from scratch instea
 the normal *Choose folders* screen, where you pick your folders yourself. The old list in PikPak is replaced at
 the first save. Your folders in PikPak stay.
 
+If you set up from scratch and your PikPak still holds folders from an older version of PikPak Sync (synced
+folders kept under their old places, or encrypted folders in `PC-Private`), *Choose folders* asks before it goes
+on: **PikPak holds folders from an older version**. A new setup doesn't use those folders. The folders you choose
+upload again as new copies next to them and take up your PikPak space twice. To keep using the old folders, press
+**Go back**, return to *Sign in* and restore your folders instead. **Set up anyway** carries on with a new setup.
+If PikPak can't be checked (no connection), the same question appears in other words.
+
 What the backup holds, and what it does not:
 
 - It holds the folder list and the settings (schedule, budgets, filters). It never holds your password or your

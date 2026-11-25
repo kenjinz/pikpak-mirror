@@ -524,6 +524,47 @@ function Invoke-GuiActionSetupScan {
     @{ pairs = $pairs.ToArray() }
 }
 
+function Get-GuiOldLayoutInfo {
+    # Whether the account still holds folders an older version left in the old layout: @{ Old; Folders; Encrypted }.
+    # Folders = Names of the synced folders (from their ID files) at an old-layout place, ordinal order; Encrypted =
+    # PC-Private holds a folder (the old home of encrypted folders; exit 3 = none); Old = either. -Found: the items
+    # Find-RemoteSyncedFolders already returned, else they are read here. Throws when PikPak cannot be read (callers
+    # map it): "nothing old there" must never be a guess.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [object[]]$Found)
+    $names = Get-GuiKeyRemotes -Ctx $Ctx
+    if (-not $PSBoundParameters.ContainsKey('Found')) {
+        $Found = @(Find-RemoteSyncedFolders -Remote $names.Base -MirrorRoot (Get-GuiMirrorRootName -Ctx $Ctx) -Config $Ctx.Config)
+    }
+    $old = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @($Found)) {
+        if ($null -eq $f) { continue }
+        if (Test-OldLayoutPlace -Remote ([string]$f.Remote) -LastPath ([string]$f.LastPath)) { $old.Add([string]$f.Name) }
+    }
+    $folders = $old.ToArray()
+    [Array]::Sort($folders, [StringComparer]::Ordinal)
+    $ls = Invoke-GuiRclone -RcloneArgs @('lsf', ($names.Base + ':PC-Private'), '--dirs-only')
+    $encrypted = $false
+    if ($ls.ExitCode -eq 0) { $encrypted = (@(@($ls.Output) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0) }
+    elseif ($ls.ExitCode -ne 3) { throw ('rclone could not list PC-Private (exit code {0}).' -f $ls.ExitCode) }
+    @{ Old = ($folders.Count -gt 0 -or $encrypted); Folders = $folders; Encrypted = $encrypted }
+}
+
+function Invoke-GuiActionSetupLayoutCheck {
+    # @{ oldLayout; folders; encrypted }: whether the account holds folders of an older version of the app (a new setup
+    # writes the tree layout, so it would upload its folders again next to them). Read only, needs no config.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    if (Test-GuiPreview $Ctx) {
+        return @{ oldLayout = $false; folders = @(); encrypted = $false
+            preview = @('Would look in PikPak for folders an older version of PikPak Sync left there.') }
+    }
+    try { $info = Get-GuiOldLayoutInfo -Ctx $Ctx }
+    catch {
+        Write-GuiLog $Ctx.Config ('Looking for old-layout folders in PikPak failed: ' + $_.Exception.Message)
+        throw (New-GuiException 'remote-failed' "PikPak couldn't be checked for folders of an older version. Check your internet connection and try again.")
+    }
+    @{ oldLayout = $info.Old; folders = @($info.Folders); encrypted = $info.Encrypted }
+}
+
 function Invoke-GuiActionSetupSizes {
     # @{ sizes = @{ <place> = <bytes or $null> } } from 'rclone size --json' for each place in args.places, which must
     # be in the PikPak remote or the encrypted remote. A place PikPak cannot size gets $null.

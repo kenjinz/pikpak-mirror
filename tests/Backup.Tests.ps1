@@ -718,6 +718,17 @@ Describe 'Backup: Find-RemoteSyncedFolders' {
     }
 }
 
+Describe 'Backup: Test-OldLayoutPlace' {
+    It 'Test-OldLayoutPlace tells old places from tree places' {
+        Test-OldLayoutPlace -Remote 'C-Users/Documents' -LastPath 'C:\Users\someone\Documents' | Should -BeTrue
+        Test-OldLayoutPlace -Remote 'Documents'                                                 | Should -BeTrue
+        Test-OldLayoutPlace -Remote 'D/Music' -LastPath 'D:\Music'                              | Should -BeFalse
+        Test-OldLayoutPlace -Remote 'D/Music' -LastPath 'D:\Other\Music'                        | Should -BeTrue
+        Test-OldLayoutPlace -Remote 'D/Parent/enc-x/B'                                          | Should -BeFalse
+        Test-OldLayoutPlace -Remote 'D/Music' -LastPath '\\server\share\Music'                  | Should -BeTrue
+    }
+}
+
 Describe 'Backup: Find-RemoteEncryptedFolders' {
     BeforeAll {
         function script:MarkerBody([string]$Id, [string]$Name, [string]$LastPath, [string]$Kind = 'encrypted') {

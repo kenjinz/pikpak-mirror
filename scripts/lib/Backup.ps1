@@ -535,6 +535,20 @@ function Find-RemoteSyncedFolders {
     $found | Sort-Object -Property @{ Expression = { $_.Remote } }
 }
 
+function Test-OldLayoutPlace {
+    # $true when a synced folder's place (-Remote, as Find-RemoteSyncedFolders found it) is an old-layout place:
+    # its first segment is not a single drive letter, or -LastPath is known and does not give the same place on the
+    # tree (a path with no drive letter counts as different). $false otherwise: a drive-letter place with no -LastPath
+    # cannot be told apart from the tree.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Remote, [string]$LastPath)
+
+    if (@($Remote.Split('/'))[0] -cnotmatch '^[A-Za-z]\z') { return $true }
+    if ([string]::IsNullOrWhiteSpace($LastPath)) { return $false }
+    try { $place = Get-PlainPlace -Path $LastPath } catch { return $true }
+    return ($place -cne $Remote)
+}
+
 # ===== Finding encrypted folders at their tree places ===============================================
 
 function Find-RemoteEncryptedFolders {

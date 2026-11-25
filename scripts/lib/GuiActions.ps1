@@ -436,6 +436,7 @@ function Invoke-GuiRequest {
             'setup.discover' { $fn = 'Invoke-GuiActionSetupDiscover'; $needsConfig = $false }
             'setup.scan' { $fn = 'Invoke-GuiActionSetupScan'; $needsConfig = $false }
             'setup.sizes' { $fn = 'Invoke-GuiActionSetupSizes'; $needsConfig = $false }
+            'setup.layoutCheck' { $fn = 'Invoke-GuiActionSetupLayoutCheck'; $needsConfig = $false }
             default { throw (New-GuiException 'bad-request' ("Unknown action '{0}'." -f $ctx.Action)) }
         }
 
