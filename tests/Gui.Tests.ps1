@@ -125,6 +125,31 @@ Describe 'Get-GuiStatus' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago (5 * 24))) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'stale'; $r.Tone | Should -Be 'warn'; $r.Title | Should -Be 'No sync for 5 days'
     }
+    Context 'a run gated by the layout (Result migration-needed)' {
+        BeforeEach {
+            $script:gated = @{ Started = (Get-Ago 2); Finished = (Get-Ago 1); Result = 'migration-needed'
+                               Issues = @(@{ Pair = $null; Kind = 'layout-migration-needed'; Message = 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'; Log = $null }) }
+        }
+        It 'is never "in sync", even with a recent LastSuccess: it asks for the reorganisation' {
+            $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $gated) -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'migration-needed'; $r.Tone | Should -Be 'warn'
+            $r.Detail | Should -Be 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
+        }
+        It 'keeps the stale-success warning when the last success is old' {
+            $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago (5 * 24)) $gated) -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'stale'; $r.Tone | Should -Be 'warn'; $r.Title | Should -Be 'No sync for 5 days'
+        }
+        It 'once the config is on the tree layout it is a leftover record, like no record at all' {
+            $cfg.Layout = 'tree'
+            $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $gated) -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'waiting'; $r.Tone | Should -Be 'ok'
+        }
+        It 'reports LayoutMigrationNeeded from the config' {
+            (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).LayoutMigrationNeeded | Should -BeTrue
+            $cfg.Layout = 'tree'
+            (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).LayoutMigrationNeeded | Should -BeFalse
+        }
+    }
     It 'ok: in sync, with formatted times' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState '2026-10-25T08:05:00') -Now $Now -Facts $facts
         $r.Situation | Should -Be 'ok'; $r.Tone | Should -Be 'ok'; $r.Title | Should -Be 'Your folders are in sync'

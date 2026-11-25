@@ -49,6 +49,8 @@ function Get-MirrorStatus {
         DayUsedGB        = $dayUsedGB
         DayBudgetGB      = (Get-DailyBudgetGB -Config $Config)
         PrivateConfirmed = ($State.PrivateConfirmedHash -eq (Get-PrivatePathsHash -Config $Config))
+        # The config is still on the older flat PikPak layout: nothing syncs until the migration has been done.
+        LayoutMigrationNeeded = ([string]$Config['Layout'] -cne 'tree')
         Pairs            = $rows
     }
 }

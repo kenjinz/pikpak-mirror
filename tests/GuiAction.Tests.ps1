@@ -17,7 +17,8 @@ BeforeAll {
     function New-TestSetup {
         # A valid config file with one pair (Docs) in a fresh folder under TestDrive.
         # -Private adds one encrypted folder, Photos.
-        param([switch]$Private)
+        # -Tree: the config is already on the tree layout (Layout 'tree', each pair's Remote follows its path).
+        param([switch]$Private, [switch]$Tree)
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $docs = Join-Path $root 'Docs'; $pics = Join-Path $root 'Pics'; $other = Join-Path $root 'Other'
         New-Item -ItemType Directory -Path $docs, $pics, $other, (Join-Path $docs 'Sub') -Force | Out-Null
@@ -29,6 +30,7 @@ BeforeAll {
             PrivatePaths = @()
             Pairs = @(@{ Name = 'Docs'; Local = $docs; Remote = 'T/Docs'; Priority = 1 })
         }
+        if ($Tree) { $cfg.Layout = 'tree'; $cfg.Pairs[0].Remote = (Get-PlainPlace -Path $docs) }
         $photos = Join-Path $root 'Photos'
         if ($Private) {
             New-Item -ItemType Directory -Path $photos -Force | Out-Null
@@ -691,6 +693,18 @@ Describe 'Invoke-GuiRequest' {
             Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled'; NextRun = $null } }
             (Invoke-Req (New-Req 'sync.start') $s.Path).error.code | Should -Be 'refused'
         }
+        It 'sync.start is refused while the sync lock is held (a migration holds it), and nothing starts' {
+            $s = New-TestSetup
+            Mock Start-GuiTask { }
+            $h = Enter-MirrorLock -StateDir $s.StateDir
+            try { $r = Invoke-Req (New-Req 'sync.start') $s.Path }
+            finally { Exit-MirrorLock -Handle $h }
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'locked'
+            Should -Invoke Start-GuiTask -Times 0 -Exactly
+            # the lock is free again afterwards: the probe left nothing behind
+            (Invoke-Req (New-Req 'sync.start') $s.Path).data.started | Should -BeTrue
+        }
         It 'sync.repair starts a detached headless resync of that folder' {
             $s = New-TestSetup
             Mock Start-GuiDetached { }
@@ -1334,7 +1348,7 @@ Describe 'Invoke-GuiRequest: pause, resume, ensureIds' {
         [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
     It 'folders.ensureIds gives every entry without an Id a new one' {
-        $s = New-TestSetup -Private
+        $s = New-TestSetup -Private -Tree
         $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
         $r.ok | Should -BeTrue; $r.data.assigned | Should -Be 2
         $raw = Get-RawMirrorConfig -Path $s.Path
@@ -1371,7 +1385,7 @@ Describe 'Invoke-GuiRequest: pause, resume, ensureIds' {
         [string]@($pairs | Where-Object { $_.Name -eq 'Pics' })[0].Id | Should -Be $id
     }
     It 'folders.ensureIds saves the config once' {
-        $s = New-TestSetup -Private
+        $s = New-TestSetup -Private -Tree
         Mock Save-GuiConfig { }
         $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
         $r.data.assigned | Should -Be 2
@@ -1386,7 +1400,7 @@ Describe 'Invoke-GuiRequest: pause, resume, ensureIds' {
         [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
     It 'folders.ensureIds in preview changes nothing and says what it would do' {
-        $s = New-TestSetup -Private
+        $s = New-TestSetup -Private -Tree
         $before = [IO.File]::ReadAllText($s.Path)
         $r = Invoke-Req (New-Req 'folders.ensureIds' @{} -Preview) $s.Path
         $r.ok | Should -BeTrue; $r.data.assigned | Should -Be 2
@@ -2367,7 +2381,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
 
     Context 'I1c and I4: folders.ensureIds reads PikPak and writes encrypted ID files' {
         It 'adopts the id of the ID file at the PikPak place when it is valid and unused' {
-            $s = New-TestSetup
+            $s = New-TestSetup -Tree
             $x = New-FolderId
             $script:docsMarker = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs) + '/.pikpak-sync.json'
             Mock Invoke-GuiRclone { New-RcloneResult -Output @((New-MarkerJson $x)) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq $script:docsMarker }
@@ -2376,7 +2390,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             [string](Get-TestPair $s 'Docs').Id | Should -Be $x
         }
         It 'a failed PikPak read leaves that entry without an id (later), the others get one' {
-            $s = New-TestSetup -Private
+            $s = New-TestSetup -Private -Tree
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('dial tcp') } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -like 'pikpak:*' }
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -like 'private,*' }
             $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
@@ -2387,7 +2401,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             (Test-FolderId ([string](Get-TestPriv $s 'Photos').Id)) | Should -BeTrue
         }
         It 'writes the encrypted ID file of an encrypted folder that has none, not after it was lost' {
-            $s = New-TestSetup -Private
+            $s = New-TestSetup -Private -Tree
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
             $null = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
             $m = Read-FolderMarker -Path $s.Photos
@@ -2402,10 +2416,43 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             Read-FolderMarker -Path $s.Photos | Should -BeNullOrEmpty
         }
         It 'in preview reads nothing in PikPak and writes no ID file' {
-            $s = New-TestSetup -Private
+            $s = New-TestSetup -Private -Tree
             $r = Invoke-Req (New-Req 'folders.ensureIds' @{} -Preview) $s.Path
             $r.ok | Should -BeTrue
             Read-FolderMarker -Path $s.Photos | Should -BeNullOrEmpty
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+        }
+        It 'Amendment B: on an old-layout config ensureIds makes no PikPak call: a valid PC ID file is used, the rest stay later, no encrypted ID file is written' {
+            $s = New-TestSetup -Private
+            $x = New-FolderId
+            $f = @(Get-SyncFolders -Config (Get-MirrorConfig -Path $s.Path) | Where-Object { $_.Kind -eq 'pair' })[0]
+            $f.Id = $x
+            $null = Write-FolderMarker -Folder $f -Now $script:Now
+            $script:rcloneCalls = New-Object System.Collections.Generic.List[string]
+            Mock Invoke-GuiRclone { $script:rcloneCalls.Add(($RcloneArgs -join ' ')); New-RcloneResult -ExitCode 3 }
+            Mock Invoke-Rclone { $script:rcloneCalls.Add(($Arguments -join ' ')); New-RcloneResult -ExitCode 3 }
+            Mock Invoke-RcloneOutput { $script:rcloneCalls.Add(($Arguments -join ' ')); New-RcloneResult -ExitCode 3 }
+            $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
+            $r.ok | Should -BeTrue
+            $script:rcloneCalls.Count | Should -Be 0
+            $r.data.assigned | Should -Be 1
+            $r.data.later | Should -BeTrue
+            [string](Get-TestPair $s 'Docs').Id | Should -Be $x
+            (Get-TestPriv $s 'Photos').ContainsKey('Id') | Should -BeFalse
+            Read-FolderMarker -Path $s.Photos | Should -BeNullOrEmpty
+        }
+        It 'Amendment B: on an old-layout config an entry with a taken PC id still gets a new id (no PikPak read needed)' {
+            $s = New-TestSetup
+            $id = New-FolderId
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.Pairs = @(@{ Name = 'Docs'; Local = $s.Docs; Remote = 'T/Docs'; Priority = 1 }, @{ Name = 'Pics'; Local = $s.Pics; Remote = 'T/Pics'; Priority = 2; Id = $id })
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $f = @(Get-SyncFolders -Config (Get-MirrorConfig -Path $s.Path) | Where-Object { $_.Name -eq 'Docs' })[0]
+            $f.Id = $id
+            $null = Write-FolderMarker -Folder $f -Now $script:Now
+            $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
+            $r.data.assigned | Should -Be 1
+            (Test-FolderId ([string](Get-TestPair $s 'Docs').Id)) | Should -BeTrue
             Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
         }
         It 'folders.pause writes the encrypted ID file of an encrypted folder with an Id' {
@@ -3861,5 +3908,165 @@ Describe 'Write-GuiEntryMarker: privacy' {
         $j = Read-TestMarkerText $script:Outer | ConvertFrom-Json
         $j.lastPath | Should -Be $script:Outer
         $j.pikpak | Should -Be 'pikpak:PC-Mirror/X/Plain'
+    }
+}
+
+Describe 'Invoke-GuiRequest: migration' {
+    BeforeEach {
+        Mock Invoke-GuiRclone { throw 'rclone must not run in unit tests' }
+        Mock Test-SyncRunning { $false }
+        Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready'; NextRun = '2026-10-25T20:00:00' } }
+        Mock Start-GuiTask { throw 'task start in unit test' }
+        Mock Start-GuiDetached { throw 'process start in unit test' }
+        Mock Invoke-MirrorMigration { @{ Ok = $true; Done = [string[]]@(); Message = ''; Plan = @{ Moves = @(); Rewrites = @(); Unconnected = @(); Holding = $null } } }
+        function New-MigPlan { param($Moves = @(), $Unconnected = @(), $Holding = $null) @{ Ok = $true; Done = [string[]]@(); Message = ''; Plan = @{ Moves = @($Moves); Rewrites = @(); Unconnected = @($Unconnected); Holding = $Holding } } }
+    }
+
+    Context 'migration.preview' {
+        It 'asks Invoke-MirrorMigration for the plan only (-Preview) and returns moves with readable places, unconnected folders and the holding' {
+            $s = New-TestSetup -Private
+            $docsPlace = Get-PlainPlace -Path $s.Docs
+            $parent = Get-PlainPlace -Path $s.Root
+            $script:plan = New-MigPlan -Moves @(
+                @{ StateKey = 'Docs'; Name = 'Docs'; Kind = 'pair'; From = 'pikpak:PC-Mirror/T/Docs'; To = ('pikpak:PC-Mirror/' + $docsPlace); FromMeasure = 'x'; ToMeasure = 'y' }
+                @{ StateKey = 'private:Photos'; Name = 'Photos'; Kind = 'private'; From = 'pikpak:PC-Private/zzoldname9k'; To = ('pikpak:PC-Mirror/' + $parent + '/qqnewname7p'); FromMeasure = 'x'; ToMeasure = 'y' }
+            ) -Unconnected @(@{ RawName = 'rawabc12'; Name = 'Old stuff' }) -Holding @{ RawName = 'rawhold'; Newest = [datetime]'2026-09-30T10:11:12' }
+            Mock Invoke-MirrorMigration { $script:plan } -ParameterFilter { $Preview }
+            $script:logGlob = (Join-Path $s.StateDir 'logs') + '\*'
+            $r = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $r.ok | Should -BeTrue
+            Should -Invoke Invoke-MirrorMigration -Times 1 -Exactly -ParameterFilter { $Preview -and $LogFile -like $script:logGlob }
+            $r.data.ok | Should -BeTrue
+            @($r.data.moves).Count | Should -Be 2
+            $d = @($r.data.moves | Where-Object { $_.name -eq 'Docs' })[0]
+            $d.kind | Should -Be 'pair'
+            $d.from | Should -Be 'pikpak:PC-Mirror/T/Docs'
+            $d.to | Should -Be ('pikpak:PC-Mirror/' + $docsPlace)
+            $p = @($r.data.moves | Where-Object { $_.name -eq 'Photos' })[0]
+            $p.kind | Should -Be 'private'
+            $p.from | Should -Be 'pikpak:PC-Private/<encrypted: Photos>'
+            $p.to | Should -Be ('pikpak:PC-Mirror/' + $parent + '/<encrypted: Photos>')
+            @($r.data.unconnected).Count | Should -Be 1
+            $r.data.unconnected[0].rawName | Should -Be 'rawabc12'
+            $r.data.unconnected[0].name | Should -Be 'Old stuff'
+            $r.data.holding.newest | Should -Be '2026-09-30'
+            ($r | ConvertTo-Json -Depth 8) | Should -Not -Match 'zzoldname9k|qqnewname7p'
+        }
+        It 'a synced folder inside an encrypted folder shows the encrypted folder as encrypted and keeps its own plain name' {
+            $s = New-TestSetup -Private
+            $inner = Join-Path $s.Photos 'Inner'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Inner'; Local = $inner; Remote = 'T/Inner'; Priority = 2 })
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $parent = Get-PlainPlace -Path $s.Root
+            $script:plan = New-MigPlan -Moves @(@{ StateKey = 'Inner'; Name = 'Inner'; Kind = 'pair'; From = 'pikpak:PC-Mirror/T/Inner'; To = ('pikpak:PC-Mirror/' + $parent + '/rawphotos/rawinner'); FromMeasure = 'x'; ToMeasure = 'y' })
+            Mock Invoke-MirrorMigration { $script:plan } -ParameterFilter { $Preview }
+            $r = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $r.data.moves[0].to | Should -Be ('pikpak:PC-Mirror/' + $parent + '/<encrypted: Photos>/Inner')
+            $r.data.moves[0].from | Should -Be 'pikpak:PC-Mirror/T/Inner'
+        }
+        It 'nothing to move or ask: holding is null and the lists are empty' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.moves).Count | Should -Be 0
+            @($r.data.unconnected).Count | Should -Be 0
+            $r.data.holding | Should -BeNullOrEmpty
+        }
+        It 'a migration error is returned as a message in the data, not thrown' {
+            $s = New-TestSetup
+            Mock Invoke-MirrorMigration { @{ Ok = $false; Done = [string[]]@(); Message = 'Your recovery key does not open your encrypted folders in PikPak, so nothing was moved.'; Plan = $null } }
+            $r = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.ok | Should -BeFalse
+            $r.data.message | Should -Be 'Your recovery key does not open your encrypted folders in PikPak, so nothing was moved.'
+            @($r.data.moves).Count | Should -Be 0
+            @($r.data.unconnected).Count | Should -Be 0
+            $r.data.holding | Should -BeNullOrEmpty
+        }
+        It 'already done (no plan) is passed on as the message' {
+            $s = New-TestSetup
+            Mock Invoke-MirrorMigration { @{ Ok = $true; Done = [string[]]@(); Message = 'Already done.'; Plan = $null } }
+            $r = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $r.data.ok | Should -BeTrue
+            $r.data.message | Should -Be 'Already done.'
+            @($r.data.moves).Count | Should -Be 0
+        }
+        It 'puts no folder name into the log' {
+            $s = New-TestSetup -Private
+            $script:plan = New-MigPlan -Moves @(@{ StateKey = 'private:Photos'; Name = 'Photos'; Kind = 'private'; From = 'pikpak:PC-Private/zzold'; To = 'pikpak:PC-Mirror/X/qqnew'; FromMeasure = 'x'; ToMeasure = 'y' }) -Unconnected @(@{ RawName = 'raw1'; Name = 'SecretUnconnectedName' })
+            Mock Invoke-MirrorMigration { $script:plan } -ParameterFilter { $Preview }
+            $null = Invoke-Req (New-Req 'migration.preview') $s.Path
+            $logs = @(Get-ChildItem -LiteralPath (Join-Path $s.StateDir 'logs') -File -Recurse -ErrorAction SilentlyContinue | Get-Content -Raw)
+            ($logs -join "`n") | Should -Not -Match 'SecretUnconnectedName|Photos'
+        }
+    }
+
+    Context 'migration.run' {
+        It 'passes the decisions to Invoke-MirrorMigration (no -Preview) and returns ok, message and done' {
+            $s = New-TestSetup
+            Mock Invoke-MirrorMigration { @{ Ok = $true; Done = [string[]]@('Docs', 'private:Photos'); Message = 'Done.'; Plan = $null } }
+            $script:logGlob = (Join-Path $s.StateDir 'logs') + '\*'
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ rawabc12 = 'keep' } }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.ok | Should -BeTrue
+            $r.data.message | Should -Be 'Done.'
+            @($r.data.done) | Should -Be @('Docs', 'private:Photos')
+            Should -Invoke Invoke-MirrorMigration -Times 1 -Exactly -ParameterFilter { -not $Preview -and $Decisions['rawabc12'] -ceq 'keep' -and $LogFile -like $script:logGlob }
+        }
+        It 'runs without decisions' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.run') $s.Path
+            $r.data.ok | Should -BeTrue
+            Should -Invoke Invoke-MirrorMigration -Times 1 -Exactly -ParameterFilter { -not $Preview -and $Decisions.Count -eq 0 }
+        }
+        It 'a failed migration comes back as ok false with its message' {
+            $s = New-TestSetup
+            Mock Invoke-MirrorMigration { @{ Ok = $false; Done = [string[]]@('Docs'); Message = 'A sync is running. Try again when it has finished.'; Plan = $null } }
+            $r = Invoke-Req (New-Req 'migration.run') $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.ok | Should -BeFalse
+            $r.data.message | Should -Be 'A sync is running. Try again when it has finished.'
+            @($r.data.done) | Should -Be @('Docs')
+        }
+        It 'a delete decision without confirmDelete is refused and nothing runs' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ rawabc12 = 'delete' } }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'refused'
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ rawabc12 = 'delete' }; confirmDelete = $false }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            Should -Invoke Invoke-MirrorMigration -Times 0 -Exactly
+        }
+        It 'deleting the old holding needs confirmDelete too' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ _holding = 'delete' } }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            Should -Invoke Invoke-MirrorMigration -Times 0 -Exactly
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ _holding = 'delete' }; confirmDelete = $true }) $s.Path
+            $r.data.ok | Should -BeTrue
+            Should -Invoke Invoke-MirrorMigration -Times 1 -Exactly -ParameterFilter { $Decisions['_holding'] -ceq 'delete' }
+        }
+        It 'delete with confirmDelete true goes through; keep needs no confirmation' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.run' @{ decisions = @{ a1 = 'delete'; b2 = 'keep' }; confirmDelete = $true }) $s.Path
+            $r.data.ok | Should -BeTrue
+            Should -Invoke Invoke-MirrorMigration -Times 1 -Exactly -ParameterFilter { $Decisions['a1'] -ceq 'delete' -and $Decisions['b2'] -ceq 'keep' }
+        }
+        It 'a decision that is not keep or delete is a bad request; _holding can only be deleted' {
+            $s = New-TestSetup
+            (Invoke-Req (New-Req 'migration.run' @{ decisions = @{ a1 = 'maybe' } }) $s.Path).error.code | Should -Be 'bad-request'
+            (Invoke-Req (New-Req 'migration.run' @{ decisions = @{ _holding = 'keep' } }) $s.Path).error.code | Should -Be 'bad-request'
+            (Invoke-Req (New-Req 'migration.run' @{ decisions = 'delete' }) $s.Path).error.code | Should -Be 'bad-request'
+            Should -Invoke Invoke-MirrorMigration -Times 0 -Exactly
+        }
+        It 'in a preview request it only says what it would do' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'migration.run' @{} -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.preview).Count | Should -BeGreaterThan 0
+            Should -Invoke Invoke-MirrorMigration -Times 0 -Exactly
+        }
     }
 }

@@ -422,12 +422,20 @@ function Invoke-MirrorRun {
 
         # Layout gate: a config without Layout 'tree' is still on the older flat PikPak layout; syncing it with tree
         # places would upload everything again. Nothing is synced until the app has reorganised PikPak. Not a
-        # failure (like a missing folder): the run result stays as it would be, the issue is shown and notified.
+        # failure (like a missing folder), but not a success either: the run is recorded as 'migration-needed'
+        # (Result), LastSuccess is left alone, and the stale-success warning is raised here (this return skips the
+        # success bookkeeping of step 8), so an install that stays gated is still told it has not synced.
         if ([string]$Config['Layout'] -cne 'tree') {
             $msg = 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
             & $notify 'global' 'layout-migration-needed' $msg
             $skipped.Add('layout')
             & $addIssue $null 'layout-migration-needed' $msg $null
+            if (-not $partial) {
+                if (Test-StaleSuccess -State $state -Config $Config -Now $Now) {
+                    & $notify 'global' 'stale' ('No successful sync for {0}+ days' -f $Config.StaleRunDays)
+                }
+                $null = $passedGlobal.Add('stale')
+            }
             return (& $result)
         }
         $null = $passedGlobal.Add('layout-migration-needed')
@@ -846,6 +854,7 @@ function Invoke-MirrorRun {
                 $res = 'ok'
                 if ($monthPaused) { $res = 'month-paused' }
                 elseif ($dayPaused) { $res = 'day-paused' }
+                elseif ($skipped.Contains('layout')) { $res = 'migration-needed' }
                 elseif (@($issues | Where-Object { $_.Kind -ne 'folder-missing' -and $_.Kind -ne 'layout-migration-needed' }).Count -gt 0) { $res = 'failed' }
                 elseif ($skipped.Contains('budget')) { $res = 'budget-stopped' }
                 $state.LastRunInfo = @{ Started = $Now.ToString('o'); Finished = (Get-Date).ToString('o'); Result = $res; Issues = $issues.ToArray() }

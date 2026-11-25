@@ -414,6 +414,8 @@ function Invoke-GuiRequest {
             'private.pikpakNames' { $fn = 'Invoke-GuiActionPrivatePikpakNames' }
             'private.download' { $fn = 'Invoke-GuiActionPrivateDownload' }
             'private.deleteRemote' { $fn = 'Invoke-GuiActionPrivateDeleteRemote' }
+            'migration.preview' { $fn = 'Invoke-GuiActionMigrationPreview' }
+            'migration.run' { $fn = 'Invoke-GuiActionMigrationRun' }
             'sync.start' { $fn = 'Invoke-GuiActionSyncStart' }
             'sync.repair' { $fn = 'Invoke-GuiActionSyncRepair' }
             'cleanup' { $fn = 'Invoke-GuiActionCleanup' }
@@ -751,9 +753,13 @@ function Invoke-GuiActionFoldersEnsureIds {
     # of the marker at its PikPak place when valid and free (none when PikPak can't be read: later); else a new one.
     # One save. Then encrypted folders without an ID file get one (Write-GuiEncryptedMarkerIfMissing).
     # While a sync runs it waits (later) instead of refusing: the app calls it on its own at start-up.
+    # Before the migration (the config has no Layout 'tree') nothing is read from or written to PikPak: the tree places
+    # do not exist yet. An entry with a valid PC ID file takes its id (or a new one when that is taken); the others stay
+    # later, and no encrypted ID file is written.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     if (Test-SyncRunning -StateDir $Ctx.Config.StateDir) { return @{ assigned = 0; later = $true } }
     $preview = Test-GuiPreview $Ctx
+    $treeLayout = ([string]$Ctx.Config['Layout'] -ceq 'tree')
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     $localOf = @{}
     $remoteOf = @{}
@@ -786,6 +792,10 @@ function Invoke-GuiActionFoldersEnsureIds {
             # No valid PC ID file: the ID file at its PikPak place, when there is one with a valid, unused id. When
             # PikPak can't be read, no id is made up for this entry now (later); the others go ahead.
             $remote = $remoteOf[$kind + '|' + [string]$e['Name']]
+            if (-not $pcValid -and -not $treeLayout) {
+                $later = $true
+                continue
+            }
             if (-not $pcValid -and -not $preview -and -not [string]::IsNullOrEmpty($remote)) {
                 $rr = Invoke-GuiRclone -RcloneArgs @('cat', ($remote.TrimEnd('/') + '/' + (Get-FolderMarkerName -Kind $kind)))
                 $found = ConvertTo-RemoteMarkerResult -Result $rr
@@ -814,6 +824,7 @@ function Invoke-GuiActionFoldersEnsureIds {
         }
     }
     elseif ($preview) { return $out }
+    if (-not $treeLayout) { return $out }
     # Encrypted folders that are there without an ID file get one now (on this PC only), paused ones included.
     $written = 0
     try {
@@ -826,6 +837,136 @@ function Invoke-GuiActionFoldersEnsureIds {
     catch { Write-GuiLog $Ctx.Config ('Writing the encrypted ID files failed: ' + $_.Exception.Message) }
     if ($written -gt 0) { $out['markers'] = $written }
     $out
+}
+
+# ===== Actions: the one-time migration to the mirror tree ============================================
+
+function Get-GuiMigrationLogFile {
+    # The rclone log file of one migration call (the migration logs every rclone call to it).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Label)
+    $log = New-RunLogFile -Context @{ StateDir = $Ctx.Config.StateDir; Now = $Ctx.Now; LogCounter = 0 } -Label $Label
+    try {
+        $dir = Split-Path -Path $log -Parent
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    }
+    catch { }
+    $log
+}
+
+function Get-GuiMigrationPlaceText {
+    # A move's old and new place as the app shows them: plain segments as they are, encrypted ones as
+    # '<encrypted: Name>' (the raw rclone place holds the encrypted names). The new place is built from the folder's
+    # PC path (Get-PlaceSegments knows which segments are encrypted, also under an encrypted parent); the old place of
+    # an encrypted folder is <base>/enc(Name): its last segment is the folder. Nothing is decoded; the result goes to
+    # the app only, never to a log.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][hashtable]$Move)
+    $cfg = $Ctx.Config
+    $kind = [string]$Move.Kind
+    $name = [string]$Move.Name
+    $from = [string]$Move.From
+    $to = [string]$Move.To
+    $local = $null
+    if ($kind -eq 'private') {
+        foreach ($e in @(@($cfg['PrivatePaths']) | Where-Object { $null -ne $_ })) { if ([string]$e['Name'] -ceq $name) { $local = [string]$e['Path']; break } }
+        $cut = $from.LastIndexOf('/')
+        if ($cut -lt 0) { $cut = $from.IndexOf(':') }
+        $from = $from.Substring(0, $cut + 1) + ('<encrypted: {0}>' -f $name)
+    }
+    else {
+        foreach ($e in @(@($cfg['Pairs']) | Where-Object { $null -ne $_ })) { if ([string]$e['Name'] -ceq $name) { $local = [string]$e['Local']; break } }
+    }
+    $segs = $null
+    if (-not [string]::IsNullOrWhiteSpace($local)) {
+        try { $segs = @(Get-PlaceSegments -Config $cfg -Path $local) } catch { $segs = $null }
+    }
+    if ($null -ne $segs -and $segs.Count -gt 0) {
+        $parts = @($segs | ForEach-Object { if ($_.Encrypted) { '<encrypted: {0}>' -f $_.Name } else { [string]$_.Name } })
+        $to = Join-RemotePath ([string]$cfg['Remote']) (@([string]$cfg['MirrorRoot']) + $parts)
+    }
+    elseif ($kind -eq 'private') {
+        $to = Join-RemotePath ([string]$cfg['Remote']) @([string]$cfg['MirrorRoot'], ('<encrypted: {0}>' -f $name))
+    }
+    @{ from = $from; to = $to }
+}
+
+function Invoke-GuiActionMigrationPreview {
+    # What the migration would do, nothing changed: Invoke-MirrorMigration -Preview (it takes the sync lock for the
+    # check and gives it back). { ok; message; moves = [{ name; kind; from; to }]; unconnected = [{ rawName; name }];
+    # holding = $null | { newest 'yyyy-MM-dd' } }. A migration problem (key does not open the folders, a sync is
+    # running, ...) is { ok = $false; message } with empty lists, not an error.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $out = @{ ok = $true; message = ''; moves = @(); unconnected = @(); holding = $null }
+    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'migration-preview'
+    $r = $null
+    try { $r = Invoke-MirrorMigration -ConfigPath $Ctx.ConfigPath -Decisions @{} -Now $Ctx.Now -LogFile $log -Preview }
+    catch {
+        Write-GuiLog $Ctx.Config ('Migration preview failed: ' + $_.Exception.Message)
+        $out.ok = $false
+        $out.message = 'PikPak could not be checked. Details are in the log.'
+        return $out
+    }
+    $out.ok = [bool]$r.Ok
+    $out.message = [string]$r.Message
+    $plan = $r.Plan
+    if ($out.ok -and $null -ne $plan) {
+        $out.moves = @(foreach ($m in @($plan.Moves)) {
+                if ($null -eq $m) { continue }
+                $text = Get-GuiMigrationPlaceText -Ctx $Ctx -Move $m
+                @{ name = [string]$m.Name; kind = [string]$m.Kind; from = $text.from; to = $text.to }
+            })
+        $out.unconnected = @(foreach ($u in @($plan.Unconnected)) {
+                if ($null -eq $u) { continue }
+                @{ rawName = [string]$u.RawName; name = [string]$u.Name }
+            })
+        if ($null -ne $plan.Holding) {
+            $out.holding = @{ newest = ([datetime]$plan.Holding.Newest).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+        }
+    }
+    Write-GuiLog $Ctx.Config ('Migration preview: {0} move(s), {1} unconnected folder(s), log {2}' -f @($out.moves).Count, @($out.unconnected).Count, $log)
+    $out
+}
+
+function Invoke-GuiActionMigrationRun {
+    # Runs the migration (Invoke-MirrorMigration; it holds the sync lock to the end and resumes an interrupted run).
+    # args: decisions = { <rawName of an unconnected folder>: 'keep' | 'delete'; _holding: 'delete' }, confirmDelete.
+    # Any 'delete' needs confirmDelete = true (a file that was deleted is gone), else it is refused before anything
+    # runs. Answers { ok; message; done } (done = the folders moved so far); a failed migration is ok = $false with
+    # its message, not an error.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $decisions = New-OrdinalTable
+    $wantsDelete = $false
+    $given = Get-GuiArg $Ctx 'decisions' $null
+    if ($null -ne $given) {
+        if ($given -isnot [hashtable]) { throw (New-GuiException 'bad-request' 'The decisions must be an object.') }
+        foreach ($k in @($given.Keys)) {
+            $v = $given[$k]
+            if ($v -isnot [string]) { throw (New-GuiException 'bad-request' 'Every decision must be keep or delete.') }
+            if ($k -ceq '_holding') {
+                if ($v -cne 'delete') { throw (New-GuiException 'bad-request' 'The old encrypted holding can only be deleted.') }
+            }
+            elseif ($v -cne 'keep' -and $v -cne 'delete') {
+                throw (New-GuiException 'bad-request' 'Every decision must be keep or delete.')
+            }
+            if ($v -ceq 'delete') { $wantsDelete = $true }
+            $decisions[[string]$k] = [string]$v
+        }
+    }
+    if ($wantsDelete) {
+        $confirm = Get-GuiArg $Ctx 'confirmDelete' $false
+        if ($confirm -isnot [bool] -or -not $confirm) {
+            throw (New-GuiException 'refused' 'Deleting folders in PikPak needs your confirmation first. Nothing was changed.')
+        }
+    }
+    if (Test-GuiPreview $Ctx) {
+        return @{ ok = $true; message = ''; done = @(); preview = @('Would move your PikPak folders into the new folder tree, one verified server-side move at a time. Nothing is uploaded or downloaded.') }
+    }
+    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'migration'
+    Write-GuiLog $Ctx.Config ('Migration started (log {0})' -f $log)
+    $r = Invoke-MirrorMigration -ConfigPath $Ctx.ConfigPath -Decisions $decisions -Now $Ctx.Now -LogFile $log
+    $ended = 'stopped'
+    if ($r.Ok) { $ended = 'ok' }
+    Write-GuiLog $Ctx.Config ('Migration ended: ' + $ended)
+    @{ ok = [bool]$r.Ok; message = [string]$r.Message; done = @($r.Done) }
 }
 
 # ===== Actions: private folders =====================================================================
@@ -1751,9 +1892,22 @@ function Invoke-GuiActionSyncStart {
     $t = Get-GuiExistingTask 'PikPakMirror-Sync'
     if (-not $t.Enabled) { throw (New-GuiException 'refused' 'Syncing is paused. Turn it back on in Settings first.') }
     Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'sync'
+    Assert-GuiLockFree -Ctx $Ctx
     if (Test-GuiPreview $Ctx) { return @{ started = $false; preview = @('Would start the sync now (scheduled task PikPakMirror-Sync).') } }
     Start-GuiTask -TaskName 'PikPakMirror-Sync'
     @{ started = $true }
+}
+
+function Assert-GuiLockFree {
+    # A sync or the migration holds the sync lock: starting the scheduled task now would only make it skip its run.
+    # Takes the lock for an instant and gives it back (Test-SyncRunning cannot see the migration, which runs in the
+    # app's own process).
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $h = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+    if ($null -eq $h) {
+        throw (New-GuiException 'locked' 'PikPak Sync is busy right now: a sync is running, or PikPak is being reorganised. Try again when it has finished.')
+    }
+    Exit-MirrorLock -Handle $h
 }
 
 function Invoke-GuiActionCleanup {

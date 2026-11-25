@@ -146,6 +146,7 @@ function Get-GuiStatus {
         Month     = @{ UsedGB = $mstat.UsedGB; BudgetGB = $mstat.BudgetGB }
         Day       = @{ UsedGB = $mstat.DayUsedGB; BudgetGB = $mstat.DayBudgetGB }
         Space     = @{ UsedBytes = $null; TotalBytes = $null }
+        LayoutMigrationNeeded = [bool]$mstat.LayoutMigrationNeeded
     }
     # The daily limit is this app's own setting (Settings, Advanced), kept under PikPak's. Name it, so a pause
     # is not read as PikPak refusing: "1 GB a day". $null when the config has no readable number.
@@ -200,7 +201,23 @@ function Get-GuiStatus {
         return (& $set 'month-paused' 'warn' $title $detail)
     }
 
-    if ($null -ne $info -and (($result -ne 'ok' -and $result -ne 'budget-stopped' -and -not $isPausedResult) -or ($isPausedResult -and $realIssues.Count -gt 0))) {
+    # A run the layout gate stopped (Run.ps1: the PikPak folders are not reorganised yet) is neither a success nor a
+    # failure. While the config is still on the old layout it is the headline, after the stale-success warning (the
+    # gate never touches LastSuccess); once the config is on the tree layout it is a leftover record, like none.
+    $gatedResult = ($result -eq 'migration-needed')
+    if ($gatedResult -and $mstat.LayoutMigrationNeeded) {
+        if (Test-StaleSuccess -State $State -Config $Config -Now $Now) {
+            $last = ConvertTo-GuiDate $State.LastSuccess
+            $days = 0
+            if ($null -ne $last) { $days = [int][Math]::Floor(($Now - $last).TotalDays) }
+            return (& $set 'stale' 'warn' ('No sync for {0} days' -f $days) 'Check that this PC is on and that syncing is not paused.')
+        }
+        $gateMsg = 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
+        if ($issues.Count -gt 0 -and -not [string]::IsNullOrEmpty([string]$issues[0]['Message'])) { $gateMsg = [string]$issues[0]['Message'] }
+        return (& $set 'migration-needed' 'warn' 'PikPak needs to be reorganised' $gateMsg)
+    }
+
+    if ($null -ne $info -and -not $gatedResult -and (($result -ne 'ok' -and $result -ne 'budget-stopped' -and -not $isPausedResult) -or ($isPausedResult -and $realIssues.Count -gt 0))) {
         # 'failed', or an empty/unknown Result: never treated as success.
         $firstIssue = $null; if ($realIssues.Count -gt 0) { $firstIssue = $realIssues[0] } elseif ($issues.Count -gt 0) { $firstIssue = $issues[0] }
         $title = "Your last sync didn't finish"
@@ -240,7 +257,7 @@ function Get-GuiStatus {
 
     # No usable run record (none yet, or a month-paused one left over from last month, or a day-paused one
     # from an earlier day).
-    if ($null -eq $info -or $result -eq 'month-paused' -or ($result -eq 'day-paused' -and -not $dayPausedNow)) {
+    if ($null -eq $info -or $gatedResult -or $result -eq 'month-paused' -or ($result -eq 'day-paused' -and -not $dayPausedNow)) {
         if ([string]::IsNullOrEmpty([string]$State.LastSuccess)) {
             return (& $set 'never' 'ok' "Your first sync hasn't run yet" 'It runs by itself. You can also press Sync now.')
         }

@@ -56,6 +56,13 @@ Describe 'Get-MirrorStatus' {
         (Get-MirrorStatus -Config $cfg -State $state -Now $script:Now).PrivateConfirmed | Should -BeTrue
     }
 
+    It 'LayoutMigrationNeeded is true without Layout and false with Layout tree' {
+        $cfg = New-StatusConfig -Root $script:root
+        (Get-MirrorStatus -Config $cfg -State (New-MirrorState) -Now $script:Now).LayoutMigrationNeeded | Should -BeTrue
+        $cfg.Layout = 'tree'
+        (Get-MirrorStatus -Config $cfg -State (New-MirrorState) -Now $script:Now).LayoutMigrationNeeded | Should -BeFalse
+    }
+
     It 'reports today''s use and the daily budget' {
         $cfg = New-StatusConfig -Root $script:root
         $state = New-MirrorState

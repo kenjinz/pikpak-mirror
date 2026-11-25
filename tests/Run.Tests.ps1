@@ -1844,12 +1844,46 @@ Describe 'Invoke-MirrorRun' {
             $issue = @($i.Issues | Where-Object { $_.Kind -eq 'layout-migration-needed' })
             $issue.Count | Should -Be 1
             $issue[0].Message | Should -BeExactly 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
-            $i.Result | Should -Not -Be 'failed'
+            $i.Result | Should -Be 'migration-needed'
             @($r.Errors).Count | Should -Be 0
             @($script:toasts | Where-Object { $_ -eq 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.' }).Count | Should -Be 1
             # notified once: a second run the same day does not toast again
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
             @($script:toasts | Where-Object { $_ -like 'PikPak needs to be reorganised*' }).Count | Should -Be 1
+        }
+
+        It 'Amendment B: a gated run is not a success: LastSuccess is unchanged and Result is not ok' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $cfg.Remove('Layout')
+            Set-Confirmed $cfg { param($s) $s.LastSuccess = '2026-10-23T10:00:00.0000000' }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $st = Get-MirrorState -StateDir $cfg.StateDir
+            $st.LastSuccess | Should -Be '2026-10-23T10:00:00.0000000'
+            $st.LastRunInfo.Result | Should -Be 'migration-needed'
+            $st.LastRunInfo.Result | Should -Not -Be 'ok'
+            # and a gated run on a PC that never synced leaves LastSuccess empty
+            $cfg2 = New-TestConfig -Root (New-TestRoot)
+            $cfg2.Remove('Layout')
+            Set-Confirmed $cfg2
+            $null = Invoke-MirrorRun -Config $cfg2 -Now $script:Now
+            (Get-MirrorState -StateDir $cfg2.StateDir).LastSuccess | Should -BeNullOrEmpty
+        }
+
+        It 'Amendment B: a gated install still gets the stale-success warning' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $cfg.Remove('Layout')
+            Set-Confirmed $cfg { param($s) $s.LastSuccess = '2026-10-01T00:00:00.0000000' }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:toasts) | Should -Contain 'No successful sync for 3+ days'
+            (Get-MirrorState -StateDir $cfg.StateDir).LastSuccess | Should -Be '2026-10-01T00:00:00.0000000'
+        }
+
+        It 'Amendment B: a gated install with a recent success gets no stale warning' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $cfg.Remove('Layout')
+            Set-Confirmed $cfg { param($s) $s.LastSuccess = '2026-10-24T10:00:00.0000000' }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:toasts | Where-Object { $_ -like 'No successful sync*' }).Count | Should -Be 0
         }
 
         It 'syncs a plain folder and the encrypted folder inside it as two regions, excluded on both sides' {
