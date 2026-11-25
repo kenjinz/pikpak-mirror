@@ -3256,6 +3256,7 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
         Mock Test-RcloneInstalled { $true }
         Mock Test-SyncRunning { $false }
         Mock New-MirrorPrivateRemote { [pscustomobject]@{ Name = 'private'; Done = $true; Skipped = $false; Message = 'created'; Warning = ''; Output = @() } }
+        Mock Find-RemoteEncryptedFolders { }
         $script:NoCfg = Join-Path $TestDrive 'none\mirror.config.psd1'
     }
 
@@ -3470,6 +3471,77 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             $r.ok | Should -BeFalse
             $r.error.message | Should -Not -Be 'Type your recovery key.'
             Should -Invoke New-MirrorPrivateRemote -Times 0 -Exactly
+        }
+    }
+
+    Context 'setup.usekey: encrypted folders at tree places' {
+        BeforeEach {
+            $script:EncFound = @(
+                @{ RawPath = 'D/Parent/enc-Locked'; Parts = [string[]]@('D', 'Parent', 'Locked'); Flags = '01'; Leaf = 'Locked'; Unconnected = $false
+                    Id = '22222222-2222-4333-8444-555555555555'; Label = 'L1'; LastPath = 'D:\Parent\Locked' }
+                @{ RawPath = '_unconnected/enc-Kept'; Parts = [string[]]@('_unconnected', 'Kept'); Flags = '1'; Leaf = 'Kept'; Unconnected = $true
+                    Id = $null; Label = $null; LastPath = $null }
+            )
+            Mock Find-RemoteEncryptedFolders { $script:EncFound }
+            $script:KeyDirs = @('OldOne/')
+        }
+
+        It 'without a usable encrypted backup it lists the encrypted folders at tree places, then those left in PC-Private, never _unconnected' {
+            $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            $r.ok | Should -BeTrue
+            $d = $r.data
+            $d.source | Should -Be 'idfiles'
+            @($d.folders.name) | Should -Be @('L1', 'OldOne')
+            $d.folders[0].place | Should -BeExactly 'pikpak:PC-Mirror/D/Parent/enc-Locked'
+            $d.folders[0].id | Should -Be '22222222-2222-4333-8444-555555555555'
+            $d.folders[0].lastPath | Should -Be 'D:\Parent\Locked'
+            $d.folders[0].paused | Should -BeFalse
+            $d.folders[0].entry | Should -BeNullOrEmpty
+            $d.folders[0].resolved | Should -Not -BeNullOrEmpty
+            $d.folders[1].place | Should -BeExactly 'private:OldOne'
+            Should -Invoke Find-RemoteEncryptedFolders -Times 1 -Exactly -ParameterFilter {
+                $Config.Remote -ceq 'pikpak' -and $Config.MirrorRoot -ceq 'PC-Mirror' -and $Config.PrivateRemote -ceq 'private' -and $null -eq $Config.StateDir
+            }
+        }
+
+        It 'a found folder without a marker label is named by its decrypted leaf' {
+            $script:EncFound = @(@{ RawPath = 'E/enc-Photos'; Parts = [string[]]@('E', 'Photos'); Flags = '1'; Leaf = 'Photos'; Unconnected = $false; Id = $null; Label = $null; LastPath = $null })
+            $script:KeyDirs = @()
+            $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            @($r.data.folders.name) | Should -Be @('Photos')
+            $r.data.folders[0].place | Should -BeExactly 'pikpak:PC-Mirror/E/enc-Photos'
+            $r.data.folders[0].resolved.DriveMissing | Should -BeTrue
+        }
+
+        It 'with an encrypted backup each row gets the tree place of the folder with its ID, else private:<Name>; a failed search only loses the places' {
+            $raw = @{ Pairs = @(); PrivatePaths = @(@{ Path = 'D:\Parent\Locked'; Name = 'Locked'; Id = '22222222-2222-4333-8444-555555555555'.ToUpperInvariant() }, @{ Path = 'E:\Tax'; Name = 'Tax' }) }
+            $docs = ConvertTo-BackupDocuments -RawConfig $raw -Now ([datetime]'2026-11-01T10:00:00') -PcName 'OLD-PC'
+            $script:KeyFiles = $docs.Encrypted
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:KeyFiles -split "`n") } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq 'private:.pikpak-sync-encrypted.json' }
+            $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            $r.ok | Should -BeTrue
+            $r.data.source | Should -Be 'backup'
+            @($r.data.folders.name) | Should -Be @('Locked', 'Tax')
+            $r.data.folders[0].place | Should -BeExactly 'pikpak:PC-Mirror/D/Parent/enc-Locked'
+            $r.data.folders[1].place | Should -BeExactly 'private:Tax'
+
+            $script:Logged = New-Object System.Collections.Generic.List[string]
+            Mock Write-GuiLog { $script:Logged.Add([string]$Message) }
+            Mock Find-RemoteEncryptedFolders { throw 'encrypted-search-failed: rclone lsf exit code 1 for pikpak:PC-Mirror' }
+            $r2 = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            $r2.ok | Should -BeTrue
+            $r2.data.source | Should -Be 'backup'
+            @($r2.data.folders.place) | Should -Be @('private:Locked', 'private:Tax')
+            ($script:Logged -join ' ') | Should -Match 'encrypted-search-failed'
+            ($script:Logged -join ' ') | Should -Not -Match 'Locked'
+        }
+
+        It 'a failed search without a backup is remote-failed' {
+            Mock Find-RemoteEncryptedFolders { throw 'encrypted-search-failed: rclone lsf exit code 1 for pikpak:PC-Mirror' }
+            $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -BeExactly "Your encrypted folders in PikPak couldn't be listed. Try again."
         }
     }
 
@@ -3972,8 +4044,10 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
                 $t = $script:Markers[[string]$Arguments[1]]
                 [pscustomobject]@{ ExitCode = 0; Output = @($t -split "`n") }
             } -ParameterFilter { $Arguments[0] -eq 'cat' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
             $r = Invoke-Req (New-Req 'setup.scan') $script:NoCfg
             $r.ok | Should -BeTrue
+            $r.data.layout | Should -BeExactly 'old'
             $p = @($r.data.pairs)
             (@($p | ForEach-Object { $_.Name }) -join ',') | Should -Be 'Documents,Music'
             $p[0].Remote | Should -Be 'C-Users/Documents'
@@ -3993,6 +4067,49 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             $pv.ok | Should -BeTrue
             @($pv.data.preview).Count | Should -BeGreaterThan 0
             Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+        }
+
+        It 'scan says layout tree when every found folder is at its tree place and PC-Private holds no folder' {
+            $script:Listing = @('D/Music/.pikpak-sync.json', 'D/Parent/Sub/.pikpak-sync.json')
+            $script:Markers = @{
+                'pikpak:PC-Mirror/D/Music/.pikpak-sync.json'      = (New-MarkerJson -Id $script:Gid2 -Name 'Music' -LastPath 'D:\Music')
+                'pikpak:PC-Mirror/D/Parent/Sub/.pikpak-sync.json' = (New-MarkerJson -Id $script:Gid3 -Name 'Sub' -LastPath 'D:\Parent\Sub')
+            }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = $script:Listing } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @(([string]$script:Markers[[string]$Arguments[1]]) -split "`n") } } -ParameterFilter { $Arguments[0] -eq 'cat' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+            $r = Invoke-Req (New-Req 'setup.scan') $script:NoCfg
+            $r.ok | Should -BeTrue
+            $r.data.layout | Should -BeExactly 'tree'
+            @($r.data.pairs).Count | Should -Be 2
+            # The scan's folders are read once: the layout check reuses them.
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'lsf' }
+        }
+
+        It 'scan says layout old for an old place or a folder in PC-Private' {
+            $script:Listing = @('D/Music/.pikpak-sync.json')
+            $script:Markers = @{ 'pikpak:PC-Mirror/D/Music/.pikpak-sync.json' = (New-MarkerJson -Id $script:Gid2 -Name 'Music' -LastPath 'D:\Music') }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = $script:Listing } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @(([string]$script:Markers[[string]$Arguments[1]]) -split "`n") } } -ParameterFilter { $Arguments[0] -eq 'cat' }
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('Locked/') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+            (Invoke-Req (New-Req 'setup.scan') $script:NoCfg).data.layout | Should -BeExactly 'old'
+
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+            $script:Listing = @('D/Music/.pikpak-sync.json', 'C-Users/Documents/.pikpak-sync.json')
+            $script:Markers['pikpak:PC-Mirror/C-Users/Documents/.pikpak-sync.json'] = (New-MarkerJson -Id $script:Gid1 -Name 'Documents' -LastPath 'C:\Users\someone\Documents')
+            (Invoke-Req (New-Req 'setup.scan') $script:NoCfg).data.layout | Should -BeExactly 'old'
+        }
+
+        It 'scan: a failed layout check is remote-failed as the scan''s own' {
+            $script:Listing = @('D/Music/.pikpak-sync.json')
+            $script:Markers = @{ 'pikpak:PC-Mirror/D/Music/.pikpak-sync.json' = (New-MarkerJson -Id $script:Gid2 -Name 'Music' -LastPath 'D:\Music') }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = $script:Listing } } -ParameterFilter { $Arguments[0] -eq 'lsf' }
+            Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @(([string]$script:Markers[[string]$Arguments[1]]) -split "`n") } } -ParameterFilter { $Arguments[0] -eq 'cat' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'pikpak:PC-Private' -and $RcloneArgs[2] -eq '--dirs-only' }
+            $r = Invoke-Req (New-Req 'setup.scan') $script:NoCfg
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -BeExactly "Your folders in PikPak couldn't be looked up. Check your internet connection and try again."
         }
 
         It 'sizes returns bytes per place and null when PikPak cannot size one' {
@@ -4445,6 +4562,34 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             foreach ($p in @($raw.Pairs)) { $p.Remote | Should -BeExactly (Get-PlainPlace -Path $p.Local) }
             @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $c.ConfigPath)) | Should -BeNullOrEmpty
             (Get-MirrorStatus -Config (Get-MirrorConfig -Path $c.ConfigPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
+        }
+
+        It 'a scan restore sent with settings Layout tree is saved as a tree config with derived Remotes and the encrypted entries' {
+            $c = New-RestoreCase
+            $script:Remotes = @('pikpak:', 'private:')
+            $vault = Join-Path $c.Root 'Locked'
+            # What restore.js sends after setup.scan said 'tree' and setup.usekey listed the encrypted folders from their ID files.
+            $restore = @{
+                settings = @{ Layout = 'tree' }
+                pairs = @(@{ Name = 'Music'; Local = $c.Music; Remote = 'D/Music'; Id = $script:Gid2; Priority = 3 })
+                privatePaths = @(@{ Path = $vault; Name = 'L1'; Id = $script:Gid3 })
+                encryptedPairs = @(); globalFilters = ''; keySkipped = $false
+            }
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $restore }) $c.ConfigPath
+            $r.ok | Should -BeTrue
+            $r.data.complete | Should -BeTrue
+            $cfgPath = $c.ConfigPath
+            (Get-RawMirrorConfig -Path $cfgPath).Layout | Should -BeExactly 'tree'
+            $pair = @((Get-RawMirrorConfig -Path $cfgPath).Pairs)[0]
+            $pair.Remote | Should -BeExactly (Get-PlainPlace -Path $pair.Local)
+            $pair.Id | Should -Be $script:Gid2
+            $priv = @((Get-RawMirrorConfig -Path $cfgPath).PrivatePaths)
+            $priv.Count | Should -Be 1
+            $priv[0].Name | Should -Be 'L1'
+            $priv[0].Id | Should -Be $script:Gid3
+            $priv[0].Path | Should -Be $vault
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $cfgPath)) | Should -BeNullOrEmpty
+            (Get-MirrorStatus -Config (Get-MirrorConfig -Path $cfgPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
         }
 
         It 'ConvertTo-GuiRestoredEncryptedPairs rewrites a moved pair''s Remote only in the tree layout' {

@@ -24,8 +24,7 @@ const NO_BACKUP = 'No backup of your settings was found. Your folders were found
 const HOLDS_NOTE = 'Contains encrypted folders. It resumes once you enter your recovery key.';
 const FRESH_TEXT = "Your old folder list in PikPak will be replaced the first time you save. The folders' ID files stay in PikPak.";
 const FREE_DAILY_DOWNLOAD = 5 * GIB;   // about what PikPak lets a free account download each day
-const BASE_REMOTE = 'pikpak';          // the rclone remote names setup makes (setup.signin, setup.usekey)
-const PRIVATE_REMOTE = 'private';
+const BASE_REMOTE = 'pikpak';          // the rclone remote name setup makes (setup.signin)
 
 // From setup.js / app.js: go(name), current(), preview(), confirmBox(opts) -> bool.
 let hooks = null;
@@ -42,6 +41,7 @@ const rs = {
   keyAsked: false,    // the key screen was part of this setup
   keySkipped: false,  // the owner pressed "I don't have my key"
   fromScan: false,    // the rows came from setup.scan (no usable backup)
+  scanLayout: null,   // setup.scan's layout: 'tree' (every folder at its tree place, nothing left in PC-Private) or 'old'
   rows: [],
   active: false,      // setup.finish restores instead of using Choose folders (a backup was found, or Restore was pressed)
   asking: false,      // the Start fresh / Set up from scratch confirmation is open
@@ -73,7 +73,7 @@ export function afterSignin(account) {
   rs.seq++;
   Object.assign(rs, {
     phase: 'discover', error: null, retry: null, canSkip: false, discover: null, encrypted: null,
-    keyAsked: false, keySkipped: false, fromScan: false, rows: [], active: false, asking: false, held: false, auto: false, previewLines: []
+    keyAsked: false, keySkipped: false, fromScan: false, scanLayout: null, rows: [], active: false, asking: false, held: false, auto: false, previewLines: []
   });
   oldBox.pairMode = false;
   oldBox.clear();
@@ -182,6 +182,7 @@ async function runScan() {
   const seq = ++rs.seq;
   rs.phase = 'scan';
   rs.canSkip = true;
+  rs.scanLayout = null;
   go('found');
   renderFound();
   let d;
@@ -194,6 +195,7 @@ async function runScan() {
   if (seq !== rs.seq) return;
   addPreview(d);
   rs.fromScan = true;
+  rs.scanLayout = d.layout === 'tree' ? 'tree' : 'old';
   buildRows(asList(d.pairs));
   if (!rs.rows.length) { toFolders(); return; }
   showList();
@@ -229,7 +231,8 @@ function placeOfPair(p) {
 
 /**
  * One row of the found list for an encrypted folder of private.usekey / setup.usekey's answer ({name, id, lastPath,
- * paused, entry, resolved}); null when it has no name. Shared with Settings (Enter recovery key).
+ * paused, entry, resolved, place}); null when it has no name. place: where setup.sizes sizes it (null: no size).
+ * Shared with Settings (Enter recovery key).
  */
 export function encRow(f) {
   if (!f || !f.name) return null;
@@ -242,7 +245,7 @@ export function encRow(f) {
     chosen: false,
     holds: false,
     paused: f.paused === true,
-    place: PRIVATE_REMOTE + ':' + String(f.name),
+    place: f.place ? String(f.place) : null,
     bytes: undefined,
     on: false
   };
@@ -647,6 +650,9 @@ export function restoreArg() {
   const encryptedPairs = rs.encrypted && !rs.keySkipped ? asList(rs.encrypted.pairs) : [];
   const arg = { pairs, privatePaths, encryptedPairs, globalFilters: (b && !rs.fromScan && typeof b.GlobalFilters === 'string') ? b.GlobalFilters : '', keySkipped: rs.keySkipped };
   if (b && !rs.fromScan && b.Config) arg.settings = b.Config;
+  // A scan restore on an account already in the tree layout is saved as a tree config (else Home would try to
+  // reorganise folders that are already in place).
+  else if (rs.fromScan && rs.scanLayout === 'tree') arg.settings = { Layout: 'tree' };
   if (b && !rs.fromScan) arg.saved = String(b.Saved || '');
   return arg;
 }

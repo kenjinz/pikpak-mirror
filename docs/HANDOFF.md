@@ -23,18 +23,28 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
 - **Pausing** a folder pauses everything below it.
 - **Long paths:** a synced folder whose PC path is longer than about 108 characters fails every run (rclone's
   listing file name passes 255 characters). Loud, no data loss.
-- **Still to do in the app (Part 4):** Settings > Encryption > **Show** (and setup without a backup) still list
-  encrypted folders directly in `PC-Private`, which is now empty of folders; `Convert.ps1` still says an encrypted
-  copy is "under PC-Private".
+- **Part 4a (done on branch `part4`):** Settings > Encryption > **Show**, download, delete and **Reconnect** find
+  encrypted folders at their tree places (`Find-RemoteEncryptedFolders`), including those in
+  `PC-Mirror/_unconnected`; setup without a backup lists the encrypted folders at tree places (not those in
+  `_unconnected`: Reconnect brings them back) and then any still directly in `PC-Private`; `Convert.ps1` names the
+  tree place of an encrypted copy; **Get back a deleted file** says encrypted files deleted on the PC are in
+  PikPak's trash. No decrypted folder name is written to a log.
+- **Accepted limits (4a):** an account whose `PC-Private` has lost the encrypted backup file is not asked for the
+  key in setup (discover counts `PC-Private` entries); plain folders set up inside an encrypted folder are not part
+  of a downloaded copy (crypt skips readable names); `Get-GuiFreePrivateName` still lists `PC-Private` (harmless:
+  names are labels; 4d). The setup layout check (below) cannot see an old-layout synced folder without a readable
+  `.pikpak-sync.json`; and on an account that was never reorganised, any directory left in `PC-Private` counts as
+  old encrypted folders (the safe direction: a warning, and **Set up anyway** still works).
 - **New installs start on the tree.** Setup without a restore writes `Layout = 'tree'` (`New-GuiSetupConfig`) and
   derives each folder's `Remote`. The sample config (copied by `Install.ps1`) has `Layout = 'tree'` and `Remote`
   values that are the places of its fixed `D:` example paths (`Remote` is still required: nothing derives it on
   load). A restore keeps the backup's own layout: a backup from an old install stays old, so its **Reorganise...**
   moves the data instead of uploading duplicates; a tree backup restores as tree (`New-GuiRestoreSetupConfig`
-  drops the new-install default). A restore from the ID-file scan (no backup) also stays old layout (safe: gated,
-  **Reorganise...** offered). Known limit: setup *without* a restore on an account that still holds old-layout
-  folders writes the tree layout, so those folders would upload again to their tree places (duplicates). Part 4:
-  warn in setup when `PC-Mirror` already holds old-layout folders (`Find-RemoteSyncedFolders`).
+  drops the new-install default). A restore from the ID-file scan (no backup) is written as tree when `setup.scan`
+  says `layout = 'tree'` (every found folder at its tree place and no folder in `PC-Private`), else it stays old
+  layout (safe: gated, **Reorganise...** offered). Setup *without* a restore warns before Choose folders goes on
+  when PikPak already holds old-layout folders (`setup.layoutCheck`, `Get-GuiOldLayoutInfo`): those would upload
+  again to their tree places (duplicates) unless the owner goes back and restores.
 
 ## What changed on the branch `feat/sync-focus` (not merged yet)
 

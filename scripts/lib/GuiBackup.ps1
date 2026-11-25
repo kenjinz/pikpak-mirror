@@ -68,12 +68,34 @@ function Get-GuiKeyArgs {
     @{ Password = $pw; Salt = $salt }
 }
 
+function Find-GuiEncryptedTreeFolders {
+    # Find-RemoteEncryptedFolders for the restore lists, with the config it needs (setup has none yet). Throws as it
+    # does; its messages never hold a decrypted name.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $names = Get-GuiKeyRemotes -Ctx $Ctx
+    $stateDir = $null
+    if ($null -ne $Ctx.Config -and -not [string]::IsNullOrWhiteSpace([string]$Ctx.Config.StateDir)) { $stateDir = [string]$Ctx.Config.StateDir }
+    $cfg = @{ Remote = $names.Base; MirrorRoot = (Get-GuiMirrorRootName -Ctx $Ctx); PrivateRemote = $names.Private; StateDir = $stateDir }
+    Find-RemoteEncryptedFolders -Config $cfg
+}
+
+function Get-GuiEncryptedTreePlace {
+    # The setup.sizes place of a found encrypted folder: '<Base>:<MirrorRoot>/<RawPath>' (the raw path holds only
+    # encrypted names).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$RawPath)
+    (Get-GuiKeyRemotes -Ctx $Ctx).Base + ':' + (Get-GuiMirrorRootName -Ctx $Ctx) + '/' + $RawPath
+}
+
 function Get-GuiEncryptedRestoreList {
     # The encrypted folders the key opens: @{ source = 'backup'|'idfiles'; folders = @(@{ name; id; lastPath; paused;
-    # entry; resolved }) } (resolved: where lastPath goes on this PC, as a Pair's Resolved). From the companion file in the encrypted remote when it is a valid backup that lists at least one
-    # folder (entry = the raw entry of the config); otherwise one row per folder in the remote with its ID file
-    # (entry = $null). pairs: from the backup, the synced folders that lie inside the encrypted folders (the readable
-    # backup leaves them out); none for the ID-file list.
+    # entry; resolved; place }) } (resolved: where lastPath goes on this PC, as a Pair's Resolved; place: where
+    # setup.sizes sizes it). From the companion file in the encrypted remote when it is a valid backup that lists at
+    # least one folder (entry = the raw entry of the config; place = the tree place of the found folder with the same
+    # Id, else '<Private>:<Name>'; the search is best effort here). Otherwise (entry = $null) one row per encrypted
+    # folder found at a tree place (never those in _unconnected: Settings > Show > Reconnect brings those back), then
+    # one row per folder still directly in the encrypted remote, each with its ID file. pairs: from the backup, the
+    # synced folders that lie inside the encrypted folders (the readable backup leaves them out); none for the
+    # ID-file list. No decrypted name reaches the log.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $names = Get-GuiKeyRemotes -Ctx $Ctx
     $remote = $names.Private + ':'
@@ -86,17 +108,52 @@ function Get-GuiEncryptedRestoreList {
                 if ($e -isnot [hashtable] -or [string]::IsNullOrWhiteSpace([string]$e['Name'])) { continue }
                 $id = $null; if (-not [string]::IsNullOrEmpty([string]$e['Id'])) { $id = [string]$e['Id'] }
                 $last = $null; if (-not [string]::IsNullOrEmpty([string]$e['Path'])) { $last = [string]$e['Path'] }
-                $rows.Add(@{ name = [string]$e['Name']; id = $id; lastPath = $last; paused = ($e['Paused'] -eq $true); entry = $e; resolved = (Get-GuiRestorePathInfo -Path $last) })
+                $rows.Add(@{ name = [string]$e['Name']; id = $id; lastPath = $last; paused = ($e['Paused'] -eq $true); entry = $e; resolved = (Get-GuiRestorePathInfo -Path $last)
+                        place = ($remote + [string]$e['Name']) })
             }
             # A companion file that lists no encrypted folder says nothing about what PikPak holds.
-            if ($rows.Count -gt 0) { return @{ source = 'backup'; folders = $rows.ToArray(); pairs = @(@($doc.Pairs) | Where-Object { $_ -is [hashtable] }) } }
+            if ($rows.Count -gt 0) {
+                # Where each folder is in the tree (by Id), for its size only: a failed search keeps the old places.
+                $byId = @{}
+                try {
+                    foreach ($f in @(Find-GuiEncryptedTreeFolders -Ctx $Ctx)) {
+                        if ($null -eq $f -or [string]::IsNullOrEmpty([string]$f.Id)) { continue }
+                        $k = ([string]$f.Id).ToLowerInvariant()
+                        if (-not $byId.ContainsKey($k)) { $byId[$k] = [string]$f.RawPath }
+                    }
+                }
+                catch { Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message) }
+                foreach ($row in $rows) {
+                    if ([string]::IsNullOrEmpty([string]$row.id)) { continue }
+                    $k = ([string]$row.id).ToLowerInvariant()
+                    if ($byId.ContainsKey($k)) { $row.place = Get-GuiEncryptedTreePlace -Ctx $Ctx -RawPath $byId[$k] }
+                }
+                return @{ source = 'backup'; folders = $rows.ToArray(); pairs = @(@($doc.Pairs) | Where-Object { $_ -is [hashtable] }) }
+            }
         }
     }
-    # No usable companion file: what PikPak itself holds. Get-GuiRemotePrivateNames needs a config for the remote
-    # name only, and setup has none yet.
+    # No usable companion file: what PikPak itself holds. First the encrypted folders at their tree places (those in
+    # _unconnected are left to Settings > Show > Reconnect: a restore does not move them).
+    $rows = New-Object System.Collections.Generic.List[object]
+    $found = $null
+    try { $found = @(Find-GuiEncryptedTreeFolders -Ctx $Ctx) }
+    catch {
+        Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message)
+        throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
+    }
+    foreach ($f in $found) {
+        if ($null -eq $f -or $f.Unconnected -eq $true) { continue }
+        $name = [string]$f.Label
+        if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$f.Leaf }
+        $id = $null; if (-not [string]::IsNullOrEmpty([string]$f.Id)) { $id = [string]$f.Id }
+        $last = $null; if (-not [string]::IsNullOrWhiteSpace([string]$f.LastPath)) { $last = [string]$f.LastPath }
+        $rows.Add(@{ name = $name; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last)
+                place = (Get-GuiEncryptedTreePlace -Ctx $Ctx -RawPath ([string]$f.RawPath)) })
+    }
+    # Then the folders still directly in PC-Private (an account not reorganised yet). Get-GuiRemotePrivateNames needs a
+    # config for the remote name only, and setup has none yet.
     $cfg = $Ctx.Config
     if ($null -eq $cfg) { $cfg = @{ PrivateRemote = $names.Private } }
-    $rows = New-Object System.Collections.Generic.List[object]
     foreach ($n in @(Get-GuiRemotePrivateNames -Ctx @{ Config = $cfg })) {
         $r = Invoke-GuiRclone -RcloneArgs @('cat', ($remote + $n + '/' + (Get-FolderMarkerName -Kind 'private')))
         $found = ConvertTo-RemoteMarkerResult -Result $r
@@ -109,7 +166,7 @@ function Get-GuiEncryptedRestoreList {
             $id = [string]$found.Marker.Id
             if (-not [string]::IsNullOrEmpty([string]$found.Marker.LastPath)) { $last = [string]$found.Marker.LastPath }
         }
-        $rows.Add(@{ name = $n; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last) })
+        $rows.Add(@{ name = $n; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last); place = ($remote + $n) })
     }
     @{ source = 'idfiles'; folders = $rows.ToArray(); pairs = @() }
 }
@@ -504,24 +561,34 @@ function Invoke-GuiActionSetupDiscover {
 }
 
 function Invoke-GuiActionSetupScan {
-    # The synced folders found from their ID files in PikPak, as Pairs ready for the restore screen:
-    # @{ pairs = @(@{ Name; Local (the last path); Remote; Id; Priority; Resolved }) }.
+    # The synced folders found from their ID files in PikPak, as Pairs ready for the restore screen, and the layout
+    # PikPak is in: @{ pairs = @(@{ Name; Local (the last path); Remote; Id; Priority; Resolved }); layout }. layout =
+    # 'tree' when every found folder is at its tree place and PC-Private holds no folder (the restore is then written
+    # as a tree config), else 'old'.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $names = Get-GuiKeyRemotes -Ctx $Ctx
     $root = Get-GuiMirrorRootName -Ctx $Ctx
     if (Test-GuiPreview $Ctx) {
-        return @{ pairs = @(); preview = @(("Would look for the ID files of your synced folders in {0} and read each one." -f (Join-RemotePath $names.Base @($root)))) }
+        return @{ pairs = @(); layout = 'old'; preview = @(("Would look for the ID files of your synced folders in {0} and read each one, and check whether {1} still holds folders." -f (Join-RemotePath $names.Base @($root)), ($names.Base + ':PC-Private'))) }
     }
+    $failed = "Your folders in PikPak couldn't be looked up. Check your internet connection and try again."
     try { $found = @(Find-RemoteSyncedFolders -Remote $names.Base -MirrorRoot $root -Config $Ctx.Config) }
     catch {
         Write-GuiLog $Ctx.Config ('Looking for synced folders in PikPak failed: ' + $_.Exception.Message)
-        throw (New-GuiException 'remote-failed' "Your folders in PikPak couldn't be looked up. Check your internet connection and try again.")
+        throw (New-GuiException 'remote-failed' $failed)
     }
+    try { $info = Get-GuiOldLayoutInfo -Ctx $Ctx -Found $found }
+    catch {
+        Write-GuiLog $Ctx.Config ('Looking for old-layout folders in PikPak failed: ' + $_.Exception.Message)
+        throw (New-GuiException 'remote-failed' $failed)
+    }
+    $layout = 'tree'
+    if ($info.Old) { $layout = 'old' }
     $pairs = New-Object System.Collections.Generic.List[object]
     foreach ($f in $found) {
         $pairs.Add(@{ Name = $f.Name; Local = $f.LastPath; Remote = $f.Remote; Id = $f.Id; Priority = 3; Resolved = (Get-GuiRestorePathInfo -Path $f.LastPath) })
     }
-    @{ pairs = $pairs.ToArray() }
+    @{ pairs = $pairs.ToArray(); layout = $layout }
 }
 
 function Get-GuiOldLayoutInfo {

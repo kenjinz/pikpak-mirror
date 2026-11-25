@@ -349,14 +349,16 @@ async function confirmLayout() {
     }
   }
   let body;
+  let title = 'PikPak holds folders from an older version';
   if (setup.layout === null) {
+    title = "PikPak couldn't be checked";
     body = "PikPak couldn't be checked for folders from an older version of PikPak Sync. If it holds any, the folders you choose upload again next to them. Set up anyway?";
   } else if (setup.layout.oldLayout) {
     body = 'PikPak already holds folders from an older version of PikPak Sync (' + oldFoldersText(setup.layout) + "). A new setup doesn't use them: the folders you choose upload again as new copies next to them and take up your PikPak space twice. To keep using them, go back to Sign in and restore your folders instead.";
   } else {
     return true;
   }
-  return setup.hooks.confirmBox({ title: 'PikPak holds folders from an older version', body: [h('p', { text: body })], ok: 'Set up anyway', cancel: 'Go back' });
+  return setup.hooks.confirmBox({ title, body: [h('p', { text: body })], ok: 'Set up anyway', cancel: 'Go back' });
 }
 
 async function foldersNext() {

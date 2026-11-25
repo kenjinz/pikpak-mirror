@@ -105,8 +105,12 @@ What the backup holds, and what it does not:
 - No backup in PikPak (for example, it was never uploaded)? The app finds your synced folders from the ID files in
   your PikPak folders and shows them as a list with ticks, as before. Untick what you don't want, use
   **Choose place...** for a folder whose drive is missing, and click **Restore**. Your settings are then the
-  defaults. Encrypted folders are not found this way: add each one again at its old path (see the fallback
-  below).
+  defaults. When every folder found is already where the folder tree puts it (and `PC-Private` holds no folder),
+  the restore keeps that layout; otherwise Home offers **Reorganise...** afterwards.
+  Encrypted folders are found the same way once you enter your recovery key: the app finds each one from its ID
+  file (`.pikpak-encrypted.json`) at its place in the tree and lists it with the others. Encrypted folders that the
+  reorganisation kept in `PC-Mirror/_unconnected` are not listed: after setup, bring each one back with
+  **Settings**, **Encryption**, **Show**, **Reconnect**.
 
 **If you skipped the recovery key.** When the folder list backup was found, a synced folder that holds an
 encrypted folder (for example `D:\Documents` with `D:\Documents\Private` inside) is restored **paused**, so it
