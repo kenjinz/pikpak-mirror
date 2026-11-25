@@ -50,6 +50,13 @@ at migration*). Carry-over: `docs/superpowers/notes/2026-11-22-mirror-tree-part1
 - Real-rclone tests isolate `RCLONE_CONFIG` in `$TestDrive` exactly like `tests/TreeIntegration.Tests.ps1`;
   no test may read the user's rclone config. The live migration is run only after the owner approves, from the app.
 
+## Amendments (owner approved 2026-11-25)
+
+A. Old encrypted holding `private:_holding` is purged with an explicit owner confirmation (Tasks 1, 3, 4, 5).
+B. Before migration: no PikPak reads from `folders.ensureIds`, and the gated run is not recorded as a success (Task 4).
+C. Part 2 carry-over: validate the ID-file kind; sturdier exclude sort in `Tree.ps1` (Task 1).
+D. The end-to-end test checks the first sync writes config Ids with `set:true` into `.pikpak-id` (Task 6).
+
 ## Review Focus
 
 1. **Interrupted migration** (app closed or PC off after some moves) — the next run continues; already-moved folders
@@ -86,7 +93,8 @@ at migration*). Carry-over: `docs/superpowers/notes/2026-11-22-mirror-tree-part1
 `@{ Moves = @(@{ StateKey; Name; Kind = 'pair'|'private'; From = '<raw place>'; To = '<raw place>';
    FromMeasure = '<place to measure the old copy>'; ToMeasure = '<place to measure the new copy>' });
    Rewrites = @(@{ Name; Old; New });
-   Unconnected = @(@{ RawName = '<encrypted dir name in PC-Private>'; Name = '<decrypted>' }) }`.
+   Unconnected = @(@{ RawName = '<encrypted dir name in PC-Private>'; Name = '<decrypted>' });
+   Holding = $null | @{ RawName = '<enc(_holding)>'; Newest = <DateTime of the newest file in private:_holding> } }`.
 - Pair: `From = <Remote>:<MirrorRoot>/<old Remote>`; `To` = the raw place of the folder under the tree layout
   (compute with a copy of the config that has `Layout = 'tree'` and derived Remotes, through the Part 1 place code;
   a pair has no encrypted segments unless it sits under an encrypted entry — then use `ConvertTo-RawPlace`).
@@ -99,7 +107,14 @@ at migration*). Carry-over: `docs/superpowers/notes/2026-11-22-mirror-tree-part1
   `migration-key-unreadable: ...` if it can't be read.
 - `Unconnected`: `rclone lsf --dirs-only <PrivateRemote>:` (decrypted names) minus configured Names minus
   `_holding`; `RawName` via `ConvertTo-EncryptedNames`.
+- `Holding` (amendment A, spec *Migration* step 3): when `private:_holding` exists, its raw name and the newest
+  file's modtime (`rclone lsjson -R --files-only private:_holding`); else `$null`.
 - Throws `migration-crypt-failed: <detail>` when encrypted names cannot be computed.
+- Amendment C (Part 2 carry-over), done first in this task with its own tests:
+  `ConvertFrom-DirectoryIdText` returns `Kind = $null` unless the body's kind is exactly `pair` or `private`
+  (callers already treat a `$null` kind as unknown); the region exclude sort in `Tree.ps1` (~line 378, `[Array]::Sort`
+  of `$keys`/`$arr`) sorts an index array by the keys with `[StringComparer]::OrdinalIgnoreCase` and rebuilds the
+  item list from it, so it no longer depends on the item array's element type (test: 0, 1 and 3 items, mixed case).
 
 - [ ] **Step 1: Write failing tests** (mock `Invoke-RcloneOutput` by argument shape; fake crypt `"<n> `t enc-<n>"`):
   live-like config (pair `Documents` at `C:\Users\Someone\OneDrive\Documents` Remote `C-Users/OneDrive/Documents`;
@@ -112,7 +127,9 @@ at migration*). Carry-over: `docs/superpowers/notes/2026-11-22-mirror-tree-part1
   only; a pair already at its derived place → no move, no rewrite.
 - [ ] **Step 2:** `-Filter Migration`; FAIL. **Step 3:** Implement; add `'Migration.ps1'` after `'Reconcile.ps1'`
   in `_load.ps1`. **Step 4:** PASS; full suite PASS.
-- [ ] **Step 5:** Commit `feat(migration): plan old places to tree places`.
+  Plus: `_holding` present → `Holding.RawName = 'enc-_holding'` and `Newest` = the newest modtime; absent → `$null`.
+- [ ] **Step 5:** Commit `feat(migration): plan old places to tree places` (amendment C may be its own commit
+  `fix(ids): validate ID-file kind; sturdier exclude sort`).
 
 ### Task 2: Size snapshot
 
@@ -156,6 +173,10 @@ Steps, in order (each failure returns `Ok = $false` with a plain message and cha
 7. Unconnected: `keep` → moveto `<Remote>:PC-Private/<RawName>` → `<Remote>:<MirrorRoot>/_unconnected/<RawName>`
    (verified the same way, measured through `private,remote='<Remote>:<MirrorRoot>/_unconnected':<Name>`);
    `delete` → `rclone purge <Remote>:PC-Private/<RawName>`.
+7b. Holding (amendment A): when `Plan.Holding` is set, `-Decisions['_holding']` must be `'delete'`; otherwise step 4
+   already returned `Ok = $false` with `Message = 'Confirm that the deleted encrypted files kept until <Newest,
+   yyyy-MM-dd> may be removed.'` (step 4 checks this together with the unconnected decisions). Then
+   `rclone purge <Remote>:PC-Private/<Holding.RawName>`.
 8. `Get-PlaceSize <Remote>:PC-Private` must be `Count = 0` (or `$null`); then `rclone purge <Remote>:PC-Private`.
    Count > 0 → stop: `'PC-Private still holds files; it was kept.'`.
 9. Config: load raw config, apply `Rewrites`, set `Layout = 'tree'`, `Save-MirrorConfig` (errors → stop with them).
@@ -169,7 +190,8 @@ Steps, in order (each failure returns `Ok = $false` with a plain message and cha
   present) → 2 moveto calls; target exists with source present → stops, no moveto, config unchanged; size mismatch →
   stops after that move, PC-Private kept, config unchanged; key check fails → nothing moved; lock held → refused;
   unconnected without decision → `Ok = $false` with plan; `keep` → moved to `_unconnected`; `delete` → purge of that
-  one folder only; `-Preview` → no rclone writes.
+  one folder only; `-Preview` → no rclone writes; holding present without `_holding = 'delete'` → `Ok = $false`,
+  nothing moved; with it → holding purged before the `PC-Private` count check.
 - [ ] **Step 2–4:** FAIL → implement → PASS (full suite).
 - [ ] **Step 5:** Commit `feat(migration): resumable, verified migration`.
 
@@ -186,6 +208,16 @@ Steps, in order (each failure returns `Ok = $false` with a plain message and cha
 - `migration.run` with args `{ decisions: { <rawName>: 'keep'|'delete' } }` → `Invoke-MirrorMigration`; returns
   `{ ok, message, done }`. `delete` decisions require `confirmDelete: true` in the args, else refused.
 - `sync.start` refused while a migration holds the lock (existing lock handling already covers this; add a test).
+- Preview also returns `holding: null | { newest: 'yyyy-MM-dd' }`; `migration.run` accepts `decisions._holding =
+  'delete'`, which also requires `confirmDelete: true`.
+- Amendment B (Part 1 carry-over), the app and run before migration:
+  - `folders.ensureIds` on a config without `Layout = 'tree'` makes no PikPak read (no `rclone cat` at a tree place
+    that does not exist yet): entries with a valid PC ID file use it, the rest stay `later`; no encrypted ID files
+    are written either. Test: old-layout config → zero rclone calls.
+  - The layout-gated run (Run.ps1, `layout-migration-needed`) must not count as a successful sync: it records no
+    last-success time and no `Result = 'ok'` (record `Result = 'migration-needed'`), so the stale-success warning
+    keeps working and Home does not show a fresh "synced". Check how `Result`/last-success are consumed
+    (Status.ps1, app.js) and keep every consumer working. Test: gated run leaves the last-success time unchanged.
 
 - [ ] **Step 1:** Tests: status flag true/false; preview shape and readable paths; run passes decisions; delete
   without `confirmDelete` refused; sync.start during a held lock refused.
@@ -201,7 +233,8 @@ Steps, in order (each failure returns `Ok = $false` with a plain message and cha
 button. The button opens a box that calls `migration.preview` and lists each move as `<name>: <from> → <to>`, then
 each unconnected folder with two choices (**Keep it** default / **Delete it**; choosing Delete shows "This deletes
 <name> from PikPak for good." and ticks `confirmDelete` only when the owner confirms), then **Reorganise now**
-(disabled while unanswered) → `migration.run`; shows the result message; on success the banner disappears and a
+(disabled while unanswered; when the preview has `holding`, a tick box "Deleted encrypted files kept until
+<newest> will be removed" must be ticked, and sends `_holding = 'delete'` + `confirmDelete`) → `migration.run`; shows the result message; on success the banner disappears and a
 sync starts (`sync.start`). Follow the existing dark compact style and box patterns in `app.js`.
 
 - [ ] **Step 1:** Implement; run `node --check gui/ui/app.js`.
@@ -222,7 +255,8 @@ nested under a plain parent; an unconnected encrypted folder `Old` in `PC-Privat
   place (encrypted ones readable through the new override remote with the same files), `_unconnected/<enc Old>`
   present, `PC-Private` gone, config `Layout = 'tree'` and derived Remote; then `Invoke-MirrorRun` once: no
   re-upload (cloud-only file still present; transferred bytes only ID/marker files), regions resynced,
-  `ResyncPending` cleared. Second test: interrupt after the first move (mock a failure on the second moveto), re-run,
+  `ResyncPending` cleared, and (amendment D) every set-up folder's `.pikpak-id` on the PC holds its config Id
+  (lower-cased) with `set:true`. Second test: interrupt after the first move (mock a failure on the second moveto), re-run,
   completes without moving the first again.
 - [ ] **Step 2:** Run `-Filter MigrationIntegration`; PASS (fix the engine, not the test). Full suite PASS.
 - [ ] **Step 3:** Commit `test(migration): end to end with real rclone`.
