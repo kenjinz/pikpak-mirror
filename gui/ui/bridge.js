@@ -20,7 +20,7 @@ let previewAll = false;
 const PUSH_AFTER = new Set([
   'config.save', 'folders.add', 'folders.remove', 'folders.convert', 'folders.pause', 'folders.resume',
   'folders.locate', 'folders.adopt', 'folders.newId', 'folders.ensureIds', 'private.add', 'private.remove',
-  'private.restore', 'schedule.set'
+  'private.restore', 'schedule.set', 'migration.run'
 ]);
 
 /** Fire and forget: a failed backup upload never fails the change that came before it. */

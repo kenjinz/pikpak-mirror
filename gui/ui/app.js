@@ -856,7 +856,7 @@ function buildMigrationBody(plan) {
         input.addEventListener('change', () => {
           if (!input.checked) return;
           mig.answers.set(i, value);
-          if (value === 'keep') mig.confirmed.delete(i);
+          if (value === 'keep') { mig.confirmed.delete(i); sure.checked = false; }
           updateMigrationControls();
         });
         mig.inputs.push(input);
