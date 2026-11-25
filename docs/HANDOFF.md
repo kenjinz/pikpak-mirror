@@ -31,7 +31,10 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   values that are the places of its fixed `D:` example paths (`Remote` is still required: nothing derives it on
   load). A restore keeps the backup's own layout: a backup from an old install stays old, so its **Reorganise...**
   moves the data instead of uploading duplicates; a tree backup restores as tree (`New-GuiRestoreSetupConfig`
-  drops the new-install default).
+  drops the new-install default). A restore from the ID-file scan (no backup) also stays old layout (safe: gated,
+  **Reorganise...** offered). Known limit: setup *without* a restore on an account that still holds old-layout
+  folders writes the tree layout, so those folders would upload again to their tree places (duplicates). Part 4:
+  warn in setup when `PC-Mirror` already holds old-layout folders (`Find-RemoteSyncedFolders`).
 
 ## What changed on the branch `feat/sync-focus` (not merged yet)
 
