@@ -218,8 +218,9 @@ manual way:
      `/` between folders. `D:\Ebooks` is `D/Ebooks`; `C:\Users\<you>\Pictures` is `C/Users/<you>/Pictures`. Any
      other value is refused.
    - `Priority`: 1 runs first, 5 last.
-   - The config must also have the line `Layout = 'tree'` (the app writes it when it reorganises PikPak, see
-     *Upgrading from an older version*). Without it nothing syncs.
+   - The config must also have the line `Layout = 'tree'`. A new install has it from the start; the app writes it
+     when it reorganises an older install's PikPak (see *Upgrading from an older version*). Without it nothing
+     syncs.
 2. If the new folder contains an encrypted folder, the encrypted folder is left out of the plain sync
    automatically as long as it is listed in `PrivatePaths`.
 3. The next sync uploads the new folder (within the limits).

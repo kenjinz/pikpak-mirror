@@ -2369,6 +2369,9 @@ function New-GuiSetupConfig {
         QuotaWarnPercent = 90; StaleRunDays = 3; LogKeepDays = 60; BwLimit = '18:00,2M:off 23:00,off'
         SyncTime = '20:00'; SyncIntervalMinutes = 60; SyncAtLogon = $true
         PrivatePaths = @(); Pairs = @()
+        # A new install starts on the folder-tree layout (a folder's PikPak place follows its path, so New-MirrorPair
+        # below derives each Remote). Only a restore of an old-layout backup drops this again (New-GuiRestoreSetupConfig).
+        Layout = 'tree'
     }
     $privTaken = @{ '_holding' = $true }
     foreach ($f in $Folders) {

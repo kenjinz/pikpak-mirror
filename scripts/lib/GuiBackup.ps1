@@ -591,6 +591,9 @@ function New-GuiRestoreSetupConfig {
         [string]$Holding
     )
     $defaults = New-GuiSetupConfig -Folders @() -Preset $Preset -DriveRoot $DriveRoot -Holding $Holding
+    # The layout is the backup's, never the new-install default: a backup without Layout is an old-layout install and
+    # stays one (its Reorganise moves the PikPak data); a tree backup carries its own Layout.
+    $defaults.Remove('Layout')
     # Where the restored encrypted folders are. One whose path cannot be resolved counts as not restored (fail closed).
     $privateKeys = @(Get-GuiPrivateKeys -Entries @($Restore.privatePaths))
     $layout = [string]$Restore.settings['Layout']

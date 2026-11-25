@@ -142,6 +142,21 @@ Describe 'Get-MirrorConfig' {
         Test-Path -LiteralPath $c.GlobalFiltersFile | Should -BeTrue
     }
 
+    It 'the sample config is on the tree layout and, with its paths expanded, every example pair is its own place' {
+        $real = Join-Path $PSScriptRoot '..\config\mirror.config.sample.psd1'
+        $c = Get-MirrorConfig -Path $real
+        $c.Layout | Should -BeExactly 'tree'
+        @($c.Pairs).Count | Should -BeGreaterThan 0
+        @(Test-MirrorConfig -Config $c) | Should -BeNullOrEmpty
+        # the commented examples too: uncomment them and the config must still validate
+        $text = [IO.File]::ReadAllText($real) -replace '(?m)^(\s*)# (@\{ Name = )', '$1$2'
+        $all = Join-Path $TestDrive 'sample-all.psd1'
+        [IO.File]::WriteAllText($all, $text)
+        $c2 = Get-MirrorConfig -Path $all
+        @($c2.Pairs).Count | Should -BeGreaterThan @($c.Pairs).Count
+        @(Test-MirrorConfig -Config $c2) | Should -BeNullOrEmpty
+    }
+
     It 'J3: the sample config keeps a 20 GB margin under the ~250 GB app limit' {
         $c = Get-MirrorConfig -Path (Join-Path $PSScriptRoot '..\config\mirror.config.sample.psd1')
         $c.MonthlyBudgetGB | Should -BeLessOrEqual 230

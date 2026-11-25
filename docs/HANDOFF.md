@@ -25,8 +25,13 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   listing file name passes 255 characters). Loud, no data loss.
 - **Still to do in the app (Part 4):** Settings > Encryption > **Show** (and setup without a backup) still list
   encrypted folders directly in `PC-Private`, which is now empty of folders; `Convert.ps1` still says an encrypted
-  copy is "under PC-Private"; the shipped sample config has no `Layout = 'tree'` and old-style `Remote` values, so
-  a fresh install starts at **Reorganise...**.
+  copy is "under PC-Private".
+- **New installs start on the tree.** Setup without a restore writes `Layout = 'tree'` (`New-GuiSetupConfig`) and
+  derives each folder's `Remote`. The sample config (copied by `Install.ps1`) has `Layout = 'tree'` and `Remote`
+  values that are the places of its fixed `D:` example paths (`Remote` is still required: nothing derives it on
+  load). A restore keeps the backup's own layout: a backup from an old install stays old, so its **Reorganise...**
+  moves the data instead of uploading duplicates; a tree backup restores as tree (`New-GuiRestoreSetupConfig`
+  drops the new-install default).
 
 ## What changed on the branch `feat/sync-focus` (not merged yet)
 

@@ -3,6 +3,9 @@
 # The app (or scripts\Install.ps1) copies this file to config\mirror.config.psd1 the first time and then
 # manages that copy. config\mirror.config.psd1 is yours alone: it is listed in .gitignore and never committed.
 @{
+    # The folder-tree layout: every folder's place in PikPak follows its path on the PC. Keep this line.
+    Layout            = 'tree'
+
     # rclone remotes and remote roots
     Remote            = 'pikpak'
     PrivateRemote     = 'private'
@@ -41,9 +44,13 @@
     )
 
     # Synced folders. Name must be unique across pairs. Priority 1 runs first, 5 last.
+    # Remote is required and must be the folder's place under PC-Mirror: the drive letter, then the folders of
+    # Local, joined with '/' (D:\Music is D/Music; C:\Users\you\Pictures is C/Users/you/Pictures). Anything else is
+    # refused. That is why the examples use fixed D: paths: a %USERPROFILE% path would need your user name in
+    # Remote. The app derives this value for you when you add a folder there.
     Pairs             = @(
-        @{ Name = 'Documents'; Local = '%USERPROFILE%\Documents'; Remote = 'C-Users/Documents'; Priority = 3 }
-        # @{ Name = 'Pictures'; Local = '%USERPROFILE%\Pictures'; Remote = 'C-Users/Pictures'; Priority = 1 }
-        # @{ Name = 'Music';    Local = 'D:\Music';                Remote = 'D/Music';            Priority = 2 }
+        @{ Name = 'Documents'; Local = 'D:\Documents'; Remote = 'D/Documents'; Priority = 3 }
+        # @{ Name = 'Pictures'; Local = 'D:\Pictures'; Remote = 'D/Pictures'; Priority = 1 }
+        # @{ Name = 'Music';    Local = 'D:\Music';    Remote = 'D/Music';    Priority = 2 }
     )
 }

@@ -1054,6 +1054,29 @@ Describe 'Invoke-GuiRequest' {
             @($cfg.Pairs)[0].Local | Should -Be $pics
             (Get-RawMirrorConfig -Path $cfgPath).StateDir | Should -Be '%LOCALAPPDATA%\PikPakMirror'
         }
+        It 'setup.finish without a restore writes Layout tree and derives every pair Remote from its path' {
+            $root = Join-Path $TestDrive 'fresh-tree'
+            $pics = Join-Path $root 'Pics'
+            $docs = Join-Path $env:USERPROFILE 'Documents'
+            New-Item -ItemType Directory -Path $pics, (Join-Path $root 'config') -Force | Out-Null
+            $cfgPath = Join-Path $root 'config\mirror.config.psd1'
+            Mock Get-GuiBestDrive { $root + '\' }
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('{"total":6442450944,"used":0}') } -ParameterFilter { $RcloneArgs[0] -eq 'about' }
+            Mock Register-MirrorTasks { throw 'registry says no' }
+            $req = New-Req 'setup.finish' @{ folders = @(@{ path = $pics; private = $false }, @{ path = $docs; private = $false }); holding = (Join-Path $root 'h') }
+            $null = Invoke-Req $req $cfgPath
+            $raw = Get-RawMirrorConfig -Path $cfgPath
+            $raw.Layout | Should -BeExactly 'tree'
+            @($raw.Pairs).Count | Should -Be 2
+            foreach ($p in @($raw.Pairs)) { $p.Remote | Should -BeExactly (Get-PlainPlace -Path $p.Local) }
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $cfgPath)) | Should -BeNullOrEmpty
+            (Get-MirrorStatus -Config (Get-MirrorConfig -Path $cfgPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
+        }
+        It 'New-GuiSetupConfig starts on the tree layout' {
+            $cfg = New-GuiSetupConfig -Folders @([pscustomobject]@{ Path = 'D:\Music'; Private = $false }) -Preset (Get-BudgetPreset -TotalBytes ([long]6GB)) -DriveRoot 'D:\'
+            $cfg['Layout'] | Should -BeExactly 'tree'
+            @($cfg['Pairs'])[0].Remote | Should -BeExactly 'D/Music'
+        }
         It 'setup.finish refuses an existing config without resume, with a plain message about trying again' {
             $s = New-TestSetup
             $r = Invoke-Req (New-Req 'setup.finish' @{ folders = @(@{ path = $s.Pics; private = $false }) }) $s.Path
@@ -3800,6 +3823,31 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             # a synced folder placed elsewhere on the restore screen (its backup Remote is the old place)
             (@($raw.Pairs) | Where-Object { $_.Name -eq 'Docs' }).Remote | Should -BeExactly (Get-PlainPlace -Path $c.Docs)
             @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $c.ConfigPath)) | Should -BeNullOrEmpty
+        }
+
+        It 'finish with a restore from an old-layout backup stays on the old layout (its Reorganise moves the data)' {
+            $c = New-RestoreCase -WithKey
+            $c.Restore.settings.ContainsKey('Layout') | Should -BeFalse
+            $script:Remotes = @('pikpak:', 'private:')
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            $raw.ContainsKey('Layout') | Should -BeFalse
+            (@($raw.Pairs) | Where-Object { $_.Name -eq 'Docs' }).Remote | Should -BeExactly 'OLD/Docs-place'
+            (Get-MirrorStatus -Config (Get-MirrorConfig -Path $c.ConfigPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeTrue
+        }
+
+        It 'finish with a restore from a tree-layout backup restores as tree' {
+            $c = New-RestoreCase -WithKey
+            $c.Restore.settings['Layout'] = 'tree'
+            $script:Remotes = @('pikpak:', 'private:')
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            $raw.Layout | Should -BeExactly 'tree'
+            foreach ($p in @($raw.Pairs)) { $p.Remote | Should -BeExactly (Get-PlainPlace -Path $p.Local) }
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $c.ConfigPath)) | Should -BeNullOrEmpty
+            (Get-MirrorStatus -Config (Get-MirrorConfig -Path $c.ConfigPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
         }
 
         It 'ConvertTo-GuiRestoredEncryptedPairs rewrites a moved pair''s Remote only in the tree layout' {
