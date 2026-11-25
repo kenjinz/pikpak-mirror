@@ -51,7 +51,10 @@ Describe 'Get-MirrorState' {
         [IO.File]::WriteAllText((Join-Path $dir 'state.json'), '{"Month":"2026-10","TransferredBytes":5,"Pairs":{}}')
         $s = Get-MirrorState -StateDir $dir
         $s.Migration | Should -BeNullOrEmpty
-        $s.Migration = @{ Done = [string[]]@('private:Normal', 'Documents'); Measured = @{ 'private:PrivateMock' = @{ Count = [long]3; Bytes = [long]5000000000 } } }
+        $s.Migration = @{ Done = [string[]]@('private:Normal', 'Documents'); Measured = @{
+                'private:PrivateMock' = @{ Count = [long]3; Bytes = [long]5000000000 }
+                'unconnected:enc-Old' = @{ Count = [long]1; Bytes = [long]5; Name = 'Old'; To = 'pikpak:PC-Mirror/_unconnected/enc-Old'; ToMeasure = "private,remote='pikpak:PC-Mirror/_unconnected':Old" }
+            } }
         Save-MirrorState -StateDir $dir -State $s
         $r = Get-MirrorState -StateDir $dir
         $r.Migration | Should -BeOfType [hashtable]
@@ -59,6 +62,11 @@ Describe 'Get-MirrorState' {
         $r.Migration.Measured['private:PrivateMock'].Count | Should -Be 3
         $r.Migration.Measured['private:PrivateMock'].Bytes | Should -Be 5000000000
         $r.Migration.Measured['private:PrivateMock'].Bytes | Should -BeOfType [long]
+        $r.Migration.Measured['private:PrivateMock'].ContainsKey('To') | Should -BeFalse
+        $u = $r.Migration.Measured['unconnected:enc-Old']
+        $u.Name | Should -BeExactly 'Old'
+        $u.To | Should -BeExactly 'pikpak:PC-Mirror/_unconnected/enc-Old'
+        $u.ToMeasure | Should -BeExactly "private,remote='pikpak:PC-Mirror/_unconnected':Old"
         $r.Migration = @{ Done = [string[]]@(); Measured = @{} }
         Save-MirrorState -StateDir $dir -State $r
         $e = Get-MirrorState -StateDir $dir

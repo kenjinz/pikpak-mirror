@@ -302,45 +302,64 @@ function Invoke-MigrationMoveTo {
     'Moving {0} from {1} to {2} failed (rclone exit code {3}). Nothing else was changed; see {4}.' -f $Name, $From, $To, $r.ExitCode, $LogFile
 }
 
+function Get-MigrationMismatchMessage {
+    param([string]$Name, $Before, $After, [string]$LogFile)
+    '{0} was moved but its size does not match (before: {1}; after: {2}). Nothing else was changed; see {3}.' -f $Name, (Format-MigrationSize $Before), (Format-MigrationSize $After), $LogFile
+}
+
+function Get-MigrationInterruptedMessage {
+    # Both places are there after a move that was started (its size was saved): never the "remove or rename" advice,
+    # one of them may be the only copy of some files.
+    param([string]$Name, [string]$From, [string]$To, [string]$LogFile)
+    'An earlier move of {0} was interrupted; both {1} and {2} hold files. Nothing was changed; see {3}.' -f $Name, $From, $To, $LogFile
+}
+
 function Invoke-MigrationVerifiedMove {
-    # One verified move (step 6 of Invoke-MirrorMigration). Returns $null when the folder is at -To (moved now, or by an
-    # earlier run), else the stop message. Never moves onto a place that exists. The old place is measured (through
-    # -FromMeasure) and that size is saved in -Migration.Measured[-Key] (through -SaveState) before the move, so a re-run
-    # that finds the source gone and the target there verifies the target against it instead of trusting it.
+    # One verified move (step 6/7 of Invoke-MirrorMigration). Returns $null when the folder is at -To (moved now, or by
+    # an earlier run), or when there is nothing to move (both places missing and the folder was never synced:
+    # -NotSeeded), else the stop message. Never moves onto a place that exists. The old place is measured (through
+    # -FromMeasure) and that size, with Name/To/ToMeasure, is saved in -Migration.Measured[-Key] (through -SaveState)
+    # before the move, so a re-run that finds the source gone and the target there verifies the target against it
+    # instead of trusting it.
     param(
         [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To,
         [Parameter(Mandatory)][string]$FromMeasure, [Parameter(Mandatory)][string]$ToMeasure,
-        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile
+        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile,
+        [switch]$NotSeeded
     )
     $measured = $Migration.Measured
-    $mismatch = {
-        param($b, $a)
-        '{0} was moved but its size does not match (before: {1}; after: {2}). Nothing else was changed; see {3}.' -f $Name, (Format-MigrationSize $b), (Format-MigrationSize $a), $LogFile
-    }
     $src = Test-MigrationPlace -Place $From -LogFile $LogFile
     $dst = Test-MigrationPlace -Place $To -LogFile $LogFile
     if ($src -and $dst) {
+        if ($measured.ContainsKey($Key)) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $To -LogFile $LogFile) }
         return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $To)
     }
     if (-not $src) {
-        if (-not $dst) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+        if (-not $dst) {
+            if ($NotSeeded) {
+                # Never synced (R7): nothing to move; the first sync uploads it at its new place.
+                Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: never synced and not in PikPak, nothing to move' -f $Name)
+                return $null
+            }
+            return ('{0} is missing in PikPak ({1}).' -f $Name, $From)
+        }
         # Moved by an earlier run that stopped before recording it.
         if ($measured.ContainsKey($Key)) {
             $after = Get-PlaceSize -Place $ToMeasure -LogFile $LogFile
-            if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (& $mismatch $measured[$Key] $after) }
+            if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (Get-MigrationMismatchMessage -Name $Name -Before $measured[$Key] -After $after -LogFile $LogFile) }
         }
         Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: already at {1}' -f $Name, $To)
         return $null
     }
     $before = Get-PlaceSize -Place $FromMeasure -LogFile $LogFile
     if ($null -eq $before) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
-    $measured[$Key] = $before
+    $measured[$Key] = @{ Count = [long]$before.Count; Bytes = [long]$before.Bytes; Name = $Name; To = $To; ToMeasure = $ToMeasure }
     & $SaveState
     $failed = Invoke-MigrationMoveTo -Name $Name -From $From -To $To -LogFile $LogFile
     if ($null -ne $failed) { return $failed }
     $after = Get-PlaceSize -Place $ToMeasure -LogFile $LogFile
-    if (-not (Test-MigrationSizeEqual $before $after)) { return (& $mismatch $before $after) }
+    if (-not (Test-MigrationSizeEqual $before $after)) { return (Get-MigrationMismatchMessage -Name $Name -Before $before -After $after -LogFile $LogFile) }
     $null
 }
 
@@ -348,65 +367,86 @@ function Invoke-MigrationCaseMove {
     # A plain folder whose old and new places differ only in capital letters. PikPak may treat both spellings as one
     # folder, so "source present / target present" cannot be told apart: the folder goes to a temporary name next to
     # the new place first (<To>.pikpak-move-<8 hex of the StateKey>, the same name on every run), then to the new
-    # place, each step verified against the size measured before the first. A re-run that finds the temporary name
-    # continues from it. A folder that is (still) at the new place under a separate spelling is never merged into:
-    # the move stops there with the folder kept at the temporary name. Returns $null or the stop message.
+    # place, each step verified against the size measured before the first (a re-run that finds the temporary name
+    # verifies it before continuing from it). A folder that is (still) at the new place under a separate spelling is
+    # never merged into: the move stops there with the folder kept at the temporary name. Returns $null or the stop
+    # message.
     param(
         [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Key,
         [Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To,
-        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile
+        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile,
+        [switch]$NotSeeded
     )
     $measured = $Migration.Measured
     $temp = $To + '.pikpak-move-' + (Get-TextHash -Lines @($Key.ToLowerInvariant())).Substring(0, 8)
-    $mismatch = {
-        param($b, $a)
-        '{0} was moved but its size does not match (before: {1}; after: {2}). Nothing else was changed; see {3}.' -f $Name, (Format-MigrationSize $b), (Format-MigrationSize $a), $LogFile
-    }
+    $before = $null
     if (Test-MigrationPlace -Place $temp -LogFile $LogFile) {
         if (Test-MigrationPlace -Place $From -LogFile $LogFile) {
+            if ($measured.ContainsKey($Key)) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $temp -LogFile $LogFile) }
             return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $temp)
+        }
+        # Resumed at the temporary name: it must hold what the old place held.
+        $mid = Get-PlaceSize -Place $temp -LogFile $LogFile
+        if ($measured.ContainsKey($Key)) {
+            $before = $measured[$Key]
+            if (-not (Test-MigrationSizeEqual $before $mid)) { return (Get-MigrationMismatchMessage -Name $Name -Before $before -After $mid -LogFile $LogFile) }
+        }
+        else {
+            $before = $mid
+            $measured[$Key] = @{ Count = [long]$mid.Count; Bytes = [long]$mid.Bytes; Name = $Name; To = $To; ToMeasure = $To }
+            & $SaveState
         }
     }
     else {
         if (-not (Test-MigrationPlace -Place $From -LogFile $LogFile)) {
-            if (-not (Test-MigrationPlace -Place $To -LogFile $LogFile)) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+            if (-not (Test-MigrationPlace -Place $To -LogFile $LogFile)) {
+                if ($NotSeeded) {
+                    Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: never synced and not in PikPak, nothing to move' -f $Name)
+                    return $null
+                }
+                return ('{0} is missing in PikPak ({1}).' -f $Name, $From)
+            }
             if ($measured.ContainsKey($Key)) {
                 $after = Get-PlaceSize -Place $To -LogFile $LogFile
-                if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (& $mismatch $measured[$Key] $after) }
+                if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (Get-MigrationMismatchMessage -Name $Name -Before $measured[$Key] -After $after -LogFile $LogFile) }
             }
             return $null
         }
         $before = Get-PlaceSize -Place $From -LogFile $LogFile
         if ($null -eq $before) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
-        $measured[$Key] = $before
+        $measured[$Key] = @{ Count = [long]$before.Count; Bytes = [long]$before.Bytes; Name = $Name; To = $To; ToMeasure = $To }
         & $SaveState
         $failed = Invoke-MigrationMoveTo -Name $Name -From $From -To $temp -LogFile $LogFile
         if ($null -ne $failed) { return $failed }
         $mid = Get-PlaceSize -Place $temp -LogFile $LogFile
-        if (-not (Test-MigrationSizeEqual $before $mid)) { return (& $mismatch $before $mid) }
+        if (-not (Test-MigrationSizeEqual $before $mid)) { return (Get-MigrationMismatchMessage -Name $Name -Before $before -After $mid -LogFile $LogFile) }
     }
-    # The folder is at the temporary name now.
+    # The folder is at the temporary name now, verified.
     if (Test-MigrationPlace -Place $To -LogFile $LogFile) {
         return ('PikPak already has a folder at {0}; nothing was replaced. {1} is kept at {2} for now. Remove or rename the folder at {0} in PikPak, then try again.' -f $To, $Name, $temp)
-    }
-    $before = $null
-    if ($measured.ContainsKey($Key)) { $before = $measured[$Key] }
-    else {
-        $before = Get-PlaceSize -Place $temp -LogFile $LogFile
-        $measured[$Key] = $before
-        & $SaveState
     }
     $failed = Invoke-MigrationMoveTo -Name $Name -From $temp -To $To -LogFile $LogFile
     if ($null -ne $failed) { return $failed }
     $after = Get-PlaceSize -Place $To -LogFile $LogFile
-    if (-not (Test-MigrationSizeEqual $before $after)) { return (& $mismatch $before $after) }
+    if (-not (Test-MigrationSizeEqual $before $after)) { return (Get-MigrationMismatchMessage -Name $Name -Before $before -After $after -LogFile $LogFile) }
     $null
 }
 
+function Test-MigrationPathOverlap {
+    # $true when two raw places are the same or one is inside the other, per path segment and ignoring case.
+    param([string]$A, [string]$B)
+    $a = $A.TrimEnd('/').ToLowerInvariant()
+    $b = $B.TrimEnd('/').ToLowerInvariant()
+    ($a -eq $b) -or $a.StartsWith($b + '/') -or $b.StartsWith($a + '/')
+}
+
 function Find-MigrationNesting {
-    # The first pair of moves whose old places sit one inside the other (or are the same), compared per path segment
-    # and ignoring case (PikPak may): @{ Outer; Inner } (move items), else $null. Moving the outer one would carry
-    # the inner one's files along and leave it "missing".
+    # The first two moves that cannot be done one at a time, or $null:
+    #  - @{ Kind = 'old'; Outer; Inner }: their old places sit one inside the other (or are the same); moving the outer
+    #    one would carry the inner one's files along and leave it "missing";
+    #  - @{ Kind = 'new'; Mover; Other }: Mover's new place is Other's old place, inside it or above it; moving one
+    #    would carry the other's files along (or land on live data).
+    # Places are compared per path segment, ignoring case (PikPak may). Each move: @{ Name; From; To }.
     param([AllowNull()][object[]]$Moves)
     $list = @(@($Moves) | Where-Object { $null -ne $_ })
     for ($i = 0; $i -lt $list.Count; $i++) {
@@ -415,7 +455,13 @@ function Find-MigrationNesting {
             $o = ([string]$list[$i].From).TrimEnd('/').ToLowerInvariant()
             $n = ([string]$list[$j].From).TrimEnd('/').ToLowerInvariant()
             if ($n -eq $o -and $j -lt $i) { continue }   # the same place: reported once
-            if ($n -eq $o -or $n.StartsWith($o + '/')) { return @{ Outer = $list[$i]; Inner = $list[$j] } }
+            if ($n -eq $o -or $n.StartsWith($o + '/')) { return @{ Kind = 'old'; Outer = $list[$i]; Inner = $list[$j] } }
+        }
+    }
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        for ($j = 0; $j -lt $list.Count; $j++) {
+            if ($i -eq $j) { continue }
+            if (Test-MigrationPathOverlap ([string]$list[$i].To) ([string]$list[$j].From)) { return @{ Kind = 'new'; Mover = $list[$i]; Other = $list[$j] } }
         }
     }
     $null
@@ -441,12 +487,17 @@ function Invoke-MirrorMigration {
     #  3. Key check (R2/R5), when the config has PrivatePaths or the plain PC-Private exists: the crypt remote must be
     #     set up and `lsf --dirs-only <PrivateRemote>:` must succeed and list as many folders as the plain listing
     #     (a wrong key hides the names it cannot decrypt instead of failing).
-    #  4. The plan (Get-MigrationPlan); every unconnected folder needs 'keep' or 'delete' in -Decisions (by RawName),
-    #     an old encrypted holding needs -Decisions['_holding'] = 'delete'; old places nested in each other stop here.
-    #  5. -Preview: the plan, nothing else.
+    #     A crypt remote whose base is the top of a remote is refused (that root could otherwise be purged).
+    #  4. The plan (Get-MigrationPlan). Moves that cannot be done one at a time stop here (Find-MigrationNesting over
+    #     the moves and the unconnected folders' moves to _unconnected: old places nested, or a new place on, in or
+    #     above another move's old place).
+    #  5. -Preview (R6): the plan, nothing else. Then every unconnected folder needs 'keep' or 'delete' in -Decisions
+    #     (by RawName), an old encrypted holding needs -Decisions['_holding'] = 'delete'.
     #  6. Each move not in State.Migration.Done: verified (Invoke-MigrationVerifiedMove; a pair whose places differ only
-    #     in case: Invoke-MigrationCaseMove), then recorded in Done and saved.
-    #  7. Unconnected: 'keep' -> <MirrorRoot>/_unconnected/<RawName> (verified); 'delete' -> purge. 7b: holding purged.
+    #     in case: Invoke-MigrationCaseMove), then recorded in Done and saved. A folder never synced (no state entry or
+    #     not Seeded) that is at neither place has nothing to move and counts as done (R7).
+    #  7. Unconnected: 'keep' -> <MirrorRoot>/_unconnected/<RawName> (verified; an interrupted keep, no longer listed in
+    #     PC-Private, is verified from its saved size, R8); 'delete' -> purge. 7b: holding purged.
     #  8. PC-Private must hold 0 files, then it is purged.
     #  9. (R3) State: every moved or rewritten folder gets ResyncPending and its new Get-FolderIdentity (no "mapping
     #     changed" toast), saved with State.Migration still there; then the config (Rewrites, Layout 'tree') through
@@ -507,6 +558,11 @@ function Invoke-MirrorMigration {
         $base = $null
         try { $base = Get-MigrationCryptBase -PrivateRemote $privRemote -LogFile $LogFile }
         catch { & $note $_.Exception.Message; return (& $out $false $keyMessage) }
+        if ($null -ne $base -and [string]::IsNullOrWhiteSpace(([string]$base.Path).Trim('/'))) {
+            $msg = "Your encrypted remote '{0}' sits at the top of {1}: instead of in a folder, so it cannot be moved or removed safely. Nothing was moved." -f $privRemote, $base.Remote
+            & $note $msg
+            return (& $out $false $msg)
+        }
         $basePath = 'PC-Private'
         if ($null -ne $base) { $basePath = [string]$base.Path }
         $plainBase = Join-RemotePath $remote @($basePath)
@@ -536,9 +592,27 @@ function Invoke-MirrorMigration {
             if (-not $keyOk) { return (& $out $false $keyMessage) }
         }
 
-        # 4. Plan and decisions.
+        # 4. Plan, and moves that cannot be done one at a time (each unconnected folder counted as kept: it may be).
         try { $plan = Get-MigrationPlan -Config $cfg -LogFile $LogFile }
         catch { & $note $_.Exception.Message; return (& $out $false (ConvertTo-MigrationMessage -Message $_.Exception.Message -LogFile $LogFile)) }
+        $unconnectedBase = Join-RemotePath $remote @($mirror, '_unconnected')
+        $allMoves = @(@($plan.Moves) + @(foreach ($u in @($plan.Unconnected)) {
+                    @{ Name = [string]$u.Name; From = (Join-RemotePath $remote @($basePath, [string]$u.RawName)); To = (Join-RemoteChild -Base $unconnectedBase -Parts @([string]$u.RawName)) }
+                }))
+        $nest = Find-MigrationNesting -Moves $allMoves
+        if ($null -ne $nest) {
+            if ($nest.Kind -eq 'old') {
+                $msg = '{0} is stored inside {1} in PikPak ({2} is inside {3}), so they cannot be moved one at a time. Nothing was moved.' -f $nest.Inner.Name, $nest.Outer.Name, $nest.Inner.From, $nest.Outer.From
+            }
+            else {
+                $msg = 'The new place of {0} ({1}) overlaps the old place of {2} ({3}) in PikPak, so they cannot be moved one at a time. Nothing was moved.' -f $nest.Mover.Name, $nest.Mover.To, $nest.Other.Name, $nest.Other.From
+            }
+            & $note $msg
+            return (& $out $false $msg)
+        }
+
+        # 5. Preview (R6: before the decisions, so the app can ask them); then the decisions.
+        if ($Preview) { return (& $out $true ('{0} folder(s) to move.' -f @($plan.Moves).Count)) }
         foreach ($u in @($plan.Unconnected)) {
             $d = & $decision ([string]$u.RawName)
             if ($d -cne 'keep' -and $d -cne 'delete') {
@@ -549,15 +623,6 @@ function Invoke-MirrorMigration {
             $day = ([datetime]$plan.Holding.Newest).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
             return (& $out $false ('Confirm that the deleted encrypted files kept until {0} may be removed.' -f $day))
         }
-        $nest = Find-MigrationNesting -Moves @($plan.Moves)
-        if ($null -ne $nest) {
-            $msg = '{0} is stored inside {1} in PikPak ({2} is inside {3}), so they cannot be moved one at a time. Nothing was moved.' -f $nest.Inner.Name, $nest.Outer.Name, $nest.Inner.From, $nest.Outer.From
-            & $note $msg
-            return (& $out $false $msg)
-        }
-
-        # 5. Preview.
-        if ($Preview) { return (& $out $true ('{0} folder(s) to move.' -f @($plan.Moves).Count)) }
 
         # The folders' new identities, worked out before anything moves (a failure here changes nothing).
         $marks = New-Object System.Collections.Generic.List[string]
@@ -594,12 +659,14 @@ function Invoke-MirrorMigration {
             $key = [string]$m.StateKey
             if ($done -contains $key) { continue }
             $from = [string]$m.From; $to = [string]$m.To
+            $ps = $state.Pairs[$key]
+            $notSeeded = ($null -eq $ps) -or (-not [bool]$ps['Seeded'])
             if ($m.Kind -eq 'pair' -and $from -ieq $to) {
-                $stop = Invoke-MigrationCaseMove -Name ([string]$m.Name) -Key $key -From $from -To $to -Migration $mig -SaveState $saveState -LogFile $LogFile
+                $stop = Invoke-MigrationCaseMove -Name ([string]$m.Name) -Key $key -From $from -To $to -Migration $mig -SaveState $saveState -LogFile $LogFile -NotSeeded:$notSeeded
             }
             else {
                 $stop = Invoke-MigrationVerifiedMove -Name ([string]$m.Name) -Key $key -From $from -To $to `
-                    -FromMeasure ([string]$m.FromMeasure) -ToMeasure ([string]$m.ToMeasure) -Migration $mig -SaveState $saveState -LogFile $LogFile
+                    -FromMeasure ([string]$m.FromMeasure) -ToMeasure ([string]$m.ToMeasure) -Migration $mig -SaveState $saveState -LogFile $LogFile -NotSeeded:$notSeeded
             }
             if ($null -ne $stop) { & $note $stop; return (& $out $false $stop) }
             $done.Add($key)
@@ -608,8 +675,36 @@ function Invoke-MirrorMigration {
             & $note ('{0}: done ({1})' -f $m.Name, $to)
         }
 
-        # 7. Unconnected encrypted folders.
-        $unconnectedBase = Join-RemotePath $remote @($mirror, '_unconnected')
+        # 7. Unconnected encrypted folders. First (R8) a 'keep' move started by an earlier run: the folder is no longer
+        # listed in PC-Private, so it is verified at its new place against the size saved before its move.
+        $listed = @(@($plan.Unconnected) | ForEach-Object { 'unconnected:' + [string]$_.RawName })
+        foreach ($k in @($mig.Measured.Keys)) {
+            if (-not ([string]$k).StartsWith('unconnected:') -or $listed -contains [string]$k) { continue }
+            $saved = $mig.Measured[$k]
+            $name = [string]$saved['Name']
+            if ([string]::IsNullOrEmpty($name)) { $name = ([string]$k).Substring(12) }
+            $to = [string]$saved['To']
+            $toMeasure = [string]$saved['ToMeasure']
+            if ([string]::IsNullOrEmpty($to) -or [string]::IsNullOrEmpty($toMeasure)) {
+                $stop = 'An earlier move of {0} was interrupted and where it went is not known. Nothing was changed; see {1}.' -f $name, $LogFile
+                & $note $stop
+                return (& $out $false $stop)
+            }
+            if (-not (Test-MigrationPlace -Place $to -LogFile $LogFile)) {
+                $stop = '{0} is missing in PikPak ({1}).' -f $name, $to
+                & $note $stop
+                return (& $out $false $stop)
+            }
+            $after = Get-PlaceSize -Place $toMeasure -LogFile $LogFile
+            if (-not (Test-MigrationSizeEqual $saved $after)) {
+                $stop = Get-MigrationMismatchMessage -Name $name -Before $saved -After $after -LogFile $LogFile
+                & $note $stop
+                return (& $out $false $stop)
+            }
+            $mig.Measured.Remove($k)
+            & $saveState
+            & $note ('{0}: already at {1}' -f $name, $to)
+        }
         foreach ($u in @($plan.Unconnected)) {
             $raw = [string]$u.RawName
             $from = Join-RemotePath $remote @($basePath, $raw)

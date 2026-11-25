@@ -455,6 +455,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
         $script:Cloud['pikpak:PC-Mirror/H/NewFolder/New folder/Pictures'] = @{ Count = 0; Bytes = 0 }
         $script:CaseInsensitive = $false
         $script:ShowExit = 0
+        $script:ShowBase = 'pikpak:PC-Private'
         $script:Hidden = @()
         $script:PrivListExit = $null
         $script:LoseOn = $null
@@ -472,7 +473,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
             switch ($p[0]) {
                 'config' {
                     if ($script:ShowExit -ne 0) { return (& $code $script:ShowExit) }
-                    return (& $ok @('[private]', 'type = crypt', 'remote = pikpak:PC-Private', 'password = *** ENCRYPTED ***'))
+                    return (& $ok @('[private]', 'type = crypt', ('remote = ' + $script:ShowBase), 'password = *** ENCRYPTED ***'))
                 }
                 'cryptdecode' {
                     $i = [Array]::IndexOf($p, '--')
@@ -620,7 +621,10 @@ Describe 'Migration: Invoke-MirrorMigration' {
         @($r.Done).Count | Should -Be 0
     }
 
-    It 'a source and a target both missing stops with the folder named' {
+    It 'a synced folder (Seeded) whose source and target are both missing stops with the folder named' {
+        $st = New-MirrorState
+        $st.Pairs['private:Normal'] = @{ Seeded = $true }
+        Save-MirrorState -StateDir $script:StateDir -State $st
         $script:Cloud.Remove('pikpak:PC-Private/enc-Normal')
         $script:Cloud['pikpak:PC-Private/enc-Other'] = @{ Count = 0; Bytes = 0 }   # keeps the key check's counts equal
         $r = Invoke-Mig -Decisions @{ 'enc-Other' = 'keep' }
@@ -957,5 +961,163 @@ Describe 'Migration: Invoke-MirrorMigration' {
         $r.Ok | Should -BeFalse
         $r.Message | Should -BeExactly 'The encrypted folder names could not be worked out, so nothing was moved: rclone cryptdecode exited with code 1'
         @(Get-Calls 'moveto').Count | Should -Be 0
+    }
+
+    It 'fix 1: a new place inside another move''s old place stops before any move, naming both folders' {
+        Write-MigConfig @{
+            PrivatePaths = @()
+            Pairs = @(
+                @{ Name = 'Docs'; Local = 'C:\Docs'; Remote = 'Docs'; Priority = 1 },
+                @{ Name = 'Backup'; Local = 'E:\Backup'; Remote = 'C'; Priority = 2 }
+            )
+        }
+        $script:OriginalConfigText = [IO.File]::ReadAllText($script:CfgPath)
+        $script:Cloud.Clear()
+        $script:Cloud['pikpak:PC-Mirror/Docs'] = @{ Count = 1; Bytes = 1 }
+        $script:Cloud['pikpak:PC-Mirror/C'] = @{ Count = 2; Bytes = 2 }
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly 'The new place of Docs (pikpak:PC-Mirror/C/Docs) overlaps the old place of Backup (pikpak:PC-Mirror/C) in PikPak, so they cannot be moved one at a time. Nothing was moved.'
+        $script:Calls | ForEach-Object { (Get-PlainArgs $_)[0] } | Should -Not -Contain 'moveto'
+        [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
+        Test-Path -LiteralPath (Join-Path $script:StateDir 'state.json') | Should -BeFalse
+        # The preview refuses too (the check comes before it).
+        (Invoke-Mig -Preview).Ok | Should -BeFalse
+    }
+
+    It 'fix 1: a new place above another move''s old place (or equal to it, ignoring case) stops too' {
+        Write-MigConfig @{
+            PrivatePaths = @()
+            Pairs = @(
+                @{ Name = 'Docs'; Local = 'C:\Docs'; Remote = 'Old/Docs'; Priority = 1 },
+                @{ Name = 'Sub'; Local = 'E:\Sub'; Remote = 'c/docs/Sub'; Priority = 2 }
+            )
+        }
+        $script:Cloud.Clear()
+        $script:Cloud['pikpak:PC-Mirror/Old/Docs'] = @{ Count = 1; Bytes = 1 }
+        $script:Cloud['pikpak:PC-Mirror/c/docs/Sub'] = @{ Count = 1; Bytes = 1 }
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly 'The new place of Docs (pikpak:PC-Mirror/C/Docs) overlaps the old place of Sub (pikpak:PC-Mirror/c/docs/Sub) in PikPak, so they cannot be moved one at a time. Nothing was moved.'
+        @(Get-Calls 'moveto').Count | Should -Be 0
+    }
+
+    It 'fix 1: an unconnected folder''s move to _unconnected is checked as well' {
+        Write-MigConfig @{ Pairs = @(@{ Name = 'Odd'; Local = 'C:\Odd'; Remote = '_unconnected'; Priority = 1 }) }
+        $script:Cloud['pikpak:PC-Mirror/_unconnected'] = @{ Count = 1; Bytes = 1 }
+        $script:Cloud['pikpak:PC-Private/enc-Old'] = @{ Count = 1; Bytes = 5 }
+        $r = Invoke-Mig -Decisions @{ 'enc-Old' = 'keep' }
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly 'The new place of Old (pikpak:PC-Mirror/_unconnected/enc-Old) overlaps the old place of Odd (pikpak:PC-Mirror/_unconnected) in PikPak, so they cannot be moved one at a time. Nothing was moved.'
+        @(Get-Calls 'moveto').Count | Should -Be 0
+    }
+
+    It 'fix 2 (R6): -Preview returns Ok and the plan before the decisions are checked' {
+        $script:Cloud['pikpak:PC-Private/enc-Old'] = @{ Count = 1; Bytes = 5 }
+        $script:Cloud['pikpak:PC-Private/enc-_holding/2026-11-20'] = @{ Count = 1; Bytes = 10 }
+        $script:HoldJson = '[{"Path":"2026-11-20/x.txt","ModTime":"2026-11-20T12:00:00Z"}]'
+        $r = Invoke-Mig -Preview
+        $r.Ok | Should -BeTrue
+        $r.Message | Should -BeExactly '3 folder(s) to move.'
+        $r.Plan.Unconnected[0].Name | Should -BeExactly 'Old'
+        $r.Plan.Holding | Should -Not -BeNullOrEmpty
+        foreach ($s in @($script:Calls | ForEach-Object { (Get-PlainArgs $_)[0] } | Sort-Object -Unique)) { $s | Should -BeIn @('config', 'lsf', 'lsjson', 'cryptdecode') }
+        Test-Path -LiteralPath (Join-Path $script:StateDir 'state.json') | Should -BeFalse
+    }
+
+    It 'fix 2 (R6): -Preview still refuses on a failed key check' {
+        $script:Hidden = @('enc-Normal')
+        $r = Invoke-Mig -Preview
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly $script:KeyMessage
+    }
+
+    It 'fix 3 (R7): a folder never synced that is at neither place has nothing to move and counts as done' {
+        $st = New-MirrorState
+        $st.Pairs['private:Normal'] = @{ Seeded = $false }
+        Save-MirrorState -StateDir $script:StateDir -State $st
+        $script:Cloud.Remove('pikpak:PC-Private/enc-Normal')
+        $script:Cloud.Remove('pikpak:PC-Mirror/C-Users/OneDrive/Documents'); $script:Cloud.Remove('pikpak:PC-Mirror/C-Users/OneDrive/Documents/Sub')
+        $r = Invoke-Mig
+        $r.Ok | Should -BeTrue -Because $r.Message
+        @($r.Done | Sort-Object) -join ',' | Should -BeExactly 'Documents,private:Normal,private:PrivateMock'
+        @(Get-Calls 'moveto').Count | Should -Be 1
+        $state = Get-MirrorState -StateDir $script:StateDir
+        $state.Pairs['private:Normal'].ResyncPending | Should -BeTrue
+        $state.Pairs['Documents'].ResyncPending | Should -BeTrue
+        (Get-RawMirrorConfig -Path $script:CfgPath).Layout | Should -BeExactly 'tree'
+    }
+
+    It 'fix 4 (R8): a keep move saves its size and where it went before moving' {
+        $script:Cloud['pikpak:PC-Private/enc-Old'] = @{ Count = 1; Bytes = 5 }
+        $script:LoseOn = 'pikpak:PC-Mirror/_unconnected/enc-Old'
+        $r = Invoke-Mig -Decisions @{ 'enc-Old' = 'keep' }
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeLike 'Old was moved but its size does not match*'
+        $saved = (Get-MirrorState -StateDir $script:StateDir).Migration.Measured['unconnected:enc-Old']
+        $saved.Count | Should -Be 1
+        $saved.Bytes | Should -Be 5
+        $saved.Name | Should -BeExactly 'Old'
+        $saved.To | Should -BeExactly 'pikpak:PC-Mirror/_unconnected/enc-Old'
+        $saved.ToMeasure | Should -BeExactly "private,remote='pikpak:PC-Mirror/_unconnected':Old"
+    }
+
+    It 'fix 4 (R8): an interrupted keep (no longer listed in PC-Private) is verified on resume: whole -> done, short -> stop' {
+        $st = New-MirrorState
+        $st.Migration = @{ Done = [string[]]@(); Measured = @{ 'unconnected:enc-Old' = @{ Count = [long]1; Bytes = [long]5; Name = 'Old'; To = 'pikpak:PC-Mirror/_unconnected/enc-Old'; ToMeasure = "private,remote='pikpak:PC-Mirror/_unconnected':Old" } } }
+        Save-MirrorState -StateDir $script:StateDir -State $st
+        $script:Cloud['pikpak:PC-Mirror/_unconnected/enc-Old'] = @{ Count = 0; Bytes = 0 }
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('Old was moved but its size does not match (before: 1 files, 5 bytes; after: 0 files, 0 bytes). Nothing else was changed; see {0}.' -f $script:Log)
+        @(Get-Calls 'purge').Count | Should -Be 0
+        [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
+
+        $script:Cloud['pikpak:PC-Mirror/_unconnected/enc-Old'] = @{ Count = 1; Bytes = 5 }
+        $script:Calls.Clear()
+        $r2 = Invoke-Mig
+        $r2.Ok | Should -BeTrue -Because $r2.Message
+        @(Get-Calls 'size' | Where-Object { $_[1] -ceq "private,remote='pikpak:PC-Mirror/_unconnected':Old" }).Count | Should -Be 1
+        (Get-MirrorState -StateDir $script:StateDir).Migration | Should -BeNullOrEmpty
+    }
+
+    It 'fix 5: an interrupted move with both places holding files gets its own message (no remove-or-rename advice)' {
+        $st = New-MirrorState
+        $st.Migration = @{ Done = [string[]]@(); Measured = @{ 'private:Normal' = @{ Count = [long]4; Bytes = [long]400 } } }
+        Save-MirrorState -StateDir $script:StateDir -State $st
+        $script:Cloud['pikpak:PC-Mirror/H/NewFolder/New folder/Pictures/enc-Normal'] = @{ Count = 2; Bytes = 200 }
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('An earlier move of Normal was interrupted; both pikpak:PC-Private/enc-Normal and pikpak:PC-Mirror/H/NewFolder/New folder/Pictures/enc-Normal hold files. Nothing was changed; see {0}.' -f $script:Log)
+        @(Get-Calls 'moveto').Count | Should -Be 0
+    }
+
+    It 'fix 6: a case-only move resumed at the temporary name stops when the temp does not match the saved size' {
+        Write-MigConfig @{ PrivatePaths = @(); Pairs = @(@{ Name = 'Docs'; Local = 'C:\Users\K\Docs'; Remote = 'c/users/k/docs'; Priority = 1 }) }
+        $temp = 'pikpak:PC-Mirror/C/Users/K/Docs.pikpak-move-' + (Get-TextHash -Lines @('docs')).Substring(0, 8)
+        $script:Cloud.Clear()
+        $script:Cloud[$temp] = @{ Count = 1; Bytes = 10 }
+        $script:CaseInsensitive = $true
+        $st = New-MirrorState
+        $st.Migration = @{ Done = [string[]]@(); Measured = @{ 'Docs' = @{ Count = [long]2; Bytes = [long]20 } } }
+        Save-MirrorState -StateDir $script:StateDir -State $st
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('Docs was moved but its size does not match (before: 2 files, 20 bytes; after: 1 files, 10 bytes). Nothing else was changed; see {0}.' -f $script:Log)
+        @(Get-Calls 'moveto').Count | Should -Be 0
+        $script:Cloud[$temp].Count | Should -Be 1
+    }
+
+    It 'fix 7: a crypt remote based at the top of the remote is refused before anything is moved or purged' {
+        foreach ($b in @('pikpak:', 'pikpak:/', 'pikpak: ')) {
+            $script:ShowBase = $b
+            $script:Calls.Clear()
+            $r = Invoke-Mig
+            $r.Ok | Should -BeFalse -Because $b
+            $r.Message | Should -BeExactly "Your encrypted remote 'private' sits at the top of pikpak: instead of in a folder, so it cannot be moved or removed safely. Nothing was moved."
+            @(Get-Calls 'moveto').Count | Should -Be 0
+            @(Get-Calls 'purge').Count | Should -Be 0
+            @(Get-Calls 'size').Count | Should -Be 0
+        }
     }
 }

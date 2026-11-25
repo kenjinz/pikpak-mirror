@@ -15,8 +15,8 @@
 # EncryptedMarkerName: the encrypted (crypt standard) name of .pikpak-encrypted.json, kept from the last run that could
 # get it, so a run without a working cryptdecode still leaves stale encrypted copies out (Set-RegionEncryptedMarker).
 # Migration: $null, or the progress of the one-time move to the mirror tree layout (Invoke-MirrorMigration):
-# @{ Done = <StateKeys of the moves done>; Measured = @{ <move key> = @{ Count; Bytes } (the old place measured just
-# before its move, so a re-run can verify a move that was interrupted) } }.
+# @{ Done = <StateKeys of the moves done>; Measured = @{ <move key> = @{ Count; Bytes; Name; To; ToMeasure } (the old
+# place measured just before its move, and where it went, so a re-run can verify a move that was interrupted) } }.
 
 function New-MirrorState {
     [pscustomobject]@{
@@ -97,7 +97,12 @@ function Get-MirrorState {
         if ($mprops -contains 'Measured' -and $null -ne $m.Measured) {
             foreach ($p in $m.Measured.PSObject.Properties) {
                 if ($null -eq $p.Value) { continue }
-                $measured[$p.Name] = @{ Count = [long]$p.Value.PSObject.Properties['Count'].Value; Bytes = [long]$p.Value.PSObject.Properties['Bytes'].Value }
+                $entry = @{ Count = [long]$p.Value.PSObject.Properties['Count'].Value; Bytes = [long]$p.Value.PSObject.Properties['Bytes'].Value }
+                foreach ($f in @('Name', 'To', 'ToMeasure')) {
+                    $v = $p.Value.PSObject.Properties[$f]
+                    if ($null -ne $v -and $null -ne $v.Value) { $entry[$f] = [string]$v.Value }
+                }
+                $measured[$p.Name] = $entry
             }
         }
         $state.Migration = @{ Done = $done; Measured = $measured }
