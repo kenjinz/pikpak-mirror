@@ -2591,6 +2591,15 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'moveto' }
             Get-TestEntryAt $s $target | Should -BeNullOrEmpty
         }
+        It 'a failed save after the move with no error code still says the folder was already moved, and stays internal' {
+            Mock Save-GuiConfig { throw 'disk exploded' } -ParameterFilter { -not $Ctx.Preview }
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'internal'
+            $r.error.message | Should -BeExactly ('Something went wrong in PikPak Sync. Details are in the log. The folder was already moved in PikPak to PC-Mirror/' + $newRaw + '; Reconnect again to finish.')
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'moveto' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
         It 'names the entry after the folder when its marker gives no label, and gives it a new ID when it has none' {
             $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected))
             $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
@@ -3552,7 +3561,8 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             $r = Invoke-Req (New-Req 'private.usekey' @{ recoveryKey = (New-RecoveryKey) }) $s.Path
             $r.ok | Should -BeTrue
             $r.data.source | Should -Be 'idfiles'
-            @($r.data.folders.name) | Should -Be @('OldOne')
+            # Settings throws the list away: with no backup nothing of PikPak is listed or read (not even PC-Private)
+            @($r.data.folders).Count | Should -Be 0
             Should -Invoke Find-RemoteEncryptedFolders -Times 0 -Exactly
             Should -Invoke New-MirrorPrivateRemote -Times 1 -Exactly
         }
@@ -4653,6 +4663,20 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             @($res.pairs).Count | Should -Be 1
             $res.pairs[0].Id | Should -Be $script:Gid9
             $res.pairs[0].Local | Should -Be 'D:\P\E\Inner'
+        }
+
+        It 'with -NoTreeSearch and no backup lists nothing of PikPak and does not fail (Settings key entry)' {
+            Mock Invoke-GuiRclone {
+                if ($RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq 'private:.pikpak-sync-encrypted.json') { return (New-RcloneResult -ExitCode 3) }
+                throw ('unexpected rclone call: ' + ($RcloneArgs -join ' '))
+            }
+            Mock Find-GuiEncryptedTreeFolders { throw 'the tree must not be searched' }
+            Mock Get-GuiRemotePrivateNames { throw 'PC-Private must not be listed' }
+            $res = Get-GuiEncryptedRestoreList -Ctx @{ Config = $null } -NoTreeSearch
+            @($res.folders).Count | Should -Be 0
+            Should -Invoke Get-GuiRemotePrivateNames -Times 0 -Exactly
+            Should -Invoke Find-GuiEncryptedTreeFolders -Times 0 -Exactly
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -or ($RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -ne 'private:.pikpak-sync-encrypted.json') }
         }
     }
 }

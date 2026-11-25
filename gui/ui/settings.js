@@ -628,7 +628,7 @@ function deleteRemote(f, btn) {
     const size = f.bytes === null || f.bytes === undefined ? 'size not known' : fmtSize(f.bytes);
     const ok = await settings.hooks.confirmBox({
       title: 'Delete from PikPak?',
-      body: [h('p', { text: "Delete '" + f.name + "' (" + size + ") from PikPak? It goes to PikPak's trash. Your recovery key can't bring it back after the trash is emptied." })],
+      body: [h('p', { text: "Delete '" + f.name + "' (" + size + ') in ' + f.place + " from PikPak? It goes to PikPak's trash. Your recovery key can't bring it back after the trash is emptied." })],
       ok: 'Delete from PikPak', danger: true
     });
     if (!ok) return;

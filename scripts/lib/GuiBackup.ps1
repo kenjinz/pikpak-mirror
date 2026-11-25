@@ -97,8 +97,8 @@ function Get-GuiEncryptedRestoreList {
     # synced folders that lie inside the encrypted folders (the readable backup leaves them out); none for the
     # ID-file list. A PC-Private folder whose Id a tree row already has (an interrupted reorganisation) is left out.
     # -NoTreeSearch (Settings, where the key is already kept and the ID-file list is not used): no tree search, so
-    # backup rows keep '<Private>:<Name>' and the ID-file list has only the PC-Private rows. No decrypted name reaches
-    # the log.
+    # backup rows keep '<Private>:<Name>' and the ID-file list is skipped altogether (no tree search, no PC-Private
+    # listing, no ID-file reads: with no usable backup the result has no folders). No decrypted name reaches the log.
     param([Parameter(Mandatory)][hashtable]$Ctx, [switch]$NoTreeSearch)
     $names = Get-GuiKeyRemotes -Ctx $Ctx
     $remote = $names.Private + ':'
@@ -160,9 +160,12 @@ function Get-GuiEncryptedRestoreList {
     }
     # Then the folders still directly in PC-Private (an account not reorganised yet). Get-GuiRemotePrivateNames needs a
     # config for the remote name only, and setup has none yet.
+    # -NoTreeSearch skips this too: Settings throws the list away, and a failed listing must not fail an accepted key.
     $cfg = $Ctx.Config
     if ($null -eq $cfg) { $cfg = @{ PrivateRemote = $names.Private } }
-    foreach ($n in @(Get-GuiRemotePrivateNames -Ctx @{ Config = $cfg })) {
+    $privateNames = @()
+    if (-not $NoTreeSearch) { $privateNames = @(Get-GuiRemotePrivateNames -Ctx @{ Config = $cfg }) }
+    foreach ($n in $privateNames) {
         $r = Invoke-GuiRclone -RcloneArgs @('cat', ($remote + $n + '/' + (Get-FolderMarkerName -Kind 'private')))
         $marker = ConvertTo-RemoteMarkerResult -Result $r
         if ($marker.Failed) {

@@ -2363,8 +2363,15 @@ function Invoke-GuiActionPrivateReconnect {
     try { $out = Invoke-GuiActionFoldersAdd -Ctx $addCtx }
     catch {
         $code = Get-GuiErrorCode $_.Exception
-        if (-not $moved -or $null -eq $code) { throw }
+        if (-not $moved) { throw }
         # The move is done and stays done: a second Reconnect to the same PC folder finds it in place, no move.
+        if ($null -eq $code) {
+            # An unexpected error: logged like Invoke-GuiRequest does, and still told that the folder was moved.
+            $where = ''
+            if ($_.InvocationInfo) { $where = ' at ' + $_.InvocationInfo.PositionMessage.Replace("`r", ' ').Replace("`n", ' ') }
+            Write-GuiLog $cfg ('Reconnect: the folder was moved to {0} in PikPak, but the entry was not saved: {1}{2}' -f $to, $_.Exception.Message, $where)
+            throw (New-GuiException 'internal' ('Something went wrong in PikPak Sync. Details are in the log. The folder was already moved in PikPak to {0}; Reconnect again to finish.' -f $newShown))
+        }
         Write-GuiLog $cfg ('Reconnect: the folder was moved to {0} in PikPak, but the entry was not saved ({1}).' -f $to, $code)
         throw (New-GuiException $code ('{0} The folder was already moved in PikPak to {1}; Reconnect again to finish.' -f (Get-GuiErrorMessage $_.Exception), $newShown))
     }

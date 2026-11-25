@@ -546,7 +546,8 @@ function Test-OldLayoutPlace {
     if (@($Remote.Split('/'))[0] -cnotmatch '^[A-Za-z]\z') { return $true }
     if ([string]::IsNullOrWhiteSpace($LastPath)) { return $false }
     try { $place = Get-PlainPlace -Path $LastPath } catch { return $true }
-    return ($place -cne $Remote)
+    # PikPak may spell a drive or a folder in another case than the PC path gives: the same place.
+    return (-not [string]::Equals($place, $Remote, [StringComparison]::OrdinalIgnoreCase))
 }
 
 # ===== Finding encrypted folders at their tree places ===============================================

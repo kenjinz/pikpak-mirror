@@ -727,6 +727,12 @@ Describe 'Backup: Test-OldLayoutPlace' {
         Test-OldLayoutPlace -Remote 'D/Parent/enc-x/B'                                          | Should -BeFalse
         Test-OldLayoutPlace -Remote 'D/Music' -LastPath '\\server\share\Music'                  | Should -BeTrue
     }
+    It 'Test-OldLayoutPlace ignores case in the drive and in the other segments (PikPak may spell them differently)' {
+        Test-OldLayoutPlace -Remote 'd/Music' -LastPath 'D:\Music'                  | Should -BeFalse
+        Test-OldLayoutPlace -Remote 'D/music' -LastPath 'D:\Music'                  | Should -BeFalse
+        Test-OldLayoutPlace -Remote 'd/Parent/music' -LastPath 'D:\PARENT\Music'    | Should -BeFalse
+        Test-OldLayoutPlace -Remote 'd/Music' -LastPath 'D:\Other\Music'            | Should -BeTrue
+    }
 }
 
 Describe 'Backup: Find-RemoteEncryptedFolders' {
