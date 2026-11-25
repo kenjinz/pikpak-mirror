@@ -659,8 +659,9 @@ Describe 'Invoke-GuiRequest' {
             $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Photos; to = 'plain' } -Preview) $s2.Path
             $r.ok | Should -BeTrue
             $r.data.oldRemote | Should -Be ("private,remote='pikpak:PC-Mirror/" + (Get-PlainPlace -Path $s2.Root) + "':Photos")
-            $r.data.oldCopyPlace | Should -Match 'under PC-Private, with a scrambled name'
+            $r.data.oldCopyPlace | Should -BeExactly ('in PikPak under PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s2.Root) + ', with a scrambled name (only PikPak Sync can read it)')
             $r.data.oldCopyPlace | Should -Not -Match 'private:'
+            $r.data.oldCopyPlace | Should -Not -Match 'PC-Private'
             (Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Docs; to = 'plain' }) $s2.Path).error.code | Should -Be 'refused'
         }
         It 'folders.convertReview reports an old copy that cannot be deleted safely, with the reason' {
@@ -849,48 +850,56 @@ Describe 'Invoke-GuiRequest' {
             @($r.data)[1].Source | Should -Be 'pc'
             @($r.data)[1].RelPath | Should -Be 'Sub\old.txt'
         }
-        It 'holding.list asks the encrypted remote only when there are encrypted folders' {
+        It 'holding.list never reads private:_holding; without encrypted folders it adds no note' {
             $s = New-TestSetup
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' }
             $r = Invoke-Req (New-Req 'holding.list') $s.Path
             $r.ok | Should -BeTrue
-            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { ($RcloneArgs -join ' ') -like '*private:_holding*' }
+            $r.warning | Should -BeNullOrEmpty
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { ($RcloneArgs -join ' ') -like '*_holding*' }
             Should -Invoke Invoke-GuiRclone -Times 1 -ParameterFilter { ($RcloneArgs -join ' ') -like '*pikpak:PC-Holding*' }
         }
-        It 'holding.list lists encrypted folder files from both sides' {
+        It 'holding.list never reads private:_holding and, with encrypted folders, adds the trash note' {
             $s = New-TestSetup -Private
             $f = Join-Path $s.Holding '2026-11-14\_private\Photos\a.jpg'
             New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null
             [IO.File]::WriteAllText($f, 'x')
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('[]') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' -and ($RcloneArgs -join ' ') -like '*pikpak:PC-Holding*' }
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('[{"Path":"2026-11-15/Photos/b.jpg","Name":"b.jpg","Size":5,"IsDir":false}]') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' -and ($RcloneArgs -join ' ') -like '*private:_holding*' }
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('[{"Path":"2026-11-15/Docs/c.txt","Name":"c.txt","Size":5,"IsDir":false}]') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' }
             $r = Invoke-Req (New-Req 'holding.list') $s.Path
             $r.ok | Should -BeTrue
+            $r.warning | Should -BeExactly "Files deleted on this PC from an encrypted folder aren't listed here: they are in PikPak's trash, under scrambled names. Restore them from the trash in the PikPak app; the next sync brings them back to this PC."
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { ($RcloneArgs -join ' ') -like '*_holding*' }
+            Should -Invoke Invoke-GuiRclone -Times 1 -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' }
+            # the encrypted files kept on this PC and the plain files in PikPak are still listed
             @($r.data).Count | Should -Be 2
-            @($r.data | Where-Object { $_.Source -eq 'private' })[0].Private | Should -BeTrue
             @($r.data | Where-Object { $_.Source -eq 'pc' })[0].Private | Should -BeTrue
             @($r.data | Where-Object { $_.Source -eq 'pc' })[0].Pair | Should -Be 'Photos'
+            @($r.data | Where-Object { $_.Source -eq 'cloud' }).Count | Should -Be 1
+            @($r.data | Where-Object { $_.Source -eq 'private' }).Count | Should -Be 0
         }
-        It 'holding.list still returns the other sources when the encrypted remote cannot be listed' {
+        It 'a failed PikPak listing keeps its warning and the trash note follows it' {
             $s = New-TestSetup -Private
-            $f = Join-Path $s.Holding '2026-10-20\Docs\old.txt'
-            New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null
-            [IO.File]::WriteAllText($f, 'x')
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('[{"Path":"2026-10-22/Docs/c.txt","Name":"c.txt","Size":5,"IsDir":false}]') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' -and ($RcloneArgs -join ' ') -like '*pikpak:PC-Holding*' }
-            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('boom') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' -and ($RcloneArgs -join ' ') -like '*private:_holding*' }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('boom') } -ParameterFilter { $RcloneArgs[0] -eq 'lsjson' }
             $r = Invoke-Req (New-Req 'holding.list') $s.Path
             $r.ok | Should -BeTrue
-            @($r.data).Count | Should -Be 2
-            $r.warning | Should -Match 'ncrypted'
+            $r.warning | Should -BeExactly ("Couldn't list the deleted files in PikPak; only the ones on this PC are shown. Files deleted on this PC from an encrypted folder aren't listed here: they are in PikPak's trash, under scrambled names. Restore them from the trash in the PikPak app; the next sync brings them back to this PC.")
         }
-        It 'holding.restore downloads from private:_holding in preview' {
+        It 'without rclone the warning is the missing-rclone one and the trash note follows it' {
+            $s = New-TestSetup -Private
+            Mock Test-RcloneInstalled { $false }
+            $r = Invoke-Req (New-Req 'holding.list') $s.Path
+            $r.ok | Should -BeTrue
+            $r.warning | Should -Match "^rclone isn't installed, so deleted files in PikPak can't be listed\. Files deleted on this PC from an encrypted folder"
+        }
+        It 'holding.restore refuses source private' {
             $s = New-TestSetup -Private
             $item = @{ Source = 'private'; Date = '2026-11-14'; Pair = 'Photos'; RelPath = 'b.jpg'; Name = 'b.jpg'; Size = 5; Private = $true }
             $r = Invoke-Req (New-Req 'holding.restore' @{ item = $item } -Preview) $s.Path
-            $r.ok | Should -BeTrue
-            $line = (@($r.data.preview) -join ' ')
-            $line | Should -Match ([regex]::Escape('private:_holding/2026-11-14/Photos/b.jpg'))
-            $line | Should -Match ([regex]::Escape((Join-Path $s.Photos 'b.jpg')))
+            $r.error.code | Should -Be 'bad-request'
+            $r.error.message | Should -BeExactly "That file can't be restored."
+            $r = Invoke-Req (New-Req 'holding.restore' @{ item = $item }) $s.Path
+            $r.error.code | Should -Be 'bad-request'
+            Should -Invoke Invoke-GuiRclone -Times 0
         }
         It 'holding.restore of a pc entry for an encrypted folder lands inside that folder' {
             $s = New-TestSetup -Private
@@ -902,16 +911,11 @@ Describe 'Invoke-GuiRequest' {
             $r.ok | Should -BeTrue
             $r.data.restoredTo | Should -Be (Join-Path $s.Photos 'a.jpg')
         }
-        It 'holding.restore of a private item downloads to a temp file and never overwrites' {
+        It 'holding.restore never downloads an encrypted folder item from PikPak' {
             $s = New-TestSetup -Private
-            [IO.File]::WriteAllText((Join-Path $s.Photos 'b.jpg'), 'current')
-            Mock Invoke-GuiRclone { [IO.File]::WriteAllText($RcloneArgs[2], 'old'); New-RcloneResult } -ParameterFilter { $RcloneArgs[0] -eq 'copyto' }
-            $item = @{ Source = 'private'; Date = '2026-11-14'; Pair = 'Photos'; RelPath = 'b.jpg'; Size = 3 }
-            $r = Invoke-Req (New-Req 'holding.restore' @{ item = $item }) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.restoredTo | Should -Be (Join-Path $s.Photos 'b (restored).jpg')
-            [IO.File]::ReadAllText((Join-Path $s.Photos 'b.jpg')) | Should -Be 'current'
-            Should -Invoke Invoke-GuiRclone -Times 1 -ParameterFilter { $RcloneArgs[0] -eq 'copyto' -and $RcloneArgs[1] -eq 'private:_holding/2026-11-14/Photos/b.jpg' }
+            $item = @{ Source = 'cloud'; Date = '2026-11-14'; Pair = 'Photos'; RelPath = 'b.jpg'; Size = 3; Private = $true }
+            (Invoke-Req (New-Req 'holding.restore' @{ item = $item }) $s.Path).error.code | Should -Be 'bad-request'
+            Should -Invoke Invoke-GuiRclone -Times 0
         }
         It 'holding.restore never sends a private item to a pair of the same name' {
             $s = New-TestSetup -Private
@@ -922,7 +926,7 @@ Describe 'Invoke-GuiRequest' {
         }
         It 'holding.restore rejects a private item that climbs out of its folder' {
             $s = New-TestSetup -Private
-            $item = @{ Source = 'private'; Date = '2026-11-14'; Pair = 'Photos'; RelPath = '..\..\evil.txt' }
+            $item = @{ Source = 'pc'; Private = $true; Date = '2026-11-14'; Pair = 'Photos'; RelPath = '..\..\evil.txt' }
             (Invoke-Req (New-Req 'holding.restore' @{ item = $item }) $s.Path).error.code | Should -Be 'bad-request'
         }
         It 'holding.restore never overwrites: an existing file makes it restore as (restored)' {
@@ -2053,43 +2057,82 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
     Context 'private.pikpakNames' {
         BeforeEach {
             Mock Write-GuiLog { }
-            Mock Invoke-GuiRclone {
-                if ($RcloneArgs[0] -ne 'cryptdecode') { throw ('unexpected rclone call: ' + ($RcloneArgs -join ' ')) }
-                # rclone prints "<input> \t <output>" per name, in the order given.
-                New-RcloneResult -Output @($RcloneArgs[4..($RcloneArgs.Count - 1)] | ForEach-Object { $_ + " `t " + ('enc' + $_.Length) })
+            $script:TreeCryptCache = $null
+            $script:cryptCode = 0
+            # rclone prints "<input> \t <output>" per name, in the order given: 'Photos' -> 'encP'.
+            Mock Invoke-RcloneOutput {
+                if ($Arguments[0] -ne 'cryptdecode') { throw ('unexpected rclone call: ' + ($Arguments -join ' ')) }
+                if ($script:cryptCode -ne 0) { return (New-RcloneResult -ExitCode $script:cryptCode -Errors @('Photos: no remote')) }
+                $i = [array]::IndexOf([string[]]$Arguments, '--')
+                New-RcloneResult -Output @($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { $_ + " `t " + 'enc' + $_.Substring(0, 1) })
             }
         }
-        It 'gives each name its scrambled folder under PC-Private, from one local rclone call, and logs nothing' {
-            $s = New-TestSetup -Private
-            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos', 'My Album') }) $s.Path
+        AfterEach { $script:TreeCryptCache = $null }
+        It 'gives each configured encrypted folder its tree path in PikPak, from one local rclone call, and logs nothing' {
+            $s = New-TestSetup -Private -Tree
+            $videos = Join-Path $s.Root 'Videos'
+            New-Item -ItemType Directory -Path $videos -Force | Out-Null
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.PrivatePaths = @($raw.PrivatePaths) + @(@{ Path = $videos; Name = 'Videos' })
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos', 'Videos') }) $s.Path
             $r.ok | Should -BeTrue
             $f = @($r.data.folders)
-            @($f.name) | Should -Be @('Photos', 'My Album')
-            @($f.pikpak) | Should -Be @('PC-Private/enc6', 'PC-Private/enc8')
-            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter {
-                ($RcloneArgs[0..3] -join ' ') -eq 'cryptdecode --reverse private: --' -and $RcloneArgs[4] -eq 'Photos' -and $RcloneArgs[5] -eq 'My Album'
-            }
+            @($f.name) | Should -Be @('Photos', 'Videos')
+            $place = Get-PlainPlace -Path $s.Root
+            @($f.pikpak) | Should -Be @(('PC-Mirror/' + $place + '/encP'), ('PC-Mirror/' + $place + '/encV'))
+            @($f.pikpak) | Should -Not -Match 'PC-Private'
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { ($Arguments[0..2] -join ' ') -eq 'cryptdecode --reverse private:' -and $Arguments -contains 'Photos' -and $Arguments -contains 'Videos' }
+            Should -Invoke Invoke-GuiRclone -Times 0
             Should -Invoke Write-GuiLog -Times 0
         }
-        It 'drops names that are not encrypted folder names and does not run rclone for none' {
-            $s = New-TestSetup -Private
-            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('a:b', '_holding') }) $s.Path
+        It 'a folder inside an encrypted folder is placed under the outer folder' {
+            $s = New-TestSetup -Private -Tree
+            $inner = Join-Path $s.Photos 'Albums'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.PrivatePaths = @($raw.PrivatePaths) + @(@{ Path = $inner; Name = 'Albums' })
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Albums') }) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.folders.pikpak) | Should -Be @('PC-Mirror/' + (Get-PlainPlace -Path $s.Root) + '/encP/encA')
+        }
+        It 'leaves out a name no encrypted folder has, one that differs in case, and one at a drive root' {
+            $s = New-TestSetup -Private -Tree
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.PrivatePaths = @($raw.PrivatePaths) + @(@{ Path = 'Z:\'; Name = 'Rooted' })
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos', 'photos', 'Nothing', 'Rooted', 'a:b', '_holding') }) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.folders.name) | Should -Be @('Photos')
+            @($r.data.folders.pikpak) | Should -Be @('PC-Mirror/' + (Get-PlainPlace -Path $s.Root) + '/encP')
+        }
+        It 'answers nothing, and runs no rclone, for no names, for a plain-only config and on the old layout' {
+            $s = New-TestSetup -Private -Tree
+            @((Invoke-Req (New-Req 'private.pikpakNames' @{ names = @() }) $s.Path).data.folders).Count | Should -Be 0
+            $old = New-TestSetup -Private
+            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos') }) $old.Path
             $r.ok | Should -BeTrue
             @($r.data.folders).Count | Should -Be 0
+            Should -Invoke Invoke-RcloneOutput -Times 0
             Should -Invoke Invoke-GuiRclone -Times 0
         }
         It 'a failed rclone call is remote-failed, and the log names no folder' {
-            $s = New-TestSetup -Private
-            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('Photos: no remote') }
+            $s = New-TestSetup -Private -Tree
+            $script:cryptCode = 1
             $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos') }) $s.Path
             $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -BeExactly "The PikPak names of your encrypted folders couldn't be worked out."
+            Should -Invoke Write-GuiLog -Times 1 -ParameterFilter { $Message -match 'cryptdecode exited with code 1' }
             Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
         }
-        It 'a name rclone did not answer is left out, not guessed' {
-            $s = New-TestSetup -Private
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @("Photos `t encP") }
-            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos', 'Other') }) $s.Path
-            @($r.data.folders.name) | Should -Be @('Photos')
+        It 'a name rclone did not answer is remote-failed too, and the log names no folder' {
+            $s = New-TestSetup -Private -Tree
+            Mock Invoke-RcloneOutput { New-RcloneResult -Output @() }
+            $r = Invoke-Req (New-Req 'private.pikpakNames' @{ names = @('Photos') }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -BeExactly "The PikPak names of your encrypted folders couldn't be worked out."
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
         }
     }
 

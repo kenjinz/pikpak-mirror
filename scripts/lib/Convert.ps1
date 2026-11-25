@@ -133,9 +133,15 @@ function Assert-ConversionPurgeTarget {
 
 function Get-ConversionCopyPlace {
     # Where a folder's old copy is, in PikPak's own words (rclone notation stays in the log lines): a synced
-    # folder's copy as PikPak/PC-Mirror/<Remote>; an encrypted folder's copy has a scrambled name.
+    # folder's copy as PikPak/PC-Mirror/<Remote>; an encrypted folder's copy sits at its tree place (the base of its
+    # RemotePath, private,remote='<remote>:<place>':<rest>) with a scrambled name. No readable base: no place named.
     param([Parameter(Mandatory)][hashtable]$Folder)
-    if ([string]$Folder.Kind -eq 'private') { return 'in PikPak under PC-Private, with a scrambled name (only PikPak Sync can read it)' }
+    if ([string]$Folder.Kind -eq 'private') {
+        $m = [regex]::Match([string]$Folder.RemotePath, "^[^,]+,remote='((?:[^']|'')*)':")
+        if (-not $m.Success) { return 'in PikPak, with a scrambled name (only PikPak Sync can read it)' }
+        $base = ($m.Groups[1].Value.Replace("''", "'") -replace '^[^:/]*:', '')
+        return ('in PikPak under PikPak/{0}, with a scrambled name (only PikPak Sync can read it)' -f $base)
+    }
     'in PikPak at ' + ([string]$Folder.RemotePath -replace '^[^:]*:', 'PikPak/')
 }
 

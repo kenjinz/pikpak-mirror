@@ -367,6 +367,27 @@ Describe 'Get-FolderConversionPlan' {
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
         (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').PurgeRefusal | Should -BeNullOrEmpty
     }
+
+    It 'names the tree place of an encrypted copy, never PC-Private' {
+        Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = "private,remote='pikpak:PC-Mirror/D/Parent':Locked" } |
+            Should -BeExactly 'in PikPak under PikPak/PC-Mirror/D/Parent, with a scrambled name (only PikPak Sync can read it)'
+        Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = "private,remote='pikpak:PC-Mirror/D/It''s':X" } |
+            Should -Match "PikPak/PC-Mirror/D/It's,"
+        Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = $null } |
+            Should -BeExactly 'in PikPak, with a scrambled name (only PikPak Sync can read it)'
+        Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = 'not a crypt override' } |
+            Should -BeExactly 'in PikPak, with a scrambled name (only PikPak Sync can read it)'
+        Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = "private,remote='pikpak:PC-Mirror/D/Parent':Locked" } |
+            Should -Not -Match 'PC-Private'
+    }
+
+    It 'a plan for an encrypted folder says where its copy is on the tree' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'plain'
+        $p.OldCopyPlace | Should -Not -Match 'PC-Private'
+        $p.OldCopyPlace | Should -Match 'with a scrambled name'
+    }
 }
 
 Describe 'Invoke-MirrorFolderConversion' {

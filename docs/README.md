@@ -295,7 +295,8 @@ named after the date.
 **In the app:** **Get back a deleted file** (Home, Shortcuts). Search by file name, pick the file, and it is put
 back where it was. It never overwrites a file that exists now: if the name is taken, the restored file gets a free name. This works for both kinds of folder,
 except a file of an encrypted folder that was deleted on the PC (see the table). The next sync uploads the
-restored file again.
+restored file again. If you have an encrypted folder, the screen also says where the encrypted files deleted on
+the PC are: in PikPak's trash, under scrambled names.
 
 **By hand**, where the copies are:
 

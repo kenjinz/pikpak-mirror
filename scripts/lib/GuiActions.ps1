@@ -2002,7 +2002,8 @@ function Get-GuiConfiguredRawPlaces {
     # @(@{ Folder = <Get-SyncFolders item>; Raw = <Get-RawTreePath> }), emitted unrolled (wrap in @()). The encrypted
     # names are fetched in one call first. A failed lookup is remote-failed and the log never holds a decrypted name
     # (a crypt-names-failed message names the folder, so only a message without a name is kept).
-    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$Log, [switch]$AllKinds)
+    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$Log, [switch]$AllKinds,
+        [string]$FailedMessage = "Your encrypted folders in PikPak couldn't be listed. Try again.")
     $cfg = $Ctx.Config
     $places = New-Object System.Collections.Generic.List[object]
     try {
@@ -2022,7 +2023,7 @@ function Get-GuiConfiguredRawPlaces {
         $detail = ''
         if ([string]$_.Exception.Message -match '^crypt-names-failed: rclone cryptdecode exited with code \d+$') { $detail = ' (' + $_.Exception.Message + ')' }
         Write-GuiLog $cfg ('Working out where your encrypted folders belong in PikPak failed' + $detail + '.')
-        throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
+        throw (New-GuiException 'remote-failed' $FailedMessage)
     }
     $places.ToArray()
 }
@@ -2107,27 +2108,22 @@ function Invoke-GuiActionPrivateRemoteList {
 }
 
 function Invoke-GuiActionPrivatePikpakNames {
-    # The scrambled folder each encrypted folder Name has in PikPak (PC-Private/<scrambled>), for the app's
-    # tooltip and "Copy PikPak folder name". `rclone cryptdecode --reverse` works it out from the key on this PC
-    # without contacting PikPak. Nothing is stored, and the log never pairs a real name with its scrambled one.
+    # Where each encrypted folder Name (a config entry's Name, matched exactly) sits in PikPak, for the app's tooltip
+    # and "Copy PikPak folder name": <MirrorRoot>/<its tree path, encrypted segments scrambled>. `rclone cryptdecode
+    # --reverse` works the scrambled names out from the key on this PC without contacting PikPak. A name with no
+    # entry, or an entry with no place (a drive root), is left out; on the old layout nothing is answered (the folders
+    # are not in the tree yet). Nothing is stored, and the log never holds a real name.
     param([Parameter(Mandatory)][hashtable]$Ctx)
-    $names = @(@(Get-GuiArg $Ctx 'names' @()) | ForEach-Object { [string]$_ } | Where-Object { Test-EncryptedFolderName $_ } | Select-Object -Unique)
-    if ($names.Count -eq 0) { return @{ folders = @() } }
-    # '--' so that a name starting with '-' is never read as an rclone flag.
-    $r = Invoke-GuiRclone -RcloneArgs (@('cryptdecode', '--reverse', ([string]$Ctx.Config.PrivateRemote + ':'), '--') + $names)
-    if ($r.ExitCode -ne 0) {
-        Write-GuiLog $Ctx.Config ('Working out the PikPak names of the encrypted folders failed (exit {0}).' -f $r.ExitCode)
-        throw (New-GuiException 'remote-failed' "The PikPak names of your encrypted folders couldn't be worked out.")
-    }
-    # rclone prints "<name> \t <scrambled>" per name; a name it did not answer is left out.
-    $lines = @($r.Output | ForEach-Object { [string]$_ })
+    $cfg = $Ctx.Config
+    $names = @(@(Get-GuiArg $Ctx 'names' @()) | ForEach-Object { [string]$_ } | Select-Object -Unique)
+    if ($names.Count -eq 0 -or [string]$cfg['Layout'] -cne 'tree') { return @{ folders = @() } }
+    $places = @(Get-GuiConfiguredRawPlaces -Ctx $Ctx -FailedMessage "The PikPak names of your encrypted folders couldn't be worked out.")
+    $mirrorRoot = [string]$cfg['MirrorRoot']
     $folders = New-Object System.Collections.Generic.List[object]
     foreach ($n in $names) {
-        $prefix = $n + " `t "
-        $line = @($lines | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) }) | Select-Object -First 1
-        if ($null -eq $line) { continue }
-        $enc = $line.Substring($prefix.Length).Trim()
-        if ($enc -ne '') { $folders.Add(@{ name = $n; pikpak = 'PC-Private/' + $enc }) }
+        $p = @($places | Where-Object { [string]$_.Folder.Name -ceq $n -and [string]::IsNullOrEmpty([string]$_.Folder.PlaceError) -and -not [string]::IsNullOrEmpty([string]$_.Raw) }) | Select-Object -First 1
+        if ($null -eq $p) { continue }
+        $folders.Add(@{ name = $n; pikpak = ($mirrorRoot + '/' + [string]$p.Raw) })
     }
     @{ folders = $folders.ToArray() }
 }
@@ -2434,6 +2430,9 @@ function Invoke-GuiActionScheduleSet {
 
 # ===== Actions: deleted files ==============================================================
 
+# Said on the deleted-files screen when the config has an encrypted folder: those files are not listed.
+$script:HoldingTrashNote = "Files deleted on this PC from an encrypted folder aren't listed here: they are in PikPak's trash, under scrambled names. Restore them from the trash in the PikPak app; the next sync brings them back to this PC."
+
 function Invoke-GuiActionHoldingList {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $cfg = $Ctx.Config
@@ -2463,23 +2462,13 @@ function Invoke-GuiActionHoldingList {
             $Ctx.Warning = "Couldn't list the deleted files in PikPak; only the ones on this PC are shown."
         }
     }
-    # Encrypted folders: files the PC side deleted are in private:_holding (readable through the remote).
-    $priv = @()
-    if ($cfg.ContainsKey('PrivatePaths') -and @($cfg.PrivatePaths | Where-Object { $_ }).Count -gt 0 -and (Test-RcloneInstalled)) {
-        $proot = ([string]$cfg.PrivateRemote) + ':_holding'
-        $r = Invoke-GuiRclone -RcloneArgs @('lsjson', '-R', '--files-only', $proot)
-        if ($r.ExitCode -eq 0) {
-            $json = (@($r.Output) -join "`n")
-            if (-not [string]::IsNullOrWhiteSpace($json)) { $priv = @(ConvertTo-HoldingItems -Config $cfg -Source private -Entries @($json | ConvertFrom-Json)) }
-        }
-        elseif ($r.ExitCode -ne 3) {
-            Write-GuiLog $cfg ('Listing {0} failed (exit {1}): {2}' -f $proot, $r.ExitCode, (@($r.Errors) -join ' '))
-            $msg = "Couldn't list the deleted files of your encrypted folders in PikPak; the ones on this PC are still shown."
-            if ($Ctx.ContainsKey('Warning') -and -not [string]::IsNullOrEmpty([string]$Ctx.Warning)) { $msg = ([string]$Ctx.Warning) + ' ' + $msg }
-            $Ctx.Warning = $msg
-        }
+    # Encrypted folders: a file deleted on the PC goes to PikPak's trash (under its scrambled name), not to a dated
+    # folder, so the list cannot show it; the screen says so (the envelope's quiet note), after any other warning.
+    if (@($cfg['PrivatePaths'] | Where-Object { $_ }).Count -gt 0) {
+        $note = ([string]$Ctx['Warning'] + ' ' + $script:HoldingTrashNote).Trim()
+        $Ctx.Warning = $note
     }
-    $all = @($items) + @($cloud) + @($priv)
+    $all = @($items) + @($cloud)
     , @($all | Sort-Object -Property @{ Expression = { $_.Date }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $false })
 }
 
@@ -2505,9 +2494,10 @@ function Invoke-GuiActionHoldingRestore {
     $item = Get-GuiArg $Ctx 'item'
     if ($item -isnot [hashtable]) { throw (New-GuiException 'bad-request' 'No file was given to restore.') }
     $source = [string]$item['Source']
-    if ($source -ne 'pc' -and $source -ne 'cloud' -and $source -ne 'private') { throw (New-GuiException 'bad-request' "That file can't be restored.") }
-    # A missing Private counts as false; source private always means an encrypted folder.
-    $isPriv = ($source -eq 'private')
+    if ($source -ne 'pc' -and $source -ne 'cloud') { throw (New-GuiException 'bad-request' "That file can't be restored.") }
+    # A missing Private counts as false. Files deleted from an encrypted folder are in PikPak's trash, never in a
+    # dated folder, so only a pc item can be an encrypted folder's.
+    $isPriv = $false
     if ($item.ContainsKey('Private') -and $null -ne $item['Private'] -and [bool]$item['Private']) { $isPriv = $true }
     if ($isPriv -and $source -eq 'cloud') { throw (New-GuiException 'bad-request' "That file can't be restored.") }
     # Re-derive every path from the config; the item only names date, folder and relative path.
@@ -2529,8 +2519,7 @@ function Invoke-GuiActionHoldingRestore {
         return @{ restoredTo = $dst }
     }
 
-    if ($source -eq 'private') { $remote = ([string]$cfg.PrivateRemote) + ':' + $it.HoldingPath }
-    else { $remote = ([string]$cfg.Remote) + ':' + $it.HoldingPath }
+    $remote = ([string]$cfg.Remote) + ':' + $it.HoldingPath
     if (Test-GuiPreview $Ctx) {
         return @{ restoredTo = $null; preview = @(('Would download {0} to {1}.' -f $remote, (Get-RestoreTarget -Path $it.RestoreTo -Exists { param($x) Test-Path -LiteralPath $x }))) }
     }
