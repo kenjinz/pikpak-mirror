@@ -2111,6 +2111,9 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         }
         BeforeEach {
             $script:sizes = @{}
+            $script:lsfCode = 0
+            $script:lsfOut = @()
+            $script:cats = @{}
             $script:found = @()
             $script:names = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
             Mock Write-GuiLog { }
@@ -2127,6 +2130,16 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
                     $raw = $a[1] -replace '^pikpak:PC-Mirror/', ''
                     if (-not $script:sizes.ContainsKey($raw)) { return (New-RcloneResult -ExitCode 1 -Errors @('boom')) }
                     return (New-RcloneResult -Output @(('{"count":2,"bytes":' + [long]$script:sizes[$raw] + '}')))
+                }
+                if ($a[0] -eq 'lsf') {
+                    if ($script:lsfCode -ne 0) { return (New-RcloneResult -ExitCode $script:lsfCode -Errors @('boom')) }
+                    return (New-RcloneResult -Output $script:lsfOut)
+                }
+                if ($a[0] -eq 'cat') {
+                    if (-not $script:cats.ContainsKey($a[1])) { return (New-RcloneResult -ExitCode 3) }
+                    $v = $script:cats[$a[1]]
+                    if ($v -is [int]) { return (New-RcloneResult -ExitCode $v -Errors @('boom')) }
+                    return (New-RcloneResult -Output @($v))
                 }
                 throw ('unexpected rclone call: ' + ($a -join ' '))
             }
@@ -2164,17 +2177,17 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'size' -and $RcloneArgs[1] -eq 'pikpak:PC-Mirror/_unconnected/zq9k2' -and $RcloneArgs -contains '--json' }
             Should -Invoke Find-RemoteEncryptedFolders -Times 1 -Exactly
         }
-        It 'remoteList compares the drive letter without case and the rest exactly' {
+        It 'remoteList compares the place without case over the whole path' {
             $s = New-TestSetup -Private -Tree
             $parentPlace = Get-PlainPlace -Path $s.Root
             $lowerDrive = $parentPlace.Substring(0, 1).ToLowerInvariant() + $parentPlace.Substring(1)
             $script:found = @((New-EncFound -Place $lowerDrive -Leaf 'Photos'))
             $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
             @($r.data.folders)[0].connectedTo | Should -Be $s.Photos
-            # a different spelling after the drive letter is another folder
+            # a purge guard: a false 'connected' only refuses, so a different case after the drive letter matches too
             $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos' -Raw 'ENC-PHOTOS'))
             $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
-            @($r.data.folders)[0].connectedTo | Should -BeNullOrEmpty
+            @($r.data.folders)[0].connectedTo | Should -Be $s.Photos
         }
         It 'remoteList connects a folder by its ID when it sits at another place; bytes is null when the size is unknown' {
             $s = New-TestSetup -Private -Tree
@@ -2314,6 +2327,81 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Find-RemoteEncryptedFolders -Times 0
             Should -Invoke Invoke-Rclone -Times 0
         }
+        It 'deleteRemote refuses when a plain folder that is configured on this PC lives inside, and purges nothing' {
+            $s = New-TestSetup -Private -Tree
+            $id = New-FolderId
+            Set-TestRaw $s { param($raw) @($raw.Pairs)[0]['Id'] = $id }
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected -Label 'Kept label'))
+            $script:lsfOut = @('sub/.pikpak-sync.json', 'a/b/.pikpak-sync.json')
+            $script:cats['pikpak:PC-Mirror/_unconnected/zq9k2/sub/.pikpak-sync.json'] = (New-MarkerJson (New-FolderId) 'synced')
+            $script:cats['pikpak:PC-Mirror/_unconnected/zq9k2/a/b/.pikpak-sync.json'] = (New-MarkerJson $id 'synced')
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be "'Kept label' holds a folder that is still synced on this PC; stop that folder first."
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter {
+                $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs -contains '-R' -and $RcloneArgs[-1] -eq 'pikpak:PC-Mirror/_unconnected/zq9k2' -and $RcloneArgs -contains '**/.pikpak-sync.json' -and $RcloneArgs -contains '**/enc-.pikpak-encrypted.json'
+            }
+            Should -Invoke Invoke-Rclone -Times 0
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Kept|Docs' }
+        }
+        It 'deleteRemote refuses when an encrypted folder that is configured on this PC lives inside (read through its own crypt)' {
+            $s = New-TestSetup -Private -Tree
+            $id = New-FolderId
+            $photos = $s.Photos
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Id = $id }) }
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            # the top marker of the folder itself is not "inside"; the one below it is
+            $script:lsfOut = @('enc-.pikpak-encrypted.json', 'inner/enc-.pikpak-encrypted.json')
+            $script:cats["private,remote='pikpak:PC-Mirror/_unconnected/zq9k2/inner':.pikpak-encrypted.json"] = (New-MarkerJson $id 'encrypted')
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be "'Kept' holds a folder that is still synced on this PC; stop that folder first."
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+            Should -Invoke Invoke-Rclone -Times 0
+        }
+        It 'deleteRemote refuses when a configured folder lives inside by its place (ignoring case), even without a marker' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            # the found place is spelled in capitals; Photos' place is below it
+            $seg = $parentPlace.Split('/')[1].ToUpperInvariant(); $drive = $parentPlace.Split('/')[0]
+            $script:found = @((New-EncFound -Place $drive -Leaf 'Anc' -Raw $seg))
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = ($drive + "/" + $seg) }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            Should -Invoke Invoke-Rclone -Times 0
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+        }
+        It 'deleteRemote refuses when the listing below the folder fails, or a marker cannot be read, and purges nothing' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $script:lsfCode = 1
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'remote-failed'
+            $script:lsfCode = 0
+            $script:lsfOut = @('sub/.pikpak-sync.json')
+            $script:cats['pikpak:PC-Mirror/_unconnected/zq9k2/sub/.pikpak-sync.json'] = 1
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'remote-failed'
+            Should -Invoke Invoke-Rclone -Times 0
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Kept' }
+        }
+        It 'deleteRemote purges as before when the markers inside belong to no configured folder' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            $script:lsfOut = @('sub/.pikpak-sync.json', 'inner/enc-.pikpak-encrypted.json')
+            $script:cats['pikpak:PC-Mirror/_unconnected/zq9k2/sub/.pikpak-sync.json'] = (New-MarkerJson (New-FolderId) 'synced')
+            $script:cats["private,remote='pikpak:PC-Mirror/_unconnected/zq9k2/inner':.pikpak-encrypted.json"] = (New-MarkerJson (New-FolderId) 'encrypted')
+            Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 0; Bytes = 0; LogFile = $null; BudgetHit = $false } }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.data.deleted | Should -BeTrue
+            Should -Invoke Invoke-GuiRclone -Times 2 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' }
+        }
         It 'a failed purge is remote-failed and says nothing of the folder name' {
             $s = New-TestSetup -Private -Tree
             $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
@@ -2344,6 +2432,8 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             @($p.data.preview)[0] | Should -Not -Match 'Kept'
             Should -Invoke Start-GuiDetached -Times 0
             Should -Invoke Invoke-Rclone -Times 0
+            # preview checks nothing inside (no listing, no marker read)
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -or $RcloneArgs[0] -eq 'cat' }
         }
     }
 }
