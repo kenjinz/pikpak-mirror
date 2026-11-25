@@ -1,6 +1,32 @@
 # PikPak Sync: where the project stands and what's next
 
-Last updated 2026-11-16. Read this first when you pick the project up again.
+Last updated 2026-11-25. Read this first when you pick the project up again.
+
+## The folder tree (branch `mirror-tree`, not merged yet)
+
+Design: [the spec](superpowers/specs/2026-11-22-mirror-tree-design.md); decisions in the part 1-3 carry-over notes
+under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
+
+- **One tree.** Every folder's place is its PC path under `PC-Mirror`, drive letter first (`Get-PlainPlace`,
+  `scripts/lib/Tree.ps1`). A synced folder's `Remote` must equal that place; the validator refuses anything else
+  once the config has `Layout = 'tree'`. Without that line the sync is gated (`layout-migration-needed`) and Home
+  shows **Reorganise...** (the one-time migration, `scripts/lib/Migration.ps1`).
+- **Nesting** of both kinds is allowed in the config; each region syncs on its own and the outer one excludes the
+  inner one on both sides. The app's add boxes still refuse most overlaps (only an encrypted folder inside a
+  synced one is offered).
+- **ID files:** every synced directory has a hidden `.pikpak-id` (`{"id","kind","set"}`); the PC keeps
+  `<StateDir>\id-index.json`. Before the syncs, reconcile (`scripts/lib/Reconcile.ps1`) moves folders that moved
+  on the PC inside PikPak. The top markers `.pikpak-sync.json` / `.pikpak-encrypted.json` stay.
+- **PC-Private stays** as the key's home: it holds only the encrypted folder-list backup
+  (`private:.pikpak-sync-encrypted.json`). The `private` remote is still crypt over `pikpak:PC-Private` and is used
+  for that backup, the key checks and as the base of the per-folder overrides.
+- **Pausing** a folder pauses everything below it.
+- **Long paths:** a synced folder whose PC path is longer than about 108 characters fails every run (rclone's
+  listing file name passes 255 characters). Loud, no data loss.
+- **Still to do in the app (Part 4):** Settings > Encryption > **Show** (and setup without a backup) still list
+  encrypted folders directly in `PC-Private`, which is now empty of folders; `Convert.ps1` still says an encrypted
+  copy is "under PC-Private"; the shipped sample config has no `Layout = 'tree'` and old-style `Remote` values, so
+  a fresh install starts at **Reorganise...**.
 
 ## What changed on the branch `feat/sync-focus` (not merged yet)
 
@@ -9,18 +35,23 @@ viewer role for a second PC, and warnings about new folders. It is now **PikPak 
 folders the same on the PC and in PikPak, in both directions, by itself. Design:
 [the spec](superpowers/specs/2026-11-15-sync-focus-design.md). Build log: [the ledger](superpowers/notes/2026-11-15-sync-focus-ledger.md).
 
-- **Two kinds of folder.** Synced folders (two-way with `PikPak/PC-Mirror/...`) and encrypted folders (two-way
-  through the encrypted remote `private:`, stored in `PikPak/PC-Private/`). Changes another app makes there, with
-  the same key, reach the PC.
+- **Two kinds of folder, one tree** (layout since the branch `mirror-tree`, see below). Synced and encrypted
+  folders both live in `PikPak/PC-Mirror`, at their PC path (drive letter first: `D:\Music` →
+  `PC-Mirror/D/Music`). An encrypted folder's own name and everything inside it are scrambled; it is synced
+  through the `private` crypt remote with its base overridden to the parent's place
+  (`private,remote='pikpak:PC-Mirror/<parent place>':<folder name>`). Changes another app makes there, with the
+  same key, reach the PC.
 - **Every hour by default** (`SyncIntervalMinutes`, Settings: **How often to sync**), plus 15 minutes after logon.
 - **Limit per day** (`DailyBudgetGB`) and per month (`MonthlyBudgetGB`). An old `RunBudgetGB` is still read as the
   daily limit. When today's limit is reached, syncing pauses quietly until tomorrow.
 - **A lasting problem notifies once a day at most.** Home always shows the current problems.
 - **Deleted files kept 30 days**, for both kinds of folder, restored in the app (**Get back a deleted file**).
-  Encrypted folders: deleted on the PC, kept encrypted in `private:_holding`; deleted in PikPak, kept readable in
-  `<LocalHolding>\<date>\_private\<Name>` on the PC.
+  Synced folders: deleted on the PC, kept in `PC-Holding/<date>/<Name>`. Encrypted folders (since `mirror-tree`):
+  deleted on the PC, sent to PikPak's trash (no PikPak holding, no `--backup-dir2`); deleted in PikPak, kept
+  readable in `<LocalHolding>\<date>\_private\<Name>` on the PC. The old `private:_holding` is no longer used.
 - **Repair** (Home, or `scripts\Invoke-Sync.ps1 -Resync "<Name>"` / `-Resync "private:<Name>"`) merges both sides
-  and also brings back a lost or emptied folder. The 10% delete safety stop covers both kinds.
+  and also brings back a lost or emptied folder. The 10% delete safety stop covers both kinds. An encrypted
+  entry's `Name` is only a label and state key; its PikPak name comes from the PC folder's own name.
 - **Removed:** the drives `P:` and `Q:` (and WinFsp as a need), Offload and the Archive feature, the viewer role
   (`Install.ps1 -Role`), the "new folders not synced" warnings, the config keys `ArchiveRoot`, `CacheDir`,
   `WatchRoots`, `IgnoredFolders` (still accepted in an old config, ignored).
@@ -62,7 +93,7 @@ These checks could not be done from the branch without touching the live sync. D
    - Repair of an emptied encrypted folder (V14);
    - the one-time cleanup on this PC (V15);
    - the old autostart entry migration (V16);
-   - the first two-way run of the existing encrypted folder `PrivateMock` (V17);
+   - the first two-way run of the existing encrypted test folder (V17);
    - a synced folder two-way, with a deleted file restored (V18).
 
    Use files of a few KB in new check folders, and remove the check folders from the app afterwards. List what

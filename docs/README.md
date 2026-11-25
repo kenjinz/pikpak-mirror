@@ -14,8 +14,14 @@ open the folder, type `powershell` in the address bar, press Enter. If Windows r
 
 | Kind | What happens | Where it is in PikPak |
 |---|---|---|
-| **Synced folder** | Two-way sync. You can open and use the files in PikPak (web, phone). | `PikPak/PC-Mirror/...` |
-| **Encrypted folder** | Two-way sync too, but every file is locked on this PC before it is uploaded. PikPak shows only scrambled names. | `PikPak/PC-Private/`, with scrambled names |
+| **Synced folder** | Two-way sync. You can open and use the files in PikPak (web, phone). | `PikPak/PC-Mirror/...`, at the same path as on the PC |
+| **Encrypted folder** | Two-way sync too, but every file is locked on this PC before it is uploaded. PikPak shows only scrambled names. | `PikPak/PC-Mirror/...` too, at the same path, with a scrambled name |
+
+**One tree.** `PikPak/PC-Mirror` holds the same tree as your PC: the drive letter, then each folder. `D:\Music`
+is `PC-Mirror/D/Music`, and `C:\Users\<you>\Pictures` is `PC-Mirror/C/Users/<you>/Pictures`. An encrypted folder
+sits in the same tree, inside its parent's place, but its own name is scrambled, and so is every file and folder
+name inside it. A synced folder inside an encrypted one keeps its readable name (only the encrypted folder's part
+of its path is scrambled). For example `D:\Personal` (encrypted) is `PC-Mirror/D/<scrambled name>`.
 
 - Both kinds copy changes **in both directions**. If you delete a file on the PC, it is deleted in PikPak (and the
   other way round). A copy is kept for 30 days: see *Getting deleted or overwritten files back*.
@@ -28,12 +34,14 @@ open the folder, type `powershell` in the address bar, press Enter. If Windows r
 Another app can read, add and delete the encrypted files only if **all three** are true:
 1. it uses rclone's *crypt* format;
 2. it has the **same password and salt** as this PC (the recovery key);
-3. it works inside `PikPak/PC-Private/`.
+3. it opens each encrypted folder from the folder above it: its crypt remote is based on the parent's place in
+   `PikPak/PC-Mirror` (for `D:\Personal`: `PikPak/PC-Mirror/D`) and it opens the folder by its readable name
+   (`Personal`). See [RECOVERY.md](RECOVERY.md) for the rclone form.
 
 Then a change it makes there (for example a deleted picture) reaches this PC at the next sync. Setting that up
 is your job: this app does not manage the other app.
 
-Leave the file `RCLONE_TEST` alone. It appears in every synced and encrypted folder (also in `PC-Private/`), and
+Leave the file `RCLONE_TEST` alone. It appears in every synced and encrypted folder, and
 the sync uses it to check that the right folder is on both sides. If it is deleted on the PikPak side, that folder
 stops syncing until you press **Repair**.
 
@@ -118,7 +126,7 @@ For developers: the app talks to the scripts through `scripts\Invoke-GuiAction.p
 
 | What | When | What it does |
 |---|---|---|
-| `PikPakMirror-Sync` (scheduled task) | **Every hour** by default, all day. Also 15 minutes after you log on. If the PC was off at the planned time it runs as soon as possible afterwards. Never two at once. | 1. Two-way syncs each encrypted folder. 2. Two-way syncs each synced folder with `PikPak/PC-Mirror/...` (folders already synced first, then new ones, in priority order). 3. Once a day, deletes holding copies older than 30 days. 4. Warns you about the monthly limit and about failures. |
+| `PikPakMirror-Sync` (scheduled task) | **Every hour** by default, all day. Also 15 minutes after you log on. If the PC was off at the planned time it runs as soon as possible afterwards. Never two at once. | 1. Moves folders inside PikPak that you moved or renamed on the PC (nothing is uploaded again). 2. Two-way syncs each folder with its place in `PikPak/PC-Mirror/...` (folders already synced first, then new ones; encrypted folders first, then synced folders in priority order; a folder inside another right after it). 3. Once a day, deletes holding copies older than 30 days. 4. Warns you about the monthly limit and about failures. |
 
 The sync task is installed **switched off** by `Install.ps1`, so that testing never runs against your real
 folders by accident. You switch it on when you are ready (step 4 of *First-time setup*).
@@ -133,7 +141,8 @@ Things you may notice:
 - A new file is safe in PikPak **only after the sync that uploaded it**, so up to one sync interval later (an
   hour by default). Do not count on PikPak having a file you saved a minute ago.
 - Files you add on the phone or in the PikPak web app reach the PC **only if they are saved under
-  `PC-Mirror/...`** (for an encrypted folder: only if the other app works under `PC-Private/`, see above).
+  `PC-Mirror/...`**, inside a synced folder's place (for an encrypted folder: only if the other app opens it as
+  described above).
   Everything else in PikPak stays in the cloud.
 - When both sides changed the same file, the PC's version keeps the name and the other version is kept next to it
   with `.conflict` and a number added (for example `photo.jpg.conflict2`).
@@ -182,7 +191,9 @@ You need your PikPak **email and password** (the account must use email + passwo
      be both. **Never** solve this by removing the `PrivatePaths` entry: the folder would then be uploaded
      unencrypted.
    - An encrypted folder *inside* a synced folder (e.g. `D:\Music\Personal` while `D:\Music` is in `Pairs`) is
-     fine; keep both lines. The synced folder leaves the encrypted one out.
+     fine; keep both lines. The synced folder leaves the encrypted one out. The other way round (a synced folder
+     inside an encrypted one) is fine in the config too: each syncs on its own and the outer one leaves the inner
+     one out.
 
    Then run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Confirm-PrivatePaths.ps1`, check the list, and type `YES`. The sync refuses to run until you
    confirm.
@@ -203,14 +214,22 @@ manual way:
 1. Open `config\mirror.config.psd1` and add a line to `Pairs`:
    `@{ Name = 'Ebooks'; Local = 'D:\Ebooks'; Remote = 'D/Ebooks'; Priority = 3 }`
    - `Name` must be unique. `_private` is reserved.
-   - `Remote` is the folder under `PikPak/PC-Mirror`: use `D/<name>` for `D:\` and `C-Users/<name>` for
-     `C:\Users\<you>\...`.
+   - `Remote` is the folder's place under `PikPak/PC-Mirror`: the folder's path with the drive letter first and
+     `/` between folders. `D:\Ebooks` is `D/Ebooks`; `C:\Users\<you>\Pictures` is `C/Users/<you>/Pictures`. Any
+     other value is refused.
    - `Priority`: 1 runs first, 5 last.
+   - The config must also have the line `Layout = 'tree'` (the app writes it when it reorganises PikPak, see
+     *Upgrading from an older version*). Without it nothing syncs.
 2. If the new folder contains an encrypted folder, the encrypted folder is left out of the plain sync
    automatically as long as it is listed in `PrivatePaths`.
 3. The next sync uploads the new folder (within the limits).
 
 If you edit the config and it has a mistake, the sync stops and a notification tells you what is wrong.
+
+What the app allows today: a synced folder can't be added inside or around another synced folder, or inside an
+encrypted one (around an encrypted one is fine). An encrypted folder can't be added inside or around another
+encrypted folder, or around a synced one; inside a synced folder, use **Add an encrypted folder**. A synced folder
+inside an encrypted one can only be set up in the config for now.
 
 **Stop syncing a folder.** In the app: on Home, the **...** button on the folder's row, **Stop syncing**. Nothing
 is deleted on either side. The manual way: delete its line from `Pairs`.
@@ -224,15 +243,18 @@ encrypted**: that is also your confirmation. Both need the recovery key (the fir
 it). If the folder is already a synced folder, use the change described in *Changing a folder between synced and
 encrypted*. The manual way:
 
-1. Add it to `PrivatePaths` in the config: `@{ Path = 'D:\Personal'; Name = 'Personal' }`. `Name` is the
-   folder name inside the encrypted storage. It must be unique, and `_holding` is reserved.
+1. Add it to `PrivatePaths` in the config: `@{ Path = 'D:\Personal'; Name = 'Personal' }`. `Name` is only a
+   label (Home, notifications, Repair). It must be unique, and `_holding` is reserved. The folder's place in
+   PikPak comes from its path and its own folder name (scrambled), not from `Name`. A drive root (`D:\`) can't be
+   an encrypted folder.
 2. If that exact folder is also listed in `Pairs`, **delete that folder's line from `Pairs`**. Keep the
    `PrivatePaths` entry: if the config check says the folder "is itself a private path", the fix is always to
    delete the `Pairs` line, **never** the `PrivatePaths` line. Removing the `PrivatePaths` line would upload the
    folder unencrypted.
 3. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Confirm-PrivatePaths.ps1` and type `YES`. **Until you do, the sync does not run at all.**
-4. If that folder was synced *plain* before, its plain copy is still in `PikPak/PC-Mirror/...`. Delete that plain
-   copy in the PikPak app or web page.
+4. If that folder was synced *plain* before, its plain copy is still in `PikPak/PC-Mirror/...` under its readable
+   name (the encrypted copy sits next to it with a scrambled name). Delete that plain copy in the PikPak app or
+   web page.
 
 **Stop encrypting a folder.** In the app: on Home, the **...** button on the folder's row, **Remove encryption**
 (see *Changing a folder between synced and encrypted*).
@@ -270,8 +292,9 @@ A file deleted or overwritten by the sync is not gone. It is kept for **30 days*
 named after the date.
 
 **In the app:** **Get back a deleted file** (Home, Shortcuts). Search by file name, pick the file, and it is put
-back where it was. It never overwrites a file that exists now: if the name is taken, the restored file gets a free name. This works for both kinds of folder. The next sync
-uploads the restored file again.
+back where it was. It never overwrites a file that exists now: if the name is taken, the restored file gets a free name. This works for both kinds of folder,
+except a file of an encrypted folder that was deleted on the PC (see the table). The next sync uploads the
+restored file again.
 
 **By hand**, where the copies are:
 
@@ -279,7 +302,7 @@ uploads the restored file again.
 |---|---|
 | Synced folder: deleted on the PC, so the sync removed it from PikPak | `PikPak/PC-Holding/<date>/<folder name>/...` (in PikPak) |
 | Synced folder: deleted in PikPak or on the phone, so the sync removed it from the PC | `D:\.pikpak-holding\<date>\<folder name>\...` (on this PC) |
-| Encrypted folder: deleted on the PC | In the encrypted storage: `private:_holding/<date>/<Name>/...`. It is **encrypted** there; the app can list and restore it. |
+| Encrypted folder: deleted on the PC | **PikPak's trash** (PikPak keeps it there for a limited time), under its scrambled name. There is no dated folder for it, and the app can't restore it: restore it from the trash in the PikPak app, back into its scrambled folder. |
 | Encrypted folder: deleted in PikPak (by another app) | `D:\.pikpak-holding\<date>\_private\<Name>\...` on this PC. **Readable, not encrypted**, for 30 days. |
 
 `D:\.pikpak-holding` is the `LocalHolding` setting (Settings, Advanced, **Folder for deleted files on this PC**).
@@ -372,8 +395,13 @@ limit per day (GB)**, **Transfer limit per month (GB)**, `BwLimit`, ...).
 
 ## Moving a folder (Locate)
 
-Each synced and encrypted folder has a small ID file at its top, `.pikpak-sync.json` (see below). If you move or
-rename a folder in Explorer, the app can't find it any more. Home shows **Folder not found** and a **Locate...**
+PikPak follows your PC. If you move or rename a folder **inside** a synced or encrypted folder, the next sync
+moves it inside PikPak to the matching place (nothing is uploaded again). It knows the folder by its `.pikpak-id`
+file (see below).
+
+A folder you added yourself (one that is on Home) has its path in the config. Each one has a small ID file at its
+top, `.pikpak-sync.json` or `.pikpak-encrypted.json` (see below). If you move or rename such a folder in Explorer,
+the app can't find it any more. Home shows **Folder not found** and a **Locate...**
 button. (When its drive is simply unplugged, Home shows **Drive not connected**: the folder just waits, with no
 button, and carries on once the drive is back.) Press **Locate...** and pick the folder at its new place:
 
@@ -384,7 +412,8 @@ button, and carries on once the drive is back.) Press **Locate...** and pick the
 - If it has another folder's ID, it is refused.
 
 For a synced folder the box also has a tick box, ticked: **Also move it in PikPak** to the new place. That is a
-move inside PikPak, nothing is uploaded again. An encrypted folder keeps its place in PikPak.
+move inside PikPak, nothing is uploaded again. An encrypted folder is moved too: its place in PikPak follows its
+new path, and the next sync moves it there inside PikPak (still encrypted, nothing uploaded again).
 The first sync after Locate is a merge of both sides: only what is missing is copied.
 
 ## Pause syncing
@@ -392,13 +421,25 @@ The first sync after Locate is a merge of both sides: only what is missing is co
 To let one folder rest, press **...** on its row on Home and choose **Pause syncing**. The folder stays on Home,
 greyed, with a **Resume** button. While it is paused the sync skips it and does not complain about it, and its
 files in PikPak are left as they are. **Resume** continues with a normal sync that only sends what changed.
+Pausing a folder pauses everything below it too, including folders inside it that are on Home on their own.
 An encrypted folder stays locked while it is paused: it is still never uploaded readable. The difference with
 **Stop syncing**: that removes the folder from Home. (**Settings**, **Pause syncing** pauses everything.)
 
-## The .pikpak-sync.json / .pikpak-encrypted.json file (don't delete it)
+## The ID files (don't delete them)
 
-Every synced folder has a hidden file `.pikpak-sync.json` at its top, and every encrypted folder has
-`.pikpak-encrypted.json`. It holds the folder's ID, name and last place, and no secrets. The app uses it to
+There are two kinds of small hidden ID file. Neither holds a secret.
+
+**`.pikpak-id`, in every folder.** Every folder that is synced (or encrypted) has one, also the folders inside
+it. It holds only an ID and the folder's kind (`{"id","kind","set"}`), no path. This PC keeps a list of them in
+`id-index.json` in the state folder (`StateDir`, `%LOCALAPPDATA%\PikPakMirror` by default). That is how a folder
+you move or rename on the PC is moved inside PikPak instead of being uploaded again. In an encrypted folder it is
+encrypted like every other file. Don't delete them: a missing one is made again at the next sync, but a folder
+that lost its ID file and was moved at the same time is uploaded again instead of moved.
+
+**`.pikpak-sync.json` / `.pikpak-encrypted.json`, at the top of a folder you added.** Every synced folder on
+Home has a hidden file `.pikpak-sync.json` at its top, and every encrypted folder has `.pikpak-encrypted.json`
+(so these folders have both kinds of ID file, with the same ID). It holds the folder's ID, name and last place
+(no place when the folder is inside an encrypted folder), and no secrets. The app uses it to
 recognise the folder after you move it, to notice a copy of a folder (two folders with the same ID: a box asks
 what to do, and **Give a new ID** is one of the choices), and to reconnect an encrypted folder from PikPak.
 It is synced like any file. Don't delete it: without it the app can't tell the folder after a move, and a new
@@ -412,6 +453,30 @@ In the app: **Settings** has **Pause syncing** and **How often to sync**. The tr
   Resume: `Enable-ScheduledTask -TaskName PikPakMirror-Sync`. You can also do this in the Task Scheduler app.
 
 A sync that is interrupted (PC shut down, network gone) simply continues at the next run.
+
+## Upgrading from an older version (the new folder tree)
+
+Older versions kept each synced folder in PikPak under a name of its own (for example `PC-Mirror/C-Users/Pictures`)
+and the encrypted folders apart, in `PikPak/PC-Private`. This version keeps one tree that matches your PC (see
+*The two kinds of folder*), so PikPak has to be reorganised once.
+
+1. The first time this version starts, Home shows "PikPak needs to be reorganised for the new folder tree. Nothing
+   syncs until it is." with **Reorganise...**. Until you do it, no folder syncs (a sync run only says so).
+2. Press **Reorganise...**. The box **Reorganise PikPak** lists what will move (each folder, from where to where).
+   The moves happen inside PikPak: nothing is uploaded or downloaded.
+3. If PikPak holds encrypted folders that aren't on this PC, the box lists them under "Encrypted folders in
+   PikPak that aren't on this PC". For each one choose **Keep it** (it is moved to `PC-Mirror/_unconnected/`,
+   still encrypted) or **Delete it** (then tick "Yes, delete ... for good" as well).
+4. If the old encrypted holding still has deleted files, tick "Deleted encrypted files kept until <date> will
+   be removed". Encrypted folders have no holding in PikPak any more (see *Getting deleted or overwritten files
+   back*).
+5. Press **Reorganise now** and keep PikPak Sync open; it can take several minutes. Each move is checked (number
+   of files and bytes before and after). If it is interrupted, press **Reorganise...** again: it carries on where
+   it stopped. When it is done, a sync starts. The first sync of each folder is a merge that deletes nothing.
+
+Afterwards `PikPak/PC-Private` still exists: the app checks your recovery key there, and it holds only the
+encrypted backup of your folder list (`.pikpak-sync-encrypted.json`). Leave it. Empty folders left behind in
+`PC-Mirror` (for example `PC-Mirror/C-Users`) can be deleted in PikPak.
 
 ## Cleaning up after the old version
 
@@ -456,3 +521,6 @@ hand, removes them.)
 - A new file is safe in PikPak only after the sync that uploaded it.
 - Encrypted folders: the readable copies of files deleted in PikPak sit on this PC for 30 days.
 - Files kept in the PC-side 30-day folder are lost if the disk is lost ([RECOVERY.md](RECOVERY.md)).
+- A synced folder whose PC path is longer than about 108 characters fails to sync, every time, with an error
+  (rclone's own record file for it gets a name that is too long for Windows). Nothing is lost. Use a shorter path.
+- Encrypted folders: a file deleted on the PC goes to PikPak's trash, not to a 30-day folder.

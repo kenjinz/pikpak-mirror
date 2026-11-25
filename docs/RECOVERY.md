@@ -20,8 +20,8 @@ manager **and** on paper, like the pair.
 | This PC's existing encrypted storage (made with `Install.ps1`) | The **password and salt** pair. **Settings, Show recovery key** shows both. |
 
 **Without the crypt password and salt (or the recovery key) the encrypted folders cannot be opened by anyone,
-ever.** Keep it somewhere other than this PC. The synced folders (`PC-Mirror`, `PC-Holding`) only need the PikPak
-login.
+ever.** Keep it somewhere other than this PC. The synced folders (readable in `PC-Mirror`, and `PC-Holding`) only
+need the PikPak login.
 
 If the old Windows disk is still readable, its `C:\Users\<you>\AppData\Roaming\rclone\rclone.conf` also holds
 both keys, in obscured form: `rclone config show private` on a PC using that file, and `rclone reveal <value>`
@@ -30,7 +30,10 @@ turns an obscured value back into the original. Treat that file as a secret.
 ## 1. Install and sign in on the new PC
 
 1. Copy the project folder to the new PC (for example `G:\pikpak-mirror`). Open `config\mirror.config.psd1` and
-   check it: if the drive letters changed, fix `LocalHolding`, `StateDir` and the `Local` paths of your folders.
+   check it. A folder's place in PikPak follows its path, drive letter first (`D:\Music` is `PC-Mirror/D/Music`),
+   so give the drives the same letters as before if you can (Windows **Disk Management**, *Change Drive Letter
+   and Paths*). Otherwise `E:\Music` is a new, empty place in PikPak: restore those folders with the command way
+   in step 2 first. If a drive letter changed, also fix `LocalHolding` and `StateDir`.
 2. In PowerShell, in the project folder:
    `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install.ps1`
    - enter the PikPak email and password;
@@ -42,7 +45,10 @@ turns an obscured value back into the original. Treat that file as a secret.
    The sync task is registered **switched off**, so nothing can touch your cloud copy while you restore.
    (The app does the same in its setup: start it, sign in, and enter the recovery key when it asks. See the
    easy way in step 2: the app also restores your folder list by itself.)
-3. Check the key: `rclone lsf private:` should list your encrypted folder names.
+3. Check the key: `rclone lsf private:` should list `.pikpak-sync-encrypted.json` (the encrypted backup of your
+   folder list; `PikPak/PC-Private` holds nothing else). With a wrong key it lists nothing (rclone only prints a
+   NOTICE that it skipped an undecryptable name). Your encrypted folders themselves are in `PikPak/PC-Mirror`,
+   see step 2.
 
 ## 2. Bring the folders back
 
@@ -54,7 +60,7 @@ come back. There is no list to confirm.
 2. If PikPak holds encrypted folders and this PC's rclone has no key that opens them, the app asks for your
    **recovery key**. Type the 30-character key, with or without spaces. If your encrypted storage came from
    `Install.ps1`, click **My key is a password and a salt** and type the saved password and salt instead. The app
-   checks the key against your encrypted folders: a wrong key is refused, and nothing is changed. **I don't have
+   checks the key against your encrypted data in PikPak: a wrong key is refused, and nothing is changed. **I don't have
    my key** skips this step (see below).
    If this PC already has a `private` remote that opens your encrypted folders, setup uses it without asking.
    If this PC's rclone already has a different key that doesn't open your data, setup refuses and says to remove
@@ -89,10 +95,11 @@ What the backup holds, and what it does not:
 - It does not hold the **names or paths of encrypted folders** in readable form. They are saved in a second file
   that PikPak stores encrypted, so only your key opens it.
 - It does not hold sync history, logs or the holding folders.
-- No backup in PikPak (for example, it was never uploaded)? The app finds your folders from the ID files in
+- No backup in PikPak (for example, it was never uploaded)? The app finds your synced folders from the ID files in
   your PikPak folders and shows them as a list with ticks, as before. Untick what you don't want, use
   **Choose place...** for a folder whose drive is missing, and click **Restore**. Your settings are then the
-  defaults.
+  defaults. Encrypted folders are not found this way: add each one again at its old path (see the fallback
+  below).
 
 **If you skipped the recovery key.** When the folder list backup was found, a synced folder that holds an
 encrypted folder (for example `D:\Documents` with `D:\Documents\Private` inside) is restored **paused**, so it
@@ -110,8 +117,8 @@ To resume a paused folder:
 
 1. Go to **Settings**, **Encryption**, and click **Enter recovery key...**. The box takes the same two
    forms of the key.
-2. Restore the encrypted folders it offers. If there is no list, press **Show** next to **Encrypted folders in PikPak that aren't on this PC**, then
-   **Reconnect...** on each one.
+2. Restore the encrypted folders it offers. If there is no list, add each encrypted folder again at its old
+   path with **Add an encrypted folder** on Home (its place in PikPak follows its path, so it finds its copy).
 3. Click **Check again**. The paused folders resume once their encrypted folders are back.
 
 **The fallback: add the folders again, then repair.** Use this when the restore is not available (for
@@ -122,14 +129,17 @@ of folder.
    synced folder, **Add an encrypted folder** on Home for an encrypted one. The manual
    way: add the lines to `Pairs` and `PrivatePaths` in the config (see [README.md](README.md)), and for the
    encrypted ones run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Confirm-PrivatePaths.ps1` and type `YES`.
-   - A synced folder must use the same `Remote` as before. The app works it out from the folder's path
-     (`D:\Music` becomes `D/Music`, `C:\Users\<you>\Pictures` becomes `C-Users/Pictures`), so add the folder at
-     the same path. If the path is different, use the manual way and write the old `Remote`.
-   - An encrypted folder must have the same `Name` as before: it is the folder name inside `private:`.
+   - Add each folder **at the same path as before**. Its place in PikPak follows its path: `D:\Music` is
+     `PC-Mirror/D/Music`, `C:\Users\<you>\Pictures` is `PC-Mirror/C/Users/<you>/Pictures`, and the encrypted
+     `D:\Personal` is `PC-Mirror/D/<scrambled Personal>`. In the config, a synced folder's `Remote` is that path
+     with the drive letter first and `/` between folders (`D/Music`); any other value is refused. The config
+     also needs the line `Layout = 'tree'`.
+   - An encrypted folder's `Name` is only its label; the PC folder's own name must be the same as before (the
+     scrambled name in PikPak is made from it).
+   - Want a folder at another path? Add it at its old path first and let it sync. Then move it in Explorer and
+     use **Locate...** on Home: it is moved inside PikPak, not uploaded again.
    - The app recognises a folder you add again by its ID file (`.pikpak-sync.json` or `.pikpak-encrypted.json`),
-     so a folder restored with its files keeps its identity. **Settings**, **Encryption**, **Show**
-     lists the encrypted folders in PikPak that aren't on this PC, and **Reconnect...** connects one to an empty folder on this PC
-     with the right name.
+     so a folder restored with its files keeps its identity.
    - A folder you add by hand in the config (no `Id` line) gets its ID when the app starts: the ID in its ID file
      on the PC; without one, the ID in the ID file of its folder in PikPak (so it matches its PikPak copy and the
      first sync is not stopped); without either, a new one. If PikPak can't be reached at that moment, that folder
@@ -148,27 +158,53 @@ of folder.
 
 **The command way: copy with rclone.** Useful for one folder, or when you want the files now.
 
-For a synced folder (each pair in the config maps `Local` to `PikPak/PC-Mirror/<Remote>`: `D/<name>` is
-`D:\<name>`, and `C-Users/<name>` is `C:\Users\<you>\<name>`):
+For a synced folder: `PikPak/PC-Mirror` holds the same tree as the PC, the drive letter first (`D:\Music` is
+`PC-Mirror/D/Music`, `C:\Users\<you>\Pictures` is `PC-Mirror/C/Users/<you>/Pictures`):
 
 ```
 rclone copy "pikpak:PC-Mirror/D/Music" "D:\Music" --progress
-rclone copy "pikpak:PC-Mirror/C-Users/Pictures" "C:\Users\<you>\Pictures" --progress
+rclone copy "pikpak:PC-Mirror/C/Users/<you>/Pictures" "C:\Users\<you>\Pictures" --progress
 ```
 
-Or everything from one drive at once: `rclone copy "pikpak:PC-Mirror/D" "D:\" --progress`.
-
-For an encrypted folder, each `PrivatePaths` entry `@{ Path = 'D:\X'; Name = 'N' }` is stored in `private:N`:
+If a synced folder holds an encrypted folder, its place holds that encrypted folder too, as a folder with a
+scrambled name. A plain `copy` would download it as scrambled files: leave it out with `--exclude`. The
+scrambled name of a folder name comes from `rclone cryptdecode --reverse private: <name>` (it prints the name, a
+tab, then the scrambled name; nothing is read from PikPak). For example, for `D:\Music\Personal`:
 
 ```
-rclone copy "private:N" "D:\X" --progress
+rclone cryptdecode --reverse private: Personal
+rclone copy "pikpak:PC-Mirror/D/Music" "D:\Music" --exclude "/<scrambled name>/**" --progress
 ```
 
+For an encrypted folder deeper down, write its path inside the folder: `--exclude "/Live/<scrambled name>/**"`
+for `D:\Music\Live\Personal`. Use one `--exclude` per encrypted folder.
+
+For an encrypted folder, use the `private` remote with its starting point moved to the place of the folder
+**above** it, then the encrypted folder's own (readable) name. rclone scrambles that name itself, and the key
+stays in rclone's config:
+
+```
+rclone copy "private,remote='pikpak:PC-Mirror/D':Personal" "D:\Personal" --progress
+rclone copy "private,remote='pikpak:PC-Mirror/C/Users/<you>/My Files':Personal" "C:\Users\<you>\My Files\Personal" --progress
+```
+
+Keep the single quotes inside the double quotes exactly as shown.
+
+- Everything inside an encrypted folder comes back readable, except a **synced folder inside it**: its name is
+  readable in PikPak, so this command skips it (rclone prints "Skipping undecryptable dir name"). Copy it
+  separately with `pikpak:`, writing the encrypted folder's part of the path with its scrambled name:
+  `rclone copy "pikpak:PC-Mirror/D/<scrambled Personal>/Shared" "D:\Personal\Shared" --progress` (get
+  `<scrambled Personal>` with `cryptdecode --reverse` as above). An encrypted folder inside that synced folder is
+  left out with `--exclude` as above, and copied with the `private` form, that place as its starting point: `rclone copy "private,remote='pikpak:PC-Mirror/D/<scrambled Personal>/Shared':Locked" "D:\Personal\Shared\Locked" --progress`.
+- Encrypted folders that were in PikPak but on no PC when it was reorganised are in `PC-Mirror/_unconnected`, if
+  you chose to keep them. List them with `rclone lsf "private,remote='pikpak:PC-Mirror/_unconnected':"` and copy
+  one with `rclone copy "private,remote='pikpak:PC-Mirror/_unconnected':<name>" "D:\Restore\<name>" --progress`.
 - `copy` never deletes anything. You can stop with Ctrl+C and run the same command again; it skips what is
   already there.
 - Downloads count against PikPak's monthly app quota (about 1 TB/month on Premium). For very large restores add
   `--max-transfer 200G` and continue the next day, or copy the most important folders first.
-- Small empty files named `RCLONE_TEST` come along. They are part of the sync; leave them.
+- Small files named `RCLONE_TEST` and `.pikpak-id` (and `.pikpak-sync.json` / `.pikpak-encrypted.json`) come
+  along. They are part of the sync; leave them.
 - After a `copy`, add the folder in the app (or the config) as in the normal way above. The first sync merges.
   Files you restored with `rclone copy` keep their dates, so they are not uploaded again.
 
@@ -180,11 +216,13 @@ file**. By hand:
 ```
 rclone lsf pikpak:PC-Holding                       # list the dates
 rclone copy "pikpak:PC-Holding/2026-10-20/Music" "D:\Restore\Music 2026-10-20" --progress
-rclone copy "private:_holding/2026-10-20" "D:\Restore\Private 2026-10-20" --progress
 ```
 
-- `pikpak:PC-Holding` holds files of synced folders that were deleted or replaced **on the PC**.
-  `private:_holding` holds the same for encrypted folders (stored encrypted, shown readable through `private:`).
+- `pikpak:PC-Holding` holds files of synced folders that were deleted or replaced **on the PC**
+  (`PC-Holding/<date>/<folder Name>/...`).
+- Files of encrypted folders deleted **on the PC** have no dated folder: they went to PikPak's trash, under
+  their scrambled names. Restore them from the trash in the PikPak app, back into their scrambled folder, while
+  PikPak still keeps them; the next sync brings them back to the PC.
 - Files deleted or replaced **in PikPak** are kept on the old PC, in `LocalHolding` (`D:\.pikpak-holding\<date>\...`,
   for encrypted folders `D:\.pikpak-holding\<date>\_private\<Name>\...`). **They are lost with the disk.** If the
   old disk is still readable, copy from it with Explorer.
@@ -206,6 +244,9 @@ contains a single quote `'`, type it twice: `it's` becomes `'it''s'`.
 rclone config create pikpak pikpak user 'you@example.com' pass 'your PikPak password' --obscure
 rclone config create private crypt remote pikpak:PC-Private filename_encryption standard directory_name_encryption true password 'crypt password' password2 'crypt salt' --obscure
 ```
+
+The `private` remote is based on `pikpak:PC-Private` on purpose, even though your encrypted folders are in
+`PC-Mirror`: it carries the key, and the commands in step 2 move its starting point per folder.
 
 If a password or salt contains a double quote `"` or ends with a backslash `\`, Windows PowerShell cannot pass it
 to rclone correctly. In that case run `rclone config` instead and answer its questions: `n` for a new remote,
