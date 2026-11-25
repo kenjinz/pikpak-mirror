@@ -1965,49 +1965,134 @@ function Get-GuiRemotePrivateNames {
     @(@($x.Output) | ForEach-Object { ([string]$_).TrimEnd('/') } | Where-Object { Test-EncryptedFolderName $_ })
 }
 
-function Get-GuiRemotePrivateInfo {
-    # What ties an encrypted folder in PikPak to a configured one: @{ Id; Connected } (Connected = the configured
-    # folder or $null). By ID when the folder has an ID file there, by Name when it has none. A marker that cannot
-    # be read is remote-failed: "not connected" must never be a guess.
-    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Name)
-    $remote = [string]$Ctx.Config.PrivateRemote + ':' + $Name
-    $r = Invoke-GuiRclone -RcloneArgs @('cat', ($remote + '/' + (Get-FolderMarkerName -Kind 'private')))
-    $found = ConvertTo-RemoteMarkerResult -Result $r
-    if ($found.Failed) {
-        Write-GuiLog $Ctx.Config ('Reading the ID file of {0} failed (exit {1}): {2}' -f $remote, $r.ExitCode, (@($r.Errors) -join ' '))
-        throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
+function Assert-GuiTreeLayout {
+    # The Settings list, download, delete and reconnect of encrypted folders look in the PikPak tree; before the
+    # one-time reorganisation (the box on Home) the folders still sit in the old layout, so they are refused.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    if ([string]$Ctx.Config['Layout'] -cne 'tree') {
+        throw (New-GuiException 'refused' 'Your PikPak folders still have the old layout. Reorganise them first (the box on Home), then try again.')
     }
-    $id = $null
-    if ($found.Found -and -not $found.Marker.ContainsKey('Invalid')) { $id = [string]$found.Marker.Id }
-    # A configured encrypted folder always syncs into <PrivateRemote>:<its Name>, so that folder is in use whatever
-    # its ID file says; an entry with the ID file's ID also owns it.
-    $owner = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq 'private' -and [string]$_.Name -ieq $Name }) | Select-Object -First 1
-    if ($null -eq $owner -and $null -ne $id) { $owner = Find-GuiFolderById -Config $Ctx.Config -Id $id }
-    @{ Id = $id; Connected = $owner }
 }
 
-function Assert-GuiRemotePrivateName {
-    param([string]$Name)
-    if (-not (Test-EncryptedFolderName $Name)) {
-        throw (New-GuiException 'bad-request' ("'{0}' isn't the name of an encrypted folder in PikPak." -f $Name))
+function Test-GuiSameRawPath {
+    # $true when two places below the mirror root are the same: PikPak may spell the drive segment 'd' where the
+    # config has 'D', so that segment is compared without case; every other segment exactly.
+    param([string]$A, [string]$B)
+    $i = $A.IndexOf('/')
+    $j = $B.IndexOf('/')
+    if ($i -lt 0 -or $j -lt 0) { return ($i -lt 0 -and $j -lt 0 -and $A.Equals($B, [StringComparison]::OrdinalIgnoreCase)) }
+    $A.Substring(0, $i).Equals($B.Substring(0, $j), [StringComparison]::OrdinalIgnoreCase) -and
+        [string]::Equals($A.Substring($i), $B.Substring($j), [StringComparison]::Ordinal)
+}
+
+function Format-GuiEncryptedPlace {
+    # A found folder's place as the app shows it: 'PC-Mirror/D/Parent/<encrypted: Locked>'. -Parts: the drive (or
+    # '_unconnected') first, then each segment, decrypted where it decrypts; -Flags: one char per segment after the
+    # first, '1' = that segment is decrypted. Goes to the app only, never to a log.
+    param([Parameter(Mandatory)][string]$MirrorRoot, [Parameter(Mandatory)][string[]]$Parts, [AllowEmptyString()][string]$Flags = '')
+    $segs = New-Object System.Collections.Generic.List[string]
+    $segs.Add($MirrorRoot)
+    for ($i = 0; $i -lt $Parts.Count; $i++) {
+        if ($i -ge 1 -and $i -le $Flags.Length -and $Flags.Substring($i - 1, 1) -ceq '1') { $segs.Add(('<encrypted: {0}>' -f $Parts[$i])) }
+        else { $segs.Add([string]$Parts[$i]) }
     }
+    $segs.ToArray() -join '/'
+}
+
+function Get-GuiRemoteEncryptedRows {
+    # The encrypted folders in the PikPak tree, each with the configured folder it is connected to:
+    # @(@{ Found = <Find-RemoteEncryptedFolders item>; Connected = <Get-SyncFolders item or $null> }), emitted unrolled
+    # (wrap in @()). Connected: the configured encrypted folder whose place (Get-RawTreePath) is the found place, else
+    # the one whose Id is the one in the folder's marker. The encrypted names of the configured folders are fetched in
+    # one call first. A failed search or name lookup is remote-failed; the log never holds a decrypted name (a
+    # crypt-names-failed message names the folder, so only a message without a name is kept).
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $cfg = $Ctx.Config
+    $failed = "Your encrypted folders in PikPak couldn't be listed. Try again."
+    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'encrypted-search'
+
+    $places = New-Object System.Collections.Generic.List[object]
+    try {
+        $entries = @(Get-TreeEntries -Config $cfg)
+        $configured = @(Get-SyncFolders -Config $cfg | Where-Object { $_.Kind -eq 'private' })
+        $need = New-Object System.Collections.Generic.List[string]
+        foreach ($f in $configured) {
+            foreach ($seg in @(Get-TreePlaceSegments -Entries $entries -Path ([string]$f.Local))) { if ($seg.Encrypted) { $need.Add([string]$seg.Name) } }
+        }
+        $names = $null
+        if ($need.Count -gt 0) { $names = ConvertTo-EncryptedNames -Config $cfg -Names $need.ToArray() -LogFile $log }
+        foreach ($f in $configured) {
+            $places.Add(@{ Folder = $f; Raw = (Get-RawTreePath -Config $cfg -Path ([string]$f.Local) -Entries $entries -Names $names) })
+        }
+    }
+    catch {
+        $detail = ''
+        if ([string]$_.Exception.Message -match '^crypt-names-failed: rclone cryptdecode exited with code \d+$') { $detail = ' (' + $_.Exception.Message + ')' }
+        Write-GuiLog $cfg ('Working out where your encrypted folders belong in PikPak failed' + $detail + '.')
+        throw (New-GuiException 'remote-failed' $failed)
+    }
+
+    $found = $null
+    try { $found = @(Find-RemoteEncryptedFolders -Config $cfg -LogFile $log) }
+    catch {
+        Write-GuiLog $cfg ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message)
+        throw (New-GuiException 'remote-failed' $failed)
+    }
+
+    foreach ($item in $found) {
+        $connected = $null
+        foreach ($p in $places) { if (Test-GuiSameRawPath ([string]$p.Raw) ([string]$item.RawPath)) { $connected = $p.Folder; break } }
+        if ($null -eq $connected -and -not [string]::IsNullOrEmpty([string]$item.Id)) { $connected = Find-GuiFolderById -Config $cfg -Id ([string]$item.Id) }
+        @{ Found = $item; Connected = $connected }
+    }
+}
+
+function Get-GuiRemoteEncryptedRow {
+    # The row of Get-GuiRemoteEncryptedRows whose found place is exactly $RawPath, from a fresh search. A bad raw
+    # path is bad-request; one the search no longer finds is not-found (the app's list is out of date).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$RawPath)
+    if (-not (Test-RemoteRawPath -RawPath $RawPath)) {
+        throw (New-GuiException 'bad-request' "That isn't an encrypted folder in PikPak.")
+    }
+    $row = @(Get-GuiRemoteEncryptedRows -Ctx $Ctx | Where-Object { [string]$_.Found.RawPath -ceq $RawPath }) | Select-Object -First 1
+    if ($null -eq $row) {
+        throw (New-GuiException 'not-found' 'That encrypted folder is no longer in PikPak. Press Show again.')
+    }
+    $row
 }
 
 function Invoke-GuiActionPrivateRemoteList {
-    # The encrypted folders in PikPak, and the configured folder each is connected to. Changes nothing.
+    # The encrypted folders in PikPak, at their places in the tree, and the configured folder each is connected to.
+    # Changes nothing. The decrypted names go to the app only.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     Assert-GuiPrivateRemote -Ctx $Ctx
+    Assert-GuiTreeLayout -Ctx $Ctx
+    $cfg = $Ctx.Config
+    $mirrorRoot = [string]$cfg['MirrorRoot']
     $folders = New-Object System.Collections.Generic.List[object]
-    foreach ($n in @(Get-GuiRemotePrivateNames -Ctx $Ctx)) {
-        $info = Get-GuiRemotePrivateInfo -Ctx $Ctx -Name $n
+    foreach ($row in @(Get-GuiRemoteEncryptedRows -Ctx $Ctx)) {
+        $f = $row.Found
         $bytes = $null
-        $sz = Invoke-GuiRclone -RcloneArgs @('size', ([string]$Ctx.Config.PrivateRemote + ':' + $n), '--json')
+        $sz = Invoke-GuiRclone -RcloneArgs @('size', (Join-RemotePath ([string]$cfg['Remote']) @($mirrorRoot, [string]$f.RawPath)), '--json')
         if ($sz.ExitCode -eq 0) {
             try { $bytes = [long]((@($sz.Output) -join "`n" | ConvertFrom-Json -ErrorAction Stop).bytes) } catch { $bytes = $null }
         }
         $conn = $null; $paused = $false
-        if ($null -ne $info.Connected) { $conn = [string]$info.Connected.Local; $paused = [bool]$info.Connected.Paused }
-        $folders.Add(@{ name = $n; bytes = $bytes; id = $info.Id; connectedTo = $conn; paused = $paused })
+        if ($null -ne $row.Connected) { $conn = [string]$row.Connected.Local; $paused = [bool]$row.Connected.Paused }
+        $label = [string]$f.Leaf
+        if (-not [string]::IsNullOrEmpty([string]$f.Label)) { $label = [string]$f.Label }
+        $folders.Add(@{
+                name        = [string]$f.Leaf
+                label       = $label
+                rawPath     = [string]$f.RawPath
+                place       = (Format-GuiEncryptedPlace -MirrorRoot $mirrorRoot -Parts ([string[]]$f.Parts) -Flags ([string]$f.Flags))
+                pikpak      = ($mirrorRoot + '/' + [string]$f.RawPath)
+                bytes       = $bytes
+                id          = $f.Id
+                connectedTo = $conn
+                paused      = $paused
+                unconnected = [bool]$f.Unconnected
+            })
     }
     @{ folders = $folders.ToArray() }
 }
@@ -2039,10 +2124,11 @@ function Invoke-GuiActionPrivatePikpakNames {
 }
 
 function Invoke-GuiActionPrivateDownload {
-    # Starts a download of one encrypted folder of PikPak into a new or empty folder, detached (like repair).
+    # Starts a download of one encrypted folder of PikPak (found by its raw path) into a new or empty folder,
+    # detached (like repair).
     param([Parameter(Mandatory)][hashtable]$Ctx)
-    $name = [string](Get-GuiArg $Ctx 'name' '')
-    Assert-GuiRemotePrivateName $name
+    $raw = [string](Get-GuiArg $Ctx 'rawPath' '')
+    if (-not (Test-RemoteRawPath -RawPath $raw)) { throw (New-GuiException 'bad-request' "That isn't an encrypted folder in PikPak.") }
     $target = Get-GuiPathArg $Ctx 'path'
     if (Test-Path -LiteralPath $target -PathType Leaf) {
         throw (New-GuiException 'refused' ('{0} is a file. Choose a folder that is empty or does not exist yet.' -f $target))
@@ -2053,43 +2139,44 @@ function Invoke-GuiActionPrivateDownload {
     $inside = Get-DownloadTargetProblem -Config $Ctx.Config -Target $target
     if ($null -ne $inside) { throw (New-GuiException 'refused' $inside) }
     Assert-GuiPrivateRemote -Ctx $Ctx
-    if (@(Get-GuiRemotePrivateNames -Ctx $Ctx | Where-Object { $_ -ceq $name }).Count -eq 0) {
-        throw (New-GuiException 'not-found' ("There is no encrypted folder '{0}' in PikPak." -f $name))
-    }
+    Assert-GuiTreeLayout -Ctx $Ctx
+    $null = Get-GuiRemoteEncryptedRow -Ctx $Ctx -RawPath $raw
+    $pikpak = [string]$Ctx.Config['MirrorRoot'] + '/' + $raw
     $script = Join-Path $Ctx.RepoRoot 'scripts\Copy-EncryptedFolder.ps1'
     $cfgFull = [IO.Path]::GetFullPath($Ctx.ConfigPath)
-    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) + ' -Name ' + (ConvertTo-ProcessArgument $name) + ' -Target ' + (ConvertTo-ProcessArgument $target)
-    if (Test-GuiPreview $Ctx) { return @{ started = $false; preview = @(("Would download '{0}' to {1}: conhost.exe {2}" -f $name, $target, $line)) } }
-    Write-GuiLog $Ctx.Config ("Downloading the encrypted folder '{0}' to {1}" -f $name, $target)
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) + ' -RawPath ' + (ConvertTo-ProcessArgument $raw) + ' -Target ' + (ConvertTo-ProcessArgument $target)
+    if (Test-GuiPreview $Ctx) { return @{ started = $false; preview = @(("Would download the encrypted folder at {0} to {1}: conhost.exe {2}" -f $pikpak, $target, $line)) } }
+    Write-GuiLog $Ctx.Config ('Downloading the encrypted folder at {0} to {1}' -f $pikpak, $target)
     Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line
     @{ started = $true }
 }
 
 function Invoke-GuiActionPrivateDeleteRemote {
-    # Deletes exactly private:<name> in PikPak (it goes to PikPak's trash), for a folder no configured folder uses.
+    # Deletes the scrambled folder of one encrypted folder in PikPak (found by its raw path; it goes to PikPak's
+    # trash) through the plain remote, for a folder no configured folder uses.
     param([Parameter(Mandatory)][hashtable]$Ctx)
-    $name = [string](Get-GuiArg $Ctx 'name' '')
-    Assert-GuiRemotePrivateName $name
+    $raw = [string](Get-GuiArg $Ctx 'rawPath' '')
+    if (-not (Test-RemoteRawPath -RawPath $raw)) { throw (New-GuiException 'bad-request' "That isn't an encrypted folder in PikPak.") }
     Assert-GuiPrivateRemote -Ctx $Ctx
+    Assert-GuiTreeLayout -Ctx $Ctx
     Assert-GuiNotSyncing $Ctx
-    if (@(Get-GuiRemotePrivateNames -Ctx $Ctx | Where-Object { $_ -ceq $name }).Count -eq 0) {
-        throw (New-GuiException 'not-found' ("There is no encrypted folder '{0}' in PikPak." -f $name))
+    $row = Get-GuiRemoteEncryptedRow -Ctx $Ctx -RawPath $raw
+    if ($null -ne $row.Connected) {
+        $label = [string]$row.Found.Leaf
+        if (-not [string]::IsNullOrEmpty([string]$row.Found.Label)) { $label = [string]$row.Found.Label }
+        throw (New-GuiException 'refused' ("'{0}' is connected to {1}. Stop syncing it first." -f $label, $row.Connected.Local))
     }
-    $info = Get-GuiRemotePrivateInfo -Ctx $Ctx -Name $name
-    if ($null -ne $info.Connected) {
-        throw (New-GuiException 'refused' ("'{0}' is connected to {1}. Stop syncing it first." -f $name, $info.Connected.Local))
-    }
-    $target = [string]$Ctx.Config.PrivateRemote + ':' + $name
+    $target = Join-RemotePath ([string]$Ctx.Config['Remote']) @([string]$Ctx.Config['MirrorRoot'], $raw)
     if (Test-GuiPreview $Ctx) {
-        return @{ deleted = $false; preview = @(("Would delete '{0}' in PikPak ({1}). It goes to PikPak's trash." -f $name, $target)) }
+        return @{ deleted = $false; preview = @(("Would delete the encrypted folder at {0} in PikPak. It goes to PikPak's trash." -f $target)) }
     }
-    $log = New-RunLogFile -Context @{ StateDir = $Ctx.Config.StateDir; Now = $Ctx.Now; LogCounter = 0 } -Label ('delete-private-' + $name)
+    $log = New-RunLogFile -Context @{ StateDir = $Ctx.Config.StateDir; Now = $Ctx.Now; LogCounter = 0 } -Label 'delete-encrypted'
     $purge = [string[]](New-PurgeArgs -Target $target -LogFile $log)
     Write-GuiLog $Ctx.Config ('Deleting {0} in PikPak (rclone purge, log {1})' -f $target, $log)
     $p = Invoke-Rclone -Arguments $purge
     Write-GuiLog $Ctx.Config ('Delete of {0} ended with exit {1}' -f $target, $p.ExitCode)
     if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3) {
-        throw (New-GuiException 'remote-failed' ("'{0}' couldn't be deleted in PikPak. Try again." -f $name))
+        throw (New-GuiException 'remote-failed' "The encrypted folder couldn't be deleted in PikPak. Try again.")
     }
     @{ deleted = $true }
 }

@@ -2094,162 +2094,256 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
     }
 
     Context 'private.remoteList, private.download and private.deleteRemote' {
+        BeforeAll {
+            function New-EncFound {
+                # A Find-RemoteEncryptedFolders item. -Place: the plain parent place ('C/Users/x'); the raw leaf is
+                # -Raw, else 'enc-<Leaf>'. -Unconnected puts it in _unconnected.
+                param([string]$Place, [string]$Leaf, [string]$Raw, [string]$Id, [string]$Label, [switch]$Unconnected)
+                if ([string]::IsNullOrEmpty($Raw)) { $Raw = 'enc-' + $Leaf }
+                if ($Unconnected) { $first = @('_unconnected') } else { $first = @($Place.Split('/')) }
+                $parts = @($first) + @($Leaf)
+                $flags = ('0' * ($first.Count - 1)) + '1'
+                @{
+                    RawPath = ((@($first) + @($Raw)) -join '/'); Parts = [string[]]$parts; Flags = $flags; Leaf = $Leaf
+                    Unconnected = [bool]$Unconnected; Id = $(if ($Id) { $Id } else { $null }); Label = $(if ($Label) { $Label } else { $null }); LastPath = $null
+                }
+            }
+        }
         BeforeEach {
-            $script:markers = @{}
-            $script:lsfCode = 0
-            $script:sizes = @{ Photos = 100; Secret = 2048; Loose = 5 }
+            $script:sizes = @{}
+            $script:found = @()
+            $script:names = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+            Mock Write-GuiLog { }
+            Mock Find-RemoteEncryptedFolders { $script:found }
+            Mock ConvertTo-EncryptedNames {
+                $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) { $t[$n] = 'enc-' + $n }
+                $t
+            }
             Mock Invoke-GuiRclone {
                 $a = $RcloneArgs
                 if ($a[0] -eq 'listremotes') { return (New-RcloneResult -Output @('pikpak:', 'private:')) }
-                if ($a[0] -eq 'lsf') {
-                    if ($script:lsfCode -ne 0) { return (New-RcloneResult -ExitCode $script:lsfCode -Errors @('boom')) }
-                    return (New-RcloneResult -Output @('Photos/', 'Secret/', '_holding/', 'Loose/'))
-                }
-                if ($a[0] -eq 'cat') {
-                    $n = ($a[1] -replace '^private:', '') -replace '/\.pikpak-encrypted\.json$', ''
-                    if ($script:markers.ContainsKey($n)) { return (New-RcloneResult -Output @($script:markers[$n])) }
-                    return (New-RcloneResult -ExitCode 3)
-                }
                 if ($a[0] -eq 'size') {
-                    $n = $a[1] -replace '^private:', ''
-                    return (New-RcloneResult -Output @(('{"count":2,"bytes":' + [long]$script:sizes[$n] + '}')))
+                    $raw = $a[1] -replace '^pikpak:PC-Mirror/', ''
+                    if (-not $script:sizes.ContainsKey($raw)) { return (New-RcloneResult -ExitCode 1 -Errors @('boom')) }
+                    return (New-RcloneResult -Output @(('{"count":2,"bytes":' + [long]$script:sizes[$raw] + '}')))
                 }
                 throw ('unexpected rclone call: ' + ($a -join ' '))
             }
         }
-        It 'lists folders: connected by id, by name without a marker, _holding dropped, sizes and paused' {
-            $s = New-TestSetup -Private
-            $idSecret = New-FolderId
-            $sec = Join-Path $s.Root 'SecretHere'
-            New-Item -ItemType Directory -Path $sec -Force | Out-Null
-            $photos = $s.Photos
-            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Paused = $true }, @{ Path = $sec; Name = 'Renamed'; Id = $idSecret }) }
-            $script:markers['Secret'] = (New-MarkerJson $idSecret 'encrypted')
-            $script:markers['Loose'] = (New-MarkerJson (New-FolderId) 'encrypted')
+        It 'remoteList lists encrypted folders at their tree places: name, place, PikPak path, size, connection' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $script:found = @(
+                (New-EncFound -Place $parentPlace -Leaf 'Photos'),
+                (New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected -Id (New-FolderId) -Label 'Kept label')
+            )
+            $script:sizes[$script:found[0].RawPath] = 100
+            $script:sizes[$script:found[1].RawPath] = 5
             $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
             $r.ok | Should -BeTrue
             $f = @($r.data.folders)
-            @($f.name) | Should -Be @('Photos', 'Secret', 'Loose')
+            $f.Count | Should -Be 2
+            $f[0].name | Should -Be 'Photos'
+            $f[0].label | Should -Be 'Photos'
+            $f[0].connectedTo | Should -Be $s.Photos
+            $f[0].paused | Should -BeFalse
+            $f[0].unconnected | Should -BeFalse
+            $f[0].rawPath | Should -BeExactly ($parentPlace + '/enc-Photos')
+            $f[0].place | Should -BeExactly ('PC-Mirror/' + $parentPlace + '/<encrypted: Photos>')
+            $f[0].pikpak | Should -BeExactly ('PC-Mirror/' + $parentPlace + '/enc-Photos')
+            $f[0].bytes | Should -Be 100
+            $f[1].name | Should -Be 'Kept'
+            $f[1].label | Should -Be 'Kept label'
+            $f[1].unconnected | Should -BeTrue
+            $f[1].connectedTo | Should -BeNullOrEmpty
+            $f[1].id | Should -Be $script:found[1].Id
+            $f[1].place | Should -BeExactly 'PC-Mirror/_unconnected/<encrypted: Kept>'
+            $f[1].pikpak | Should -BeExactly 'PC-Mirror/_unconnected/zq9k2'
+            $f[1].bytes | Should -Be 5
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'size' -and $RcloneArgs[1] -eq 'pikpak:PC-Mirror/_unconnected/zq9k2' -and $RcloneArgs -contains '--json' }
+            Should -Invoke Find-RemoteEncryptedFolders -Times 1 -Exactly
+        }
+        It 'remoteList compares the drive letter without case and the rest exactly' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $lowerDrive = $parentPlace.Substring(0, 1).ToLowerInvariant() + $parentPlace.Substring(1)
+            $script:found = @((New-EncFound -Place $lowerDrive -Leaf 'Photos'))
+            $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
+            @($r.data.folders)[0].connectedTo | Should -Be $s.Photos
+            # a different spelling after the drive letter is another folder
+            $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos' -Raw 'ENC-PHOTOS'))
+            $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
+            @($r.data.folders)[0].connectedTo | Should -BeNullOrEmpty
+        }
+        It 'remoteList connects a folder by its ID when it sits at another place; bytes is null when the size is unknown' {
+            $s = New-TestSetup -Private -Tree
+            $id = New-FolderId
+            $photos = $s.Photos
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Id = $id; Paused = $true }) }
+            $script:found = @((New-EncFound -Leaf 'Moved' -Raw 'mv3x9' -Unconnected -Id $id))
+            $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
+            $f = @($r.data.folders)
             $f[0].connectedTo | Should -Be $s.Photos
             $f[0].paused | Should -BeTrue
-            $f[0].bytes | Should -Be 100
-            $f[0].id | Should -BeNullOrEmpty
-            $f[1].connectedTo | Should -Be $sec
-            $f[1].paused | Should -BeFalse
-            $f[1].id | Should -Be $idSecret
-            $f[1].bytes | Should -Be 2048
-            $f[2].connectedTo | Should -BeNullOrEmpty
-            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'private:' -and $RcloneArgs -contains '--dirs-only' }
-            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'size' -and $RcloneArgs[1] -eq 'private:_holding' }
-            Should -Invoke Invoke-GuiRclone -Times 1 -ParameterFilter { $RcloneArgs[0] -eq 'size' -and $RcloneArgs[1] -eq 'private:Loose' -and $RcloneArgs -contains '--json' }
+            $f[0].bytes | Should -BeNullOrEmpty
+            $f[0].label | Should -Be 'Moved'
         }
-        It 'a configured folder is connected by its Name even when the remote marker has another id (delete refused)' {
+        It 'remoteList on the old layout is refused and searches nothing' {
             $s = New-TestSetup -Private
-            $script:markers['Photos'] = (New-MarkerJson (New-FolderId) 'encrypted')
             $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
-            @($r.data.folders | Where-Object { $_.name -eq 'Photos' })[0].connectedTo | Should -Be $s.Photos
-            Mock Invoke-Rclone { throw 'purge must not run' }
-            (Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Photos' }) $s.Path).error.code | Should -Be 'refused'
-            Should -Invoke Invoke-Rclone -Times 0
-        }
-        It 'a configured entry without an Id and a remote marker present is connected; delete refused' {
-            $s = New-TestSetup -Private
-            $script:markers['Photos'] = (New-MarkerJson (New-FolderId) 'encrypted')
-            (Get-TestPriv $s 'Photos').Id | Should -BeNullOrEmpty
-            Mock Invoke-Rclone { throw 'purge must not run' }
-            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Photos' }) $s.Path
             $r.error.code | Should -Be 'refused'
-            Should -Invoke Invoke-Rclone -Times 0
+            $r.error.message | Should -Be 'Your PikPak folders still have the old layout. Reorganise them first (the box on Home), then try again.'
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -ne 'listremotes' }
         }
-        It 'listing drops names that are not valid folder names' {
-            $s = New-TestSetup -Private
-            Mock Invoke-GuiRclone { if ($RcloneArgs[0] -eq 'lsf') { return (New-RcloneResult -Output @('Photos/', ' Pad/', 'a:b/', '_holding/')) }; if ($RcloneArgs[0] -eq 'cat') { return (New-RcloneResult -ExitCode 3) }; if ($RcloneArgs[0] -eq 'size') { return (New-RcloneResult -Output @('{"bytes":1}')) }; New-RcloneResult -Output @('private:') }
-            @((Invoke-Req (New-Req 'private.remoteList') $s.Path).data.folders.name) | Should -Be @('Photos')
+        It 'remoteList needs a recovery key' {
+            $s = New-TestSetup -Private -Tree
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+            (Invoke-Req (New-Req 'private.remoteList') $s.Path).error.code | Should -Be 'refused'
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0
         }
-        It 'a listing failure is remote-failed' {
-            $s = New-TestSetup -Private
-            $script:lsfCode = 1
+        It 'remoteList: a failed search is remote-failed and no log line names a decrypted folder' {
+            $s = New-TestSetup -Private -Tree
+            Mock Find-RemoteEncryptedFolders { throw 'encrypted-search-failed: rclone lsf exit code 1 for pikpak:PC-Mirror' }
             $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
             $r.error.code | Should -Be 'remote-failed'
             $r.error.message | Should -Be "Your encrypted folders in PikPak couldn't be listed. Try again."
+            Should -Invoke Write-GuiLog -Times 1 -ParameterFilter { $Message -match 'exit 1|exit code 1' }
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
         }
-        It 'a marker that cannot be read fails the list' {
-            $s = New-TestSetup -Private
-            Mock Invoke-GuiRclone { if ($RcloneArgs[0] -eq 'cat') { return (New-RcloneResult -ExitCode 1) }; if ($RcloneArgs[0] -eq 'lsf') { return (New-RcloneResult -Output @('Photos/')) }; New-RcloneResult -Output @('pikpak:', 'private:') }
-            (Invoke-Req (New-Req 'private.remoteList') $s.Path).error.code | Should -Be 'remote-failed'
+        It 'remoteList: a failed name lookup is remote-failed and neither the envelope nor a log line holds the name' {
+            $s = New-TestSetup -Private -Tree
+            Mock ConvertTo-EncryptedNames { throw "crypt-names-failed: no encrypted name returned for 'Photos'" }
+            $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -Be "Your encrypted folders in PikPak couldn't be listed. Try again."
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0
         }
-        It 'needs a recovery key' {
-            $s = New-TestSetup -Private
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
-            (Invoke-Req (New-Req 'private.remoteList') $s.Path).error.code | Should -Be 'refused'
+        It 'remoteList: a configured folder whose encrypted name is missing is remote-failed without the name' {
+            $s = New-TestSetup -Private -Tree
+            Mock ConvertTo-EncryptedNames { New-Object System.Collections.Hashtable ([StringComparer]::Ordinal) }
+            $r = Invoke-Req (New-Req 'private.remoteList') $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -Not -Match 'Photos'
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
         }
-        It 'download refuses a target that is not empty or not a drive path, and a bad name' {
-            $s = New-TestSetup -Private
+        It 'download starts Copy-EncryptedFolder.ps1 detached with -RawPath and logs only the raw path' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            Mock Start-GuiDetached { }
+            $new = Join-Path $s.Root 'NewFolder'
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = $new }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
+                $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and $Arguments -match 'Copy-EncryptedFolder\.ps1' -and $Arguments -match ' -RawPath _unconnected/zq9k2 ' -and $Arguments.Contains($new)
+            }
+            Should -Invoke Write-GuiLog -Times 1 -ParameterFilter { $Message -match 'zq9k2' -and $Message.Contains($new) }
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Kept' }
+        }
+        It 'download refuses a bad raw path (bad-request), one no longer in PikPak (not-found), a non-empty target, and starts nothing' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            $new = Join-Path $s.Root 'NewFolder'
+            foreach ($bad in @('', '../x', 'a\b', '/x', 'x//y', ' x', 'a/./b', 'a/b/', 'a:b', 'a*b')) {
+                $r = Invoke-Req (New-Req 'private.download' @{ rawPath = $bad; path = $new }) $s.Path
+                $r.ok | Should -BeFalse
+                $r.error.code | Should -Be 'bad-request'
+            }
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/other'; path = $new }) $s.Path
+            $r.error.code | Should -Be 'not-found'
+            $r.error.message | Should -Be 'That encrypted folder is no longer in PikPak. Press Show again.'
+            # the raw path is matched exactly, not by case
+            (Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/ZQ9K2'; path = $new }) $s.Path).error.code | Should -Be 'not-found'
             $full = Join-Path $s.Root 'Full'
             New-Item -ItemType Directory -Path $full -Force | Out-Null
             [IO.File]::WriteAllText((Join-Path $full 'a.txt'), 'x')
-            (Invoke-Req (New-Req 'private.download' @{ name = 'Secret'; path = $full }) $s.Path).error.code | Should -Be 'refused'
+            (Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = $full }) $s.Path).error.code | Should -Be 'refused'
             $file = Join-Path $s.Root 'afile.txt'
             [IO.File]::WriteAllText($file, 'x')
-            (Invoke-Req (New-Req 'private.download' @{ name = 'Secret'; path = $file }) $s.Path).error.code | Should -Be 'refused'
-            (Invoke-Req (New-Req 'private.download' @{ name = 'Secret'; path = 'relative\x' }) $s.Path).error.code | Should -Be 'bad-request'
-            foreach ($bad in @('', '_holding', '_HOLDING', 'a/b', 'a\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b')) {
-                (Invoke-Req (New-Req 'private.download' @{ name = $bad; path = (Join-Path $s.Root 'New') }) $s.Path).ok | Should -BeFalse
-            }
-            (Invoke-Req (New-Req 'private.download' @{ name = 'NotThere'; path = (Join-Path $s.Root 'New') }) $s.Path).error.code | Should -Be 'not-found'
+            (Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = $file }) $s.Path).error.code | Should -Be 'refused'
+            (Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = 'relative\x' }) $s.Path).error.code | Should -Be 'bad-request'
             Should -Invoke Start-GuiDetached -Times 0
         }
-        It 'download in preview names the detached script line and starts nothing' {
+        It 'download on the old layout is refused and searches nothing' {
             $s = New-TestSetup -Private
-            $empty = Join-Path $s.Root 'Empty'
-            New-Item -ItemType Directory -Path $empty -Force | Out-Null
-            $r = Invoke-Req (New-Req 'private.download' @{ name = 'Secret'; path = $empty } -Preview) $s.Path
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = (Join-Path $s.Root 'NewFolder') }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Match 'old layout'
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0
+            Should -Invoke Start-GuiDetached -Times 0
+        }
+        It 'deleteRemote purges the raw path under pikpak:PC-Mirror through New-PurgeArgs and logs only the raw path' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 0; Bytes = 0; LogFile = $null; BudgetHit = $false } }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
             $r.ok | Should -BeTrue
-            $r.data.started | Should -BeFalse
-            @($r.data.preview)[0] | Should -Match 'Copy-EncryptedFolder\.ps1'
-            @($r.data.preview)[0] | Should -Match '-Name Secret'
-            @($r.data.preview)[0] | Should -Match '-Target'
-            Should -Invoke Start-GuiDetached -Times 0
-        }
-        It 'download starts Copy-EncryptedFolder.ps1 detached for a new or empty target' {
-            $s = New-TestSetup -Private
-            Mock Start-GuiDetached { }
-            $new = Join-Path $s.Root 'NewFolder'
-            $r = Invoke-Req (New-Req 'private.download' @{ name = 'Secret'; path = $new }) $s.Path
-            $r.data.started | Should -BeTrue
-            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
-                $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and $Arguments -match 'Copy-EncryptedFolder\.ps1' -and $Arguments -match '-Name Secret' -and $Arguments.Contains($new)
+            $r.data.deleted | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter {
+                $Arguments[0] -eq 'purge' -and $Arguments[1] -eq 'pikpak:PC-Mirror/_unconnected/zq9k2' -and $Arguments.Count -eq 6 -and (($Arguments -join ' ') -match 'delete-encrypted')
             }
+            Should -Invoke Write-GuiLog -Times 1 -ParameterFilter { $Message -match 'pikpak:PC-Mirror/_unconnected/zq9k2' }
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Kept' }
         }
-        It 'deleteRemote refuses a connected folder, _holding, empty and path-like names, and purges nothing' {
-            $s = New-TestSetup -Private
+        It 'deleteRemote refuses a connected folder and one no longer in PikPak, and purges nothing' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos'), (New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
             Mock Invoke-Rclone { throw 'purge must not run' }
-            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Photos' }) $s.Path
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = ($parentPlace + '/enc-Photos') }) $s.Path
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -Be ("'Photos' is connected to {0}. Stop syncing it first." -f $s.Photos)
-            foreach ($bad in @('', '_holding', 'a/b', 'a\b', '..', '.')) {
-                (Invoke-Req (New-Req 'private.deleteRemote' @{ name = $bad }) $s.Path).ok | Should -BeFalse
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/gone' }) $s.Path
+            $r.error.code | Should -Be 'not-found'
+            foreach ($bad in @('', '../x', 'a\b', '/x', 'x//y', ' x', '..', '.')) {
+                (Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $bad }) $s.Path).error.code | Should -Be 'bad-request'
             }
             Should -Invoke Invoke-Rclone -Times 0
             Mock Test-SyncRunning { $true }
-            (Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Secret' }) $s.Path).error.code | Should -Be 'locked'
+            (Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path).error.code | Should -Be 'locked'
             Should -Invoke Invoke-Rclone -Times 0
         }
-        It 'deleteRemote purges exactly private:<name> of a folder that is not connected' {
+        It 'deleteRemote on the old layout is refused and purges nothing' {
             $s = New-TestSetup -Private
-            Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 0; Bytes = 0; LogFile = $null; BudgetHit = $false } }
-            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Secret' }) $s.Path
-            $r.data.deleted | Should -BeTrue
-            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq 'private:Secret' -and $Arguments.Count -eq 6 }
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0
+            Should -Invoke Invoke-Rclone -Times 0
         }
-        It 'deleteRemote in preview deletes nothing; a failed purge is remote-failed' {
-            $s = New-TestSetup -Private
+        It 'a failed purge is remote-failed and says nothing of the folder name' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
             Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 1; Bytes = 0; LogFile = $null; BudgetHit = $false } }
-            $p = Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Secret' } -Preview) $s.Path
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            $r.error.message | Should -Not -Match 'Kept'
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Kept' }
+        }
+        It 'download and deleteRemote in preview start and delete nothing' {
+            $s = New-TestSetup -Private -Tree
+            $script:found = @((New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            $empty = Join-Path $s.Root 'Empty'
+            New-Item -ItemType Directory -Path $empty -Force | Out-Null
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/zq9k2'; path = $empty } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeFalse
+            $line = @($r.data.preview)[0]
+            $line | Should -Match '^Would download the encrypted folder at PC-Mirror/_unconnected/zq9k2 to '
+            $line | Should -Match 'Copy-EncryptedFolder\.ps1'
+            $line | Should -Match ' -RawPath _unconnected/zq9k2 '
+            $line | Should -Match '-Target'
+            $line | Should -Not -Match 'Kept'
+            $p = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' } -Preview) $s.Path
             $p.data.deleted | Should -BeFalse
             @($p.data.preview).Count | Should -BeGreaterThan 0
+            @($p.data.preview)[0] | Should -Not -Match 'Kept'
+            Should -Invoke Start-GuiDetached -Times 0
             Should -Invoke Invoke-Rclone -Times 0
-            (Invoke-Req (New-Req 'private.deleteRemote' @{ name = 'Secret' }) $s.Path).error.code | Should -Be 'remote-failed'
         }
     }
 }
@@ -2517,16 +2611,24 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
 
     Context 'I3: download target' {
         It 'refuses a target inside a synced folder, allows one inside an encrypted folder there' {
-            $s = New-TestSetup
+            $s = New-TestSetup -Tree
             $enc = Join-Path $s.Docs 'Enc'
             New-Item -ItemType Directory -Path $enc -Force | Out-Null
             Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $enc; Name = 'Enc' }) }
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('Old/') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
-            $r = Invoke-Req (New-Req 'private.download' @{ name = 'Old'; path = (Join-Path $s.Docs 'Back') }) $s.Path
+            Mock Write-GuiLog { }
+            Mock ConvertTo-EncryptedNames {
+                $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) { $t[$n] = 'enc-' + $n }
+                $t
+            }
+            Mock Find-RemoteEncryptedFolders {
+                @(@{ RawPath = '_unconnected/old1'; Parts = [string[]]@('_unconnected', 'Old'); Flags = '1'; Leaf = 'Old'; Unconnected = $true; Id = $null; Label = $null; LastPath = $null })
+            }
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/old1'; path = (Join-Path $s.Docs 'Back') }) $s.Path
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -Be 'This folder is inside the synced folder Docs, so the download would be uploaded readable. Choose a folder outside your synced folders.'
             Mock Start-GuiDetached { }
-            $r = Invoke-Req (New-Req 'private.download' @{ name = 'Old'; path = (Join-Path $enc 'Back') }) $s.Path
+            $r = Invoke-Req (New-Req 'private.download' @{ rawPath = '_unconnected/old1'; path = (Join-Path $enc 'Back') }) $s.Path
             $r.data.started | Should -BeTrue
         }
     }

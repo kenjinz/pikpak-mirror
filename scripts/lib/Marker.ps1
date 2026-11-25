@@ -204,6 +204,18 @@ function Test-EncryptedFolderName {
     $true
 }
 
+function Test-RemoteRawPath {
+    # $true for a place below the mirror root as PikPak spells it (D/Parent/<scrambled>): not empty, every segment of
+    # the '/'-split is non-empty, not '.' or '..', has no outer spaces and none of \ : * ? " < > |.
+    param([string]$RawPath)
+    if ([string]::IsNullOrWhiteSpace($RawPath)) { return $false }
+    foreach ($seg in $RawPath.Split('/')) {
+        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..' -or $seg.Trim() -ne $seg) { return $false }
+        if ($seg.IndexOfAny([char[]]@('\', ':', '*', '?', '"', '<', '>', '|')) -ge 0) { return $false }
+    }
+    $true
+}
+
 function Get-DownloadTargetProblem {
     # Why a download of an encrypted folder must not go to $Target, or $null: a target in (or equal to) a synced
     # folder would be uploaded readable by that folder's next sync, unless it is in an encrypted folder there.
@@ -222,16 +234,19 @@ function Get-DownloadTargetProblem {
 }
 
 function Invoke-EncryptedFolderCopy {
-    # Downloads private:<Name> to $Target (a new or empty folder on this PC) with `rclone copy`, under the sync lock
-    # and inside today's transfer budget. The ID file and RCLONE_TEST are left out. Toasts the outcome and returns
+    # Downloads the encrypted folder at <Remote>:<MirrorRoot>/<RawPath> (the place below the mirror root as PikPak
+    # spells it) to $Target (a new or empty folder on this PC) with `rclone copy`, under the sync lock and inside
+    # today's transfer budget. The source is a crypt rooted at the folder itself (<PrivateRemote>,remote='<place>':),
+    # so no command line, log line or notification holds a decrypted name. The encrypted top marker, RCLONE_TEST and
+    # every .pikpak-id are left out. Toasts the outcome (naming the target only) and returns
     # @{ Ok; Status = 'locked' | 'budget' | 'done' | 'partial' | 'failed'; Message }. Ok is $true for done/partial.
     param(
         [Parameter(Mandatory)][hashtable]$Config,
-        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$RawPath,
         [Parameter(Mandatory)][string]$Target,
         [Parameter(Mandatory)][datetime]$Now
     )
-    if (-not (Test-EncryptedFolderName $Name)) { throw ("'{0}' is not the name of an encrypted folder." -f $Name) }
+    if (-not (Test-RemoteRawPath -RawPath $RawPath)) { throw 'That is not the place of an encrypted folder in PikPak.' }
     if ($Target -notmatch '^[A-Za-z]:\\') { throw ("'{0}' is not a folder on a drive of this PC." -f $Target) }
     $inside = Get-DownloadTargetProblem -Config $Config -Target $Target
     if ($null -ne $inside) { throw $inside }
@@ -243,30 +258,32 @@ function Invoke-EncryptedFolderCopy {
     }
     $lock = Enter-MirrorLock -StateDir $Config.StateDir
     if ($null -eq $lock) {
-        return (& $out $false 'locked' ('Downloading {0} has to wait: a sync is running. Try again when it has finished.' -f $Name))
+        return (& $out $false 'locked' 'Downloading the encrypted folder has to wait: a sync is running. Try again when it has finished.')
     }
     try {
         $state = Get-MirrorState -StateDir $Config.StateDir
         $budget = [long](Get-RunBudget -State $state -Config $Config -Now $Now)
         if ($budget -le 0) {
-            return (& $out $false 'budget' ("Downloading {0} waits for tomorrow: today's transfer limit is reached." -f $Name))
+            return (& $out $false 'budget' "Downloading the encrypted folder waits for tomorrow: today's transfer limit is reached.")
         }
         $ctx = @{ StateDir = $Config.StateDir; Now = $Now; LogCounter = 0 }
-        $log = New-RunLogFile -Context $ctx -Label ('download-' + $Name)
-        $args2 = [string[]]@('copy', ([string]$Config.PrivateRemote + ':' + $Name), $Target,
-            '--exclude', ('/' + $script:MarkerEncryptedName), '--exclude', '/RCLONE_TEST',
+        $log = New-RunLogFile -Context $ctx -Label 'download-encrypted'
+        $place = Join-RemotePath ([string]$Config.Remote) @([string]$Config.MirrorRoot, $RawPath)
+        $source = '{0},remote={1}:' -f [string]$Config.PrivateRemote, (ConvertTo-RcloneQuoted $place)
+        $args2 = [string[]]@('copy', $source, $Target,
+            '--exclude', ('/' + $script:MarkerEncryptedName), '--exclude', '/RCLONE_TEST', '--exclude', '.pikpak-id',
             '--max-transfer', ('{0}B' -f $budget), '--cutoff-mode', 'soft',
             '--use-json-log', '--stats', '30s', '--stats-log-level', 'NOTICE', '--log-level', 'INFO', '--log-file', $log)
-        try { Write-MirrorLog -Config $Config -Message ('Downloading private:{0} to {1} (log {2})' -f $Name, $Target, $log) } catch { }
+        try { Write-MirrorLog -Config $Config -Message ('Downloading the encrypted folder at {0} to {1} (log {2})' -f $place, $Target, $log) } catch { }
         $r = Invoke-Rclone -Arguments $args2
         Add-TransferredBytes -State $state -Bytes ([long]$r.Bytes) -Now $Now
         Save-MirrorState -StateDir $Config.StateDir -State $state
-        try { Write-MirrorLog -Config $Config -Message ('Download of private:{0} ended with exit {1}, {2} bytes' -f $Name, $r.ExitCode, $r.Bytes) } catch { }
+        try { Write-MirrorLog -Config $Config -Message ('Download of the encrypted folder at {0} ended with exit {1}, {2} bytes' -f $place, $r.ExitCode, $r.Bytes) } catch { }
         if ($r.BudgetHit) {
-            return (& $out $true 'partial' ('Part of {0} is downloaded to {1}. Download it again tomorrow; it carries on where it stopped.' -f $Name, $Target))
+            return (& $out $true 'partial' ('Part of the encrypted folder is downloaded to {0}. Download it again tomorrow; it carries on where it stopped.' -f $Target))
         }
-        if ($r.ExitCode -ne 0) { return (& $out $false 'failed' ('Downloading {0} failed. See the log.' -f $Name)) }
-        & $out $true 'done' ('{0} is downloaded to {1}.' -f $Name, $Target)
+        if ($r.ExitCode -ne 0) { return (& $out $false 'failed' 'Downloading the encrypted folder failed. See the log.') }
+        & $out $true 'done' ('The encrypted folder is downloaded to {0}.' -f $Target)
     }
     finally { Exit-MirrorLock -Handle $lock }
 }

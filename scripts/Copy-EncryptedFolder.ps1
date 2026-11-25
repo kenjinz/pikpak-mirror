@@ -4,8 +4,8 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
-    # The folder in <PrivateRemote>: to download (one folder name, never _holding).
-    [Parameter(Mandatory)][string]$Name,
+    # The folder to download: its place below the mirror root as PikPak spells it (D/Parent/<scrambled>).
+    [Parameter(Mandatory)][string]$RawPath,
     # A new or empty folder on this PC.
     [Parameter(Mandatory)][string]$Target
 )
@@ -20,10 +20,11 @@ if ([string]::IsNullOrEmpty($ConfigPath)) {
 $config = $null
 try {
     $config = Get-MirrorConfig -Path $ConfigPath
-    $result = Invoke-EncryptedFolderCopy -Config $config -Name $Name -Target $Target -Now (Get-Date)
+    $result = Invoke-EncryptedFolderCopy -Config $config -RawPath $RawPath -Target $Target -Now (Get-Date)
 }
 catch {
-    $text = 'Downloading {0} stopped: {1}' -f $Name, $_.Exception.Message
+    # Names no folder: the message is a toast and a log line.
+    $text = 'Downloading the encrypted folder stopped: {0}' -f $_.Exception.Message
     try { if ($null -ne $config) { Write-MirrorLog -Config $config -Message $text } } catch { }
     try { Send-MirrorToast -Title $script:MirrorToastTitle -Message $text -Config $config } catch { }
     Write-Error $text -ErrorAction Continue

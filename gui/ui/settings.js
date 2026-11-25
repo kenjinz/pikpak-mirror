@@ -7,7 +7,6 @@
 
 import { call, invoke, pickFolder, pickSaveFile, writeTextFile, copyText, autostartEnabled, setAutostart } from './bridge.js';
 import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
-import { pikpakTip, copyPikpakName } from './pikpak-name.js';
 import { keyBox, encRow, tickRow, tickDefaults, foundRow } from './restore.js';
 
 const KEY_FILE_NAME = 'PikPak recovery key.txt';
@@ -518,15 +517,20 @@ function renderRemote() {
   }
   box.replaceChildren(...away.map(f => {
     const size = f.bytes === null || f.bytes === undefined ? 'size not known' : fmtSize(f.bytes);
+    const tip = 'In PikPak: ' + f.pikpak;
+    const nameEl = h('span', { class: 'tip', text: String(f.name), tabindex: '0', 'data-tip': tip, 'aria-label': tip });
     return h('div', { class: 'srow' },
-      h('span', {}, pikpakTip(h('span', { text: String(f.name) }), String(f.name)), h('span', { class: 'small path', text: size })),
+      h('span', {}, nameEl, h('span', { class: 'small path', text: f.place + ' \u00b7 ' + size })),
       h('span', { class: 'row-actions' },
-        h('button', { class: 'btn btn-quiet', text: 'Copy PikPak name', onclick: () => copyRemoteName(f) }),
+        h('button', { class: 'btn btn-quiet', text: 'Copy PikPak path', onclick: () => copyRemotePath(f) }),
         h('button', { class: 'btn', text: 'Reconnect' + ELLIPSIS, onclick: ev => reconnectRemote(f, ev.currentTarget) }),
         h('button', { class: 'btn', text: 'Download a copy' + ELLIPSIS, onclick: ev => downloadRemote(f, ev.currentTarget) }),
         h('button', { class: 'btn danger', text: 'Delete from PikPak', onclick: ev => deleteRemote(f, ev.currentTarget) })));
   }));
 }
+
+/** A listed folder is known by its raw path in PikPak (the app never sends a folder name back). */
+const isRemoteRow = f => !!(f && f.name && f.rawPath && f.pikpak);
 
 async function loadRemote() {
   const btn = $('#setRemoteShow');
@@ -535,7 +539,7 @@ async function loadRemote() {
   try {
     const r = await whileBusy(btn, () => call('private.remoteList'));
     if (id !== settings.loadId) return;   // Settings was left meanwhile
-    settings.remote = asList(r && r.folders).filter(f => f && f.name);
+    settings.remote = asList(r && r.folders).filter(isRemoteRow);
     renderRemote();
     say('setRemoteMsg', '');
   } catch (e) { remoteFailed(e, "The encrypted folders in PikPak couldn't be listed. Try again."); }
@@ -550,7 +554,7 @@ async function refreshRemote() {
     settings.config = await call('config.get');
     renderPrivate();
     const r = await call('private.remoteList');
-    settings.remote = asList(r && r.folders).filter(f => f && f.name);
+    settings.remote = asList(r && r.folders).filter(isRemoteRow);
     renderRemote();
     return '';
   } catch (e) {
@@ -558,12 +562,18 @@ async function refreshRemote() {
   }
 }
 
-/** Copies an encrypted folder's scrambled name in PikPak, to find it on the PikPak website. */
-async function copyRemoteName(f) {
+/** Copies an encrypted folder's place in PikPak (scrambled names), to find it on the PikPak website. */
+async function copyRemotePath(f) {
   try {
-    const text = await copyPikpakName(String(f.name));
-    say('setRemoteMsg', 'Copied ' + text + ". That is '" + f.name + "' on the PikPak website.", 'done');
-  } catch (e) { say('setRemoteMsg', "The PikPak name of '" + f.name + "' couldn't be worked out or copied. Try again.", 'problem'); }
+    await copyText(String(f.pikpak));
+    say('setRemoteMsg', 'Copied ' + f.pikpak + ". That is '" + f.name + "' on the PikPak website.", 'done');
+  } catch (e) { say('setRemoteMsg', "The PikPak path of '" + f.name + "' couldn't be copied. Try again.", 'problem'); }
+}
+
+/** A failed row action; an answer of not-found means the list is out of date, so it is read again. */
+async function rowFailed(e, fallback) {
+  failed('setRemoteMsg', e, fallback);
+  if (e && e.code === 'not-found') await refreshRemote();
 }
 
 /** Runs fn with every button of btn's row off, so a second click can't open a second picker or box. */
@@ -587,7 +597,7 @@ function reconnectRemote(f, btn) {
     if (!path) return;
     say('setRemoteMsg', 'Reconnecting' + ELLIPSIS, 'quiet');
     let r;
-    try { r = await call('folders.add', { path, encrypted: true, name: f.name, id: f.id || undefined }); }
+    try { r = await call('folders.add', { path, encrypted: true, name: f.label, id: f.id || undefined }); }
     catch (e) { failed('setRemoteMsg', e, "The folder couldn't be reconnected."); return; }
     if (r && r.preview) { say('setRemoteMsg', 'Preview: ' + asList(r.preview).join(' '), 'done'); return; }
     doneWith("'" + f.name + "' is connected to " + path + '. Its files sync at the next sync.', await refreshRemote());
@@ -602,10 +612,10 @@ function downloadRemote(f, btn) {
     catch (e) { say('setRemoteMsg', "The folder window didn't open. Try again.", 'problem'); return; }
     if (!path) return;
     try {
-      const r = await call('private.download', { name: f.name, path });
+      const r = await call('private.download', { rawPath: f.rawPath, path });
       if (r && r.started === false && r.preview) { say('setRemoteMsg', 'Preview: ' + asList(r.preview).join(' '), 'done'); return; }
       say('setRemoteMsg', "Downloading '" + f.name + "' to " + path + ". You'll get a notification when it's done. The folder isn't synced.", 'done');
-    } catch (e) { failed('setRemoteMsg', e, "The download couldn't be started."); }
+    } catch (e) { await rowFailed(e, "The download couldn't be started."); }
   });
 }
 
@@ -620,8 +630,8 @@ function deleteRemote(f, btn) {
     });
     if (!ok) return;
     let r;
-    try { r = await call('private.deleteRemote', { name: f.name }); }
-    catch (e) { failed('setRemoteMsg', e, "The folder couldn't be deleted."); return; }
+    try { r = await call('private.deleteRemote', { rawPath: f.rawPath }); }
+    catch (e) { await rowFailed(e, "The folder couldn't be deleted."); return; }
     if (r && r.deleted === false && r.preview) { say('setRemoteMsg', 'Preview: ' + asList(r.preview).join(' '), 'done'); return; }
     doneWith("'" + f.name + "' was deleted from PikPak. It's in PikPak's trash.", await refreshRemote());
   });

@@ -97,6 +97,7 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         "migration.run" => Duration::from_secs(60 * 60),
         "private.remoteList"
         | "private.deleteRemote"
+        | "private.download"
         | "folders.locate"
         | "setup.scan"
         | "setup.sizes"
@@ -473,6 +474,7 @@ mod tests {
         assert_eq!(action_timeout("folders.size", &json!({"maxSeconds": "x"})), Duration::from_secs(20 + 30));
         assert_eq!(action_timeout("private.remoteList", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("private.deleteRemote", &none), Duration::from_secs(300));
+        assert_eq!(action_timeout("private.download", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("folders.locate", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.scan", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.sizes", &none), Duration::from_secs(300));

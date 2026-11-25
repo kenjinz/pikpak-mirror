@@ -257,76 +257,112 @@ Describe 'Get-RemoteMarker' {
     }
 }
 
+Describe 'Test-RemoteRawPath' {
+    It 'accepts a place below the mirror root' {
+        foreach ($ok in @('D/Parent/enc-Locked', '_unconnected/zq9k2', 'd/x', 'D/a b/c.d')) { Test-RemoteRawPath -RawPath $ok | Should -BeTrue }
+    }
+    It 'refuses an empty path, empty or dot segments, outer spaces and path or wildcard characters' {
+        foreach ($bad in @('', '   ', '/x', 'x/', 'x//y', '.', '..', 'a/./b', 'a/../b', ' x', 'x ', 'a/ b', 'a/b ', 'a\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b')) {
+            Test-RemoteRawPath -RawPath $bad | Should -BeFalse -Because ("'" + $bad + "'")
+        }
+    }
+}
+
 Describe 'Invoke-EncryptedFolderCopy' {
     BeforeEach {
-        $script:cfg = @{ StateDir = (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))); DailyBudgetGB = 1; MonthlyBudgetGB = 30; PrivateRemote = 'private' }
+        $script:cfg = @{
+            StateDir = (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))); DailyBudgetGB = 1; MonthlyBudgetGB = 30
+            PrivateRemote = 'private'; Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'
+        }
+        $script:raw = 'D/Parent/enc-Locked'
         $script:toasts = New-Object System.Collections.Generic.List[string]
+        $script:logs = New-Object System.Collections.Generic.List[string]
         $script:calls = New-Object System.Collections.Generic.List[object]
         $script:rc = [pscustomobject]@{ ExitCode = 0; Bytes = [long]1234; BudgetHit = $false }
         Mock Send-MirrorToast { $script:toasts.Add($Message) }
-        Mock Write-MirrorLog { }
+        Mock Write-MirrorLog { $script:logs.Add($Message) }
         Mock Invoke-Rclone { $script:calls.Add($Arguments); $script:rc }
     }
     It 'toasts and does nothing when a sync holds the lock' {
         $h = Enter-MirrorLock -StateDir $script:cfg.StateDir
         try {
-            $r = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
+            $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         }
         finally { Exit-MirrorLock -Handle $h }
         $r.Ok | Should -BeFalse
         $r.Status | Should -Be 'locked'
-        @($script:toasts)[0] | Should -Be 'Downloading Secret has to wait: a sync is running. Try again when it has finished.'
+        @($script:toasts)[0] | Should -Be 'Downloading the encrypted folder has to wait: a sync is running. Try again when it has finished.'
         $script:calls.Count | Should -Be 0
     }
     It 'toasts and does nothing when today is used up' {
         $st = New-MirrorState
         Add-TransferredBytes -State $st -Bytes ([long]2GB) -Now $script:now
         Save-MirrorState -StateDir $script:cfg.StateDir -State $st
-        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
+        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         $r.Ok | Should -BeFalse
         $r.Status | Should -Be 'budget'
-        @($script:toasts)[0] | Should -Be "Downloading Secret waits for tomorrow: today's transfer limit is reached."
+        @($script:toasts)[0] | Should -Be "Downloading the encrypted folder waits for tomorrow: today's transfer limit is reached."
         $script:calls.Count | Should -Be 0
         (Enter-MirrorLock -StateDir $script:cfg.StateDir) | ForEach-Object { $_ | Should -Not -BeNullOrEmpty; Exit-MirrorLock -Handle $_ }
     }
-    It 'copies private:<name> with the right arguments, counts the bytes, toasts, and releases the lock' {
-        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
+    It 'copies through a crypt rooted at the folder itself, without the marker, RCLONE_TEST or ID files' {
+        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         $r.Ok | Should -BeTrue
         $r.Status | Should -Be 'done'
         $a = [string[]]$script:calls[0]
         $a[0] | Should -Be 'copy'
-        $a[1] | Should -Be 'private:Secret'
+        $a[1] | Should -BeExactly "private,remote='pikpak:PC-Mirror/D/Parent/enc-Locked':"
         $a[2] | Should -Be 'D:\Back'
         $line = $a -join ' '
-        $line | Should -Match '--exclude /\.pikpak-encrypted\.json --exclude /RCLONE_TEST'
+        $line | Should -Match '--exclude /\.pikpak-encrypted\.json --exclude /RCLONE_TEST --exclude \.pikpak-id'
         $line | Should -Match ('--max-transfer {0}B --cutoff-mode soft' -f [long](1GB))
         $a | Should -Contain '--log-file'
-        @($script:toasts)[0] | Should -Be 'Secret is downloaded to D:\Back.'
+        $line | Should -Match 'download-encrypted'
+        @($script:toasts)[0] | Should -Be 'The encrypted folder is downloaded to D:\Back.'
         (Get-MirrorState -StateDir $script:cfg.StateDir).DayBytes | Should -Be 1234
         $h = Enter-MirrorLock -StateDir $script:cfg.StateDir
         $h | Should -Not -BeNullOrEmpty
         Exit-MirrorLock -Handle $h
     }
+    It 'quotes a raw path that holds a quote, in the connection string' {
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath "D/it's/enc-x" -Target 'D:\Back' -Now $script:now
+        ([string[]]$script:calls[0])[1] | Should -BeExactly "private,remote='pikpak:PC-Mirror/D/it''s/enc-x':"
+    }
+    It 'logs and notifies with the raw path and target only' {
+        $script:raw = 'D/Parent/k3j9x'
+        $script:rc = [pscustomobject]@{ ExitCode = 1; Bytes = [long]0; BudgetHit = $false }
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
+        $script:rc = [pscustomobject]@{ ExitCode = 0; Bytes = [long]10; BudgetHit = $false }
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
+        $script:rc = [pscustomobject]@{ ExitCode = 8; Bytes = [long]10; BudgetHit = $true }
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
+        @($script:logs | Where-Object { $_ -match 'k3j9x' }).Count | Should -BeGreaterThan 0
+        @($script:logs | Where-Object { $_ -match 'D:\\Back' }).Count | Should -BeGreaterThan 0
+        # no log line or notification holds a readable folder name ('Locked'); toasts do not even hold the raw path
+        @($script:logs | Where-Object { $_ -match 'Locked' }).Count | Should -Be 0
+        @($script:toasts | Where-Object { $_ -match 'Locked|k3j9x' }).Count | Should -Be 0
+        @($script:toasts).Count | Should -Be 3
+    }
     It 'says part of it is downloaded when the limit was reached' {
         $script:rc = [pscustomobject]@{ ExitCode = 8; Bytes = [long]5000; BudgetHit = $true }
-        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
+        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         $r.Status | Should -Be 'partial'
-        @($script:toasts)[0] | Should -Be 'Part of Secret is downloaded to D:\Back. Download it again tomorrow; it carries on where it stopped.'
+        @($script:toasts)[0] | Should -Be 'Part of the encrypted folder is downloaded to D:\Back. Download it again tomorrow; it carries on where it stopped.'
         (Get-MirrorState -StateDir $script:cfg.StateDir).DayBytes | Should -Be 5000
     }
     It 'reports an error when rclone fails' {
         $script:rc = [pscustomobject]@{ ExitCode = 1; Bytes = [long]0; BudgetHit = $false }
-        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
+        $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         $r.Ok | Should -BeFalse
         $r.Status | Should -Be 'failed'
-        @($script:toasts)[0] | Should -Be 'Downloading Secret failed. See the log.'
+        @($script:toasts)[0] | Should -Be 'Downloading the encrypted folder failed. See the log.'
     }
     It 'uses the configured encrypted remote and refuses a target that is not a drive path' {
         $script:cfg.PrivateRemote = 'vault'
-        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target 'D:\Back' -Now $script:now
-        ([string[]]$script:calls[0])[1] | Should -Be 'vault:Secret'
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
+        ([string[]]$script:calls[0])[1] | Should -BeExactly "vault,remote='pikpak:PC-Mirror/D/Parent/enc-Locked':"
         foreach ($t in @('Back', '\srv\share', '..\x', '')) {
-            { Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Secret' -Target $t -Now $script:now } | Should -Throw
+            { Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target $t -Now $script:now } | Should -Throw
         }
         $script:calls.Count | Should -Be 1
     }
@@ -334,18 +370,18 @@ Describe 'Invoke-EncryptedFolderCopy' {
         $script:cfg.Pairs = @(@{ Name = 'Docs'; Local = 'D:\Docs'; Remote = 'D/Docs'; Priority = 1 })
         $script:cfg.PrivatePaths = @(@{ Path = 'D:\Docs\Secret'; Name = 'Secret' })
         foreach ($t in @('D:\Docs', 'D:\Docs\Back', 'd:\docs\a\b')) {
-            { Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Old' -Target $t -Now $script:now } |
+            { Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target $t -Now $script:now } |
                 Should -Throw 'This folder is inside the synced folder Docs, so the download would be uploaded readable. Choose a folder outside your synced folders.'
         }
         $script:calls.Count | Should -Be 0
         Get-DownloadTargetProblem -Config $script:cfg -Target 'D:\Docs\Secret\Back' | Should -BeNullOrEmpty
         Get-DownloadTargetProblem -Config $script:cfg -Target 'D:\Docsx\Back' | Should -BeNullOrEmpty
-        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -Name 'Old' -Target 'D:\Docs\Secret\Back' -Now $script:now
+        $null = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Docs\Secret\Back' -Now $script:now
         $script:calls.Count | Should -Be 1
     }
-    It 'refuses names that could reach beyond one encrypted folder' {
-        foreach ($bad in @('', '_holding', 'a/b', '..')) {
-            { Invoke-EncryptedFolderCopy -Config $script:cfg -Name $bad -Target 'D:\Back' -Now $script:now } | Should -Throw
+    It 'refuses a raw path Test-RemoteRawPath rejects' {
+        foreach ($bad in @('', '../x', 'a\b', '/x', 'x//y', ' x', '..')) {
+            { Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $bad -Target 'D:\Back' -Now $script:now } | Should -Throw
         }
         $script:calls.Count | Should -Be 0
     }
