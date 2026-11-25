@@ -159,6 +159,14 @@ function Get-GuiStatus {
         $res.Situation = $Situation; $res.Tone = $Tone; $res.Title = $Title; $res.Detail = $Detail
         $res
     }
+    # The stale-success headline (the last success is older than StaleRunDays): used by the layout-gated and the
+    # normal path below.
+    $setStale = {
+        $last = ConvertTo-GuiDate $State.LastSuccess
+        $days = 0
+        if ($null -ne $last) { $days = [int][Math]::Floor(($Now - $last).TotalDays) }
+        & $set 'stale' 'warn' ('No sync for {0} days' -f $days) 'Check that this PC is on and that syncing is not paused.'
+    }
 
     if ($configErrors.Count -gt 0) {
         return (& $set 'config-error' 'bad' 'Something is wrong with your settings' ([string]$configErrors[0]))
@@ -206,12 +214,7 @@ function Get-GuiStatus {
     # gate never touches LastSuccess); once the config is on the tree layout it is a leftover record, like none.
     $gatedResult = ($result -eq 'migration-needed')
     if ($gatedResult -and $mstat.LayoutMigrationNeeded) {
-        if (Test-StaleSuccess -State $State -Config $Config -Now $Now) {
-            $last = ConvertTo-GuiDate $State.LastSuccess
-            $days = 0
-            if ($null -ne $last) { $days = [int][Math]::Floor(($Now - $last).TotalDays) }
-            return (& $set 'stale' 'warn' ('No sync for {0} days' -f $days) 'Check that this PC is on and that syncing is not paused.')
-        }
+        if (Test-StaleSuccess -State $State -Config $Config -Now $Now) { return (& $setStale) }
         $gateMsg = 'PikPak needs to be reorganised for the new folder tree. Open PikPak Sync to start it.'
         if ($issues.Count -gt 0 -and -not [string]::IsNullOrEmpty([string]$issues[0]['Message'])) { $gateMsg = [string]$issues[0]['Message'] }
         return (& $set 'migration-needed' 'warn' 'PikPak needs to be reorganised' $gateMsg)
@@ -282,12 +285,7 @@ function Get-GuiStatus {
         }
         return (& $set 'partial' 'ok' 'Part of your sync is done' $detail)
     }
-    if (Test-StaleSuccess -State $State -Config $Config -Now $Now) {
-        $last = ConvertTo-GuiDate $State.LastSuccess
-        $days = 0
-        if ($null -ne $last) { $days = [int][Math]::Floor(($Now - $last).TotalDays) }
-        return (& $set 'stale' 'warn' ('No sync for {0} days' -f $days) 'Check that this PC is on and that syncing is not paused.')
-    }
+    if (Test-StaleSuccess -State $State -Config $Config -Now $Now) { return (& $setStale) }
 
     $when = Format-GuiWhen $State.LastSuccess $Now
     if ($null -eq $when) { $when = Format-GuiWhen $info['Finished'] $Now }
