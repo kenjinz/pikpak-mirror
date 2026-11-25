@@ -225,6 +225,7 @@ function updateTray() {
 
 function renderHome() {
   renderStatusBlock();
+  renderMigrationBanner();
   renderFolders();
   renderSpace();
   renderDay();
@@ -774,10 +775,209 @@ async function restoreItem(it) {
   }
 }
 
+// ===== reorganise PikPak for the new folder tree ====================================================
+
+// The box's state. plan: the migration.preview answer. answers: unconnected folder (index) -> 'keep' | 'delete'.
+// confirmed: indexes whose delete the owner confirmed. holdingOk: the tick box for the old encrypted holding.
+const mig = {
+  open: false, busy: false, finished: false,
+  plan: null, answers: new Map(), confirmed: new Set(), holdingOk: false, inputs: []
+};
+
+/** The banner above Home's folder list: shown while the status says the layout is not migrated yet. */
+function renderMigrationBanner() {
+  const needed = !home.error && !!home.status && home.status.LayoutMigrationNeeded === true;
+  $('#migrationBanner').hidden = !needed;
+  const btn = $('#migrationOpen');
+  btn.disabled = isRunning();
+  btn.title = isRunning() ? 'A sync is running. Try again when it has finished.' : '';
+}
+
+/** What the owner has answered, ready for migration.run; null while something is still unanswered. */
+function migrationDecisions() {
+  const plan = mig.plan;
+  if (!plan) return null;
+  const decisions = {};
+  let hasDelete = false;
+  const list = asList(plan.unconnected);
+  for (let i = 0; i < list.length; i++) {
+    const a = mig.answers.get(i);
+    if (a !== 'keep' && a !== 'delete') return null;
+    if (a === 'delete') {
+      if (!mig.confirmed.has(i)) return null;
+      hasDelete = true;
+    }
+    decisions[list[i].rawName] = a;
+  }
+  if (plan.holding) {
+    if (!mig.holdingOk) return null;
+    decisions._holding = 'delete';
+    hasDelete = true;
+  }
+  return { decisions, confirmDelete: hasDelete };
+}
+
+/** Enables or disables the box's controls from its state. */
+function updateMigrationControls() {
+  const go = $('#migrationGo');
+  go.disabled = mig.busy || mig.finished || migrationDecisions() === null;
+  go.hidden = mig.finished;
+  go.textContent = mig.busy && mig.plan ? 'Reorganising' + ELLIPSIS : 'Reorganise now';
+  const cancel = $('#migrationCancel');
+  cancel.disabled = mig.busy;
+  cancel.textContent = mig.finished ? 'Close' : 'Cancel';
+  for (const el of mig.inputs) el.disabled = mig.busy;
+  $$('#migrationBody .mig-confirm').forEach(row => {
+    row.hidden = mig.answers.get(Number(row.dataset.index)) !== 'delete';
+  });
+}
+
+/** The box's body for a preview: the moves, one choice per unconnected folder, the holding tick box. */
+function buildMigrationBody(plan) {
+  mig.inputs = [];
+  const nodes = [h('p', { text: 'PikPak Sync moves your folders in PikPak into the new folder tree. The moves happen inside PikPak: nothing is uploaded or downloaded.' })];
+  const moves = asList(plan.moves);
+  if (moves.length) {
+    nodes.push(h('h4', { class: 'section', text: 'What will move' }));
+    nodes.push(h('ul', { class: 'mig-moves' }, moves.map(m =>
+      h('li', { text: m.name + ': ' + m.from + ' → ' + m.to }))));
+  } else {
+    nodes.push(h('p', { text: 'Nothing needs to move.' }));
+  }
+  const unconnected = asList(plan.unconnected);
+  if (unconnected.length) {
+    nodes.push(h('h4', { class: 'section', text: "Encrypted folders in PikPak that aren't on this PC" }));
+    nodes.push(h('p', { class: 'small', text: 'Keep it leaves a folder in PikPak, in a folder called _unconnected. Choose what happens to each one.' }));
+    unconnected.forEach((u, i) => {
+      const name = u.name || 'This folder';
+      mig.answers.set(i, 'keep');
+      const radio = (value, text) => {
+        const input = h('input', { type: 'radio', name: 'mig-choice-' + i, value, checked: value === 'keep' });
+        input.addEventListener('change', () => {
+          if (!input.checked) return;
+          mig.answers.set(i, value);
+          if (value === 'keep') mig.confirmed.delete(i);
+          updateMigrationControls();
+        });
+        mig.inputs.push(input);
+        return h('label', { class: 'check' }, input, h('span', { text }));
+      };
+      const sure = h('input', { type: 'checkbox' });
+      sure.addEventListener('change', () => {
+        if (sure.checked) mig.confirmed.add(i); else mig.confirmed.delete(i);
+        updateMigrationControls();
+      });
+      mig.inputs.push(sure);
+      nodes.push(h('div', { class: 'mig-folder' },
+        h('div', { class: 'fname', text: name }),
+        radio('keep', 'Keep it'),
+        radio('delete', 'Delete it'),
+        h('div', { class: 'mig-confirm', 'data-index': i, hidden: true },
+          h('p', { class: 'mig-warn', text: 'This deletes ' + name + ' from PikPak for good.' }),
+          h('label', { class: 'check' }, sure, h('span', { text: 'Yes, delete ' + name + ' for good' })))));
+    });
+  }
+  if (plan.holding) {
+    const tick = h('input', { type: 'checkbox' });
+    tick.addEventListener('change', () => { mig.holdingOk = tick.checked; updateMigrationControls(); });
+    mig.inputs.push(tick);
+    nodes.push(h('h4', { class: 'section', text: 'Old deleted files' }));
+    nodes.push(h('label', { class: 'check' }, tick,
+      h('span', { text: 'Deleted encrypted files kept until ' + fmtDay(plan.holding.newest) + ' will be removed' })));
+  }
+  return nodes;
+}
+
+/** Banner button: opens the box and asks migration.preview what would happen. */
+async function openMigration() {
+  const dlg = $('#migrationBox');
+  if (mig.open || dlg.open) return;
+  Object.assign(mig, { open: true, busy: true, finished: false, plan: null, holdingOk: false, inputs: [] });
+  mig.answers.clear();
+  mig.confirmed.clear();
+  say('migrationMsg', '');
+  $('#migrationBody').replaceChildren(h('p', { class: 'small', text: 'Checking PikPak' + ELLIPSIS }));
+  updateMigrationControls();
+  dlg.showModal();
+  try {
+    const plan = await call('migration.preview');
+    if (!plan || plan.ok === false) {
+      $('#migrationBody').replaceChildren();
+      say('migrationMsg', (plan && plan.message) || "PikPak couldn't be checked. Try again.", 'problem');
+    } else {
+      mig.plan = plan;
+      $('#migrationBody').replaceChildren(...buildMigrationBody(plan));
+    }
+  } catch (e) {
+    $('#migrationBody').replaceChildren();
+    say('migrationMsg', messageOf(e, "PikPak couldn't be checked. Try again."), 'problem');
+  } finally {
+    mig.busy = false;
+    updateMigrationControls();
+  }
+}
+
+/** Reorganise now: migration.run with the answers. On success the banner goes and a sync starts. */
+async function runMigration() {
+  const answered = migrationDecisions();
+  if (!answered || mig.busy || mig.finished) return;
+  mig.busy = true;
+  updateMigrationControls();
+  say('migrationMsg', 'Reorganising PikPak' + ELLIPSIS + ' This can take several minutes. Keep PikPak Sync open.', 'busy');
+  let r = null;
+  try {
+    r = await call('migration.run', { decisions: answered.decisions, confirmDelete: answered.confirmDelete });
+  } catch (e) {
+    say('migrationMsg', messageOf(e, "PikPak couldn't be reorganised. Try again; it carries on where it stopped."), 'problem');
+  }
+  mig.busy = false;
+  if (!r) { updateMigrationControls(); pollStatus(); return; }
+  const lines = asList(r.preview).map(String);
+  if (lines.length) {
+    // Preview mode: nothing was changed.
+    say('migrationMsg', 'Preview: ' + lines.join(' ') + ' Nothing was changed.', 'done');
+    updateMigrationControls();
+    return;
+  }
+  if (r.ok !== true) {
+    say('migrationMsg', r.message || "PikPak couldn't be reorganised. Try again; it carries on where it stopped.", 'problem');
+    updateMigrationControls();
+    pollStatus();
+    return;
+  }
+  mig.finished = true;
+  updateMigrationControls();
+  if (home.status) home.status.LayoutMigrationNeeded = false;
+  renderMigrationBanner();
+  let text = r.message || 'PikPak is reorganised.';
+  say('migrationMsg', text, 'done');
+  await pollStatus();
+  try {
+    await call('sync.start');
+    text += ' A sync has started.';
+    pollSoon();
+  } catch (e) {
+    text += " The first sync couldn't start: " + messageOf(e, 'Try Sync now.');
+  }
+  say('migrationMsg', text, 'done');
+  say('homeMsg', text, 'done');
+}
+
+function initMigrationBox() {
+  const dlg = $('#migrationBox');
+  $('#migrationOpen').addEventListener('click', () => openMigration());
+  $('#migrationGo').addEventListener('click', () => runMigration());
+  $('#migrationCancel').addEventListener('click', () => { if (!mig.busy) dlg.close(); });
+  // Escape must not close the box while PikPak is being checked or moved.
+  dlg.addEventListener('cancel', ev => { if (mig.busy) ev.preventDefault(); });
+  dlg.addEventListener('close', () => { mig.open = false; });
+}
+
 // ===== start-up =====================================================================================
 
 function wire() {
   initConfirmBox();
+  initMigrationBox();
   initFolderBoxes({
     confirmBox,
     chooseBox,

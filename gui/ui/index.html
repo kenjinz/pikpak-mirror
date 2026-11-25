@@ -164,6 +164,10 @@
     </div>
     <p class="small" id="homeBackupNote" style="margin:.5rem 0 0" hidden></p>
     <p class="msg" id="homeMsg" aria-live="polite" hidden></p>
+    <div class="status warn" id="migrationBanner" role="status" hidden>
+      <div><h3>PikPak needs to be reorganised for the new folder tree. Nothing syncs until it is.</h3></div>
+      <div class="row-actions"><button class="btn btn-primary" id="migrationOpen">Reorganise&hellip;</button></div>
+    </div>
     <div class="home-grid">
       <div>
         <h4 class="section" style="margin-top:0">Synced folders</h4>
@@ -304,6 +308,14 @@
   <h6 id="confirmTitle"></h6>
   <div class="modal-body" id="confirmBody"></div>
   <div class="row-actions"><button class="btn" id="confirmCancel">Cancel</button><button class="btn btn-primary" id="confirmOk">OK</button></div>
+</dialog>
+
+<!-- reorganise box: the one-time move of PikPak into the new folder tree -->
+<dialog class="modal modal-wide" id="migrationBox" aria-labelledby="migrationTitle">
+  <h6 id="migrationTitle">Reorganise PikPak</h6>
+  <div class="modal-body" id="migrationBody"></div>
+  <p class="msg" id="migrationMsg" aria-live="polite" hidden></p>
+  <div class="row-actions"><button class="btn" id="migrationCancel">Cancel</button><button class="btn btn-primary" id="migrationGo" disabled>Reorganise now</button></div>
 </dialog>
 </body>
 </html>

@@ -93,13 +93,16 @@ fn clip(text: &str) -> String {
 pub fn action_timeout(action: &str, args: &Value) -> Duration {
     match action {
         "setup.signin" | "setup.finish" => Duration::from_secs(30 * 60),
+        // The one-time reorganisation of PikPak: verified server-side moves, resumable if it runs out.
+        "migration.run" => Duration::from_secs(60 * 60),
         "private.remoteList"
         | "private.deleteRemote"
         | "folders.locate"
         | "setup.scan"
         | "setup.sizes"
         | "setup.usekey"
-        | "private.usekey" => Duration::from_secs(300),
+        | "private.usekey"
+        | "migration.preview" => Duration::from_secs(300),
         "folders.size" => {
             let max = args["maxSeconds"]
                 .as_f64()
@@ -139,6 +142,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "setup.usekey"
             | "private.usekey"
             | "private.restore"
+            | "migration.run"
     )
 }
 
@@ -475,6 +479,8 @@ mod tests {
         assert_eq!(action_timeout("setup.usekey", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("private.usekey", &none), Duration::from_secs(300));
         assert_eq!(action_timeout("setup.discover", &none), Duration::from_secs(120));
+        assert_eq!(action_timeout("migration.run", &none), Duration::from_secs(60 * 60));
+        assert_eq!(action_timeout("migration.preview", &none), Duration::from_secs(300));
     }
 
     #[test]
@@ -503,6 +509,7 @@ mod tests {
             "setup.usekey",
             "private.usekey",
             "private.restore",
+            "migration.run",
         ] {
             assert!(is_write_action(a), "{a} is a write action");
         }
@@ -528,6 +535,7 @@ mod tests {
             "setup.scan",
             "setup.sizes",
             "backup.push",
+            "migration.preview",
         ] {
             assert!(!is_write_action(a), "{a} is not a write action");
         }

@@ -204,3 +204,17 @@ details.adv summary { cursor:pointer; font-weight:600; color:var(--muted); }
 .modal .btn.choice.danger { color:var(--bad); }
 .modal .check input[type=radio] { accent-color:var(--teal); }
 .modal .check + .check { margin-top:.35rem; }
+
+/* Home: the reorganise banner, and its box (a wider confirm box with a scrolling list of moves) */
+.status#migrationBanner { margin-top:.75rem; align-items:center; }
+#migrationBanner h3 { font-size:16px; }
+.modal-wide { width:min(640px, calc(100vw - 2rem)); }
+.modal-wide .modal-body { max-height:min(60vh, 460px); overflow-y:auto; padding-right:.2rem; }
+.mig-moves { list-style:none; margin:0 0 .75rem; padding:.35rem .65rem; background:var(--raised); border:1px solid var(--line); border-radius:6px; max-height:11rem; overflow-y:auto; font-size:12px; }
+.mig-moves li { margin:0; padding:.2rem 0; border-top:1px solid var(--line); overflow-wrap:anywhere; }
+.mig-moves li:first-child { border-top:0; }
+.mig-folder { margin:0 0 .6rem; padding:.5rem .65rem; border:1px solid var(--line); border-radius:6px; }
+.mig-folder .fname { color:var(--ink); }
+.mig-folder .check { margin:.35rem 0 0; padding:.35rem .5rem; }
+.mig-warn { color:var(--warn); margin:.35rem 0 0; }
+.modal-body h4.section { color:var(--ink); margin:.8rem 0 .35rem; }
