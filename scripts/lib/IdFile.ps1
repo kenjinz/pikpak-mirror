@@ -7,7 +7,7 @@ function Get-DirectoryIdFileName { $script:DirectoryIdFileName }
 
 function ConvertFrom-DirectoryIdText {
     # @{ Id; Kind; Set } from the text of an ID file, or $null when it is empty, not JSON, or its id is not a GUID.
-    # Id is lower-cased (IDs are compared ordinally everywhere).
+    # Id is lower-cased (IDs are compared ordinally everywhere). Kind is 'pair' or 'private' exactly, else $null.
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     try { $j = $Text | ConvertFrom-Json -ErrorAction Stop }
@@ -19,7 +19,10 @@ function ConvertFrom-DirectoryIdText {
     if (-not (Test-FolderId $id)) { return $null }
     $kind = $null
     $kindProp = $j.PSObject.Properties['kind']
-    if ($null -ne $kindProp -and $null -ne $kindProp.Value) { $kind = [string]$kindProp.Value }
+    # Only the two kinds there are; anything else reads as unknown (callers treat a $null Kind as unknown).
+    if ($null -ne $kindProp -and $kindProp.Value -is [string] -and ($kindProp.Value -ceq 'pair' -or $kindProp.Value -ceq 'private')) {
+        $kind = [string]$kindProp.Value
+    }
     $set = $false
     $setProp = $j.PSObject.Properties['set']
     if ($null -ne $setProp -and $setProp.Value -is [bool]) { $set = [bool]$setProp.Value }

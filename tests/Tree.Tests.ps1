@@ -346,6 +346,24 @@ Describe 'Tree places and regions' {
                 @{ Name = 'X3'; Local = 'D:\Parent\A-C'; Remote = 'x'; Priority = 1; Stopped = $true }) }
         ((@(Get-SyncRegions -Config $c) | Where-Object Name -eq 'P').Excludes | ForEach-Object PcRel) -join ',' | Should -BeExactly 'A-C,AB,A_X'
     }
+    It 'sorts 0, 1 and 3 excludes (mixed case) without depending on the item array type' {
+        function script:Mk($names) {
+            $pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 })
+            $i = 0
+            foreach ($n in $names) { $i++; $pairs += @{ Name = "X$i"; Local = ('D:\Parent\' + $n); Remote = 'x'; Priority = 1; Stopped = $true } }
+            @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; PrivatePaths = @(); Pairs = $pairs }
+        }
+        $get = { param($c) @((@(Get-SyncRegions -Config $c) | Where-Object Name -eq 'P').Excludes | ForEach-Object PcRel) -join ',' }
+        (& $get (script:Mk @())) | Should -BeExactly ''
+        @((@(Get-SyncRegions -Config (script:Mk @())) | Where-Object Name -eq 'P').Excludes).Count | Should -Be 0
+        (& $get (script:Mk @('only'))) | Should -BeExactly 'only'
+        (& $get (script:Mk @('b', 'C', 'a'))) | Should -BeExactly 'a,b,C'
+        (& $get (script:Mk @('Zed', 'alpha', 'Beta'))) | Should -BeExactly 'alpha,Beta,Zed'
+        # items keep their own data after the sort
+        $ex = @((@(Get-SyncRegions -Config (script:Mk @('b', 'C', 'a'))) | Where-Object Name -eq 'P').Excludes)
+        $ex[0].PcRel | Should -BeExactly 'a'
+        $ex[0].Encrypted | Should -BeFalse
+    }
     It 'a paused nested folder is excluded from its region, an inherited stop is not a region' {
         $c = $cfg.Clone()
         $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1; Paused = $true })

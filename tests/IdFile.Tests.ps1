@@ -84,4 +84,27 @@ Describe 'IdFile' {
         (Read-DirectoryId -Path $d.FullName).Id | Should -BeExactly $id
         (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id.ToUpperInvariant() + '","kind":"pair","set":false}')).Id | Should -BeExactly $id
     }
+    It 'keeps the kind only when it is exactly pair or private, else Kind is $null (Id and Set still read)' {
+        $id = [guid]::NewGuid().ToString('D')
+        foreach ($k in @('pair', 'private')) {
+            (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id + '","kind":"' + $k + '","set":true}')).Kind | Should -BeExactly $k
+        }
+        foreach ($bad in @('Pair', 'PRIVATE', 'folder', '', ' pair', 'pair ', 'x')) {
+            $r = ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id + '","kind":"' + $bad + '","set":true}')
+            $r | Should -Not -BeNullOrEmpty
+            $r.Kind | Should -BeNullOrEmpty
+            $r.Id | Should -BeExactly $id
+            $r.Set | Should -BeTrue
+        }
+        (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id + '","kind":5,"set":false}')).Kind | Should -BeNullOrEmpty
+        (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id + '","set":false}')).Kind | Should -BeNullOrEmpty
+        (ConvertFrom-DirectoryIdText -Text ('{"id":"' + $id + '","kind":null,"set":false}')).Kind | Should -BeNullOrEmpty
+    }
+    It 'Read-DirectoryId gives a $null Kind for an unknown kind in the file' {
+        $d = New-Item -ItemType Directory (Join-Path $TestDrive 'badkind'); $id = [guid]::NewGuid().ToString('D')
+        [IO.File]::WriteAllText((Join-Path $d.FullName '.pikpak-id'), ('{"id":"' + $id + '","kind":"weird","set":true}'))
+        $r = Read-DirectoryId -Path $d.FullName
+        $r.Id | Should -BeExactly $id
+        $r.Kind | Should -BeNullOrEmpty
+    }
 }

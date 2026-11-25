@@ -375,10 +375,15 @@ function Get-SyncRegions {
             $items.Add(@{ PcRel = $rel; Leaf = $leaf; Encrypted = ($c.Kind -eq 'private') })
         }
         # R2: ordinal, case-insensitive (never culture-sensitive)
-        $arr = $items.ToArray()
-        $keys = [string[]]@($arr | ForEach-Object { [string]$_.PcRel })
-        [Array]::Sort($keys, $arr, [StringComparer]::OrdinalIgnoreCase)
-        $plans.Add(@{ Tree = $t; Items = $arr })
+        # An index array is sorted by the keys and the items rebuilt from it, whatever the items' array type.
+        $count = $items.Count
+        $keys = New-Object 'string[]' $count
+        $order = New-Object 'int[]' $count
+        for ($n = 0; $n -lt $count; $n++) { $keys[$n] = [string]$items[$n].PcRel; $order[$n] = $n }
+        [Array]::Sort($keys, $order, [StringComparer]::OrdinalIgnoreCase)
+        $sorted = New-Object System.Collections.Generic.List[hashtable]
+        foreach ($n in $order) { $sorted.Add($items[$n]) }
+        $plans.Add(@{ Tree = $t; Items = $sorted.ToArray() })
     }
 
     $built = Get-SyncFolderItems -Config $Config -Entries $entries -ExtraNames $leafNames.ToArray()
