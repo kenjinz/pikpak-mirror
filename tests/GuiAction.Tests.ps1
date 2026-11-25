@@ -2475,8 +2475,16 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
                 foreach ($n in $Names) { $t[$n] = 'enc-' + $n }
                 $t
             }
+            # the listing below the folder before a move (Assert-GuiNothingSyncedInside) and the markers it finds
+            $script:insideOut = @()
+            $script:cats = @{}
             Mock Invoke-GuiRclone {
                 if ($RcloneArgs[0] -eq 'listremotes') { return (New-RcloneResult -Output @('pikpak:', 'private:')) }
+                if ($RcloneArgs[0] -eq 'lsf' -and $RcloneArgs -contains '-R') { return (New-RcloneResult -Output $script:insideOut) }
+                if ($RcloneArgs[0] -eq 'cat') {
+                    if (-not $script:cats.ContainsKey($RcloneArgs[1])) { return (New-RcloneResult -ExitCode 3) }
+                    return (New-RcloneResult -Output @($script:cats[$RcloneArgs[1]]))
+                }
                 throw ('unexpected rclone call: ' + ($RcloneArgs -join ' '))
             }
             Mock Invoke-RcloneOutput {
@@ -2518,6 +2526,27 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e = Get-TestEntryAt $s $target
             $e.Id | Should -Be $keptId
             $e.Name | Should -Be 'KeptLabel'
+            # what lives inside was checked before the move
+            Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[-1] -eq 'pikpak:PC-Mirror/_unconnected/enc-Kept' }
+        }
+        It 'refuses to move a folder that holds a folder configured on this PC: nothing moved, nothing saved' {
+            $docsId = New-FolderId
+            Set-TestRaw $s { param($raw) @($raw.Pairs)[0]['Id'] = $docsId }
+            $script:insideOut = @('sub/.pikpak-sync.json')
+            $script:cats['pikpak:PC-Mirror/_unconnected/enc-Kept/sub/.pikpak-sync.json'] = (New-MarkerJson $docsId 'synced')
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly "'KeptLabel' holds a folder that is still synced on this PC; stop that folder first."
+            Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' -or $Arguments[0] -eq 'size' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'a failed save after the move keeps its code and says the folder was already moved' {
+            Mock Save-GuiConfig { throw (New-GuiException 'config-invalid' 'The settings could not be saved.') } -ParameterFilter { -not $Ctx.Preview }
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = '_unconnected/enc-Kept'; path = $target }) $s.Path
+            $r.error.code | Should -Be 'config-invalid'
+            $r.error.message | Should -BeExactly ('The settings could not be saved. The folder was already moved in PikPak to PC-Mirror/' + $newRaw + '; Reconnect again to finish.')
+            Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'moveto' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
         }
         It 'names the entry after the folder when its marker gives no label, and gives it a new ID when it has none' {
             $script:found = @((New-EncFound -Leaf 'Kept' -Unconnected))
@@ -2564,6 +2593,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.error.code | Should -Be 'remote-failed'
             $r.error.message.StartsWith($prefix) | Should -BeTrue
             $r.error.message | Should -Match 'size does not match'
+            $r.error.message | Should -Match ([regex]::Escape(' The folder now sits at PC-Mirror/' + $newRaw + ' in PikPak; check it there before you try again.'))
             Get-TestEntryAt $s $target | Should -BeNullOrEmpty
             # the size cannot be read at all
             $script:there = @{ 'pikpak:PC-Mirror/_unconnected/enc-Kept' = 7 }
@@ -2634,6 +2664,21 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $lines = @($r.data.preview)
             $lines | Should -Contain ('Would move the encrypted folder in PikPak from PC-Mirror/_unconnected/enc-Kept to PC-Mirror/' + $newRaw + ' (server-side; nothing is uploaded).')
             Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' -or $Arguments[0] -eq 'size' }
+            # preview checks nothing inside (no listing below the folder)
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
+        }
+        It 'in preview with the folder already at its place says what it would save and moves nothing' {
+            $place = Get-PlainPlace -Path $s.Root
+            $script:found = @((New-EncFound -Place $place -Leaf 'Target' -Id $keptId -Label 'KeptLabel'))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = ($place + '/enc-Target'); path = $target } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.moved | Should -BeFalse
+            $r.data.pikpak | Should -BeExactly ('PC-Mirror/' + $newRaw)
+            $lines = @($r.data.preview)
+            ($lines -join ' ') | Should -Match ([regex]::Escape("as 'KeptLabel'"))
+            ($lines -join ' ') | Should -Not -Match 'Would move'
+            Should -Invoke Invoke-RcloneOutput -Times 0
             Get-TestEntryAt $s $target | Should -BeNullOrEmpty
         }
         It 'no log line names the decrypted folder or its label' {

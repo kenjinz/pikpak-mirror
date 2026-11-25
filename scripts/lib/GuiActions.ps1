@@ -2143,14 +2143,16 @@ function Assert-GuiNothingSyncedInside {
     # a decrypted folder. A configured folder whose place is inside the folder is refused even without a marker (never
     # synced yet). A listing or a read that fails refuses too: "nothing inside" must never be a guess.
     # The message names the label of the folder being deleted only; logs name raw places only.
-    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$RawPath, [Parameter(Mandatory)][string]$Label)
+    # -LogLabel: the label of the rclone log file of the check (a reconnect checks the same way before its move).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$RawPath, [Parameter(Mandatory)][string]$Label,
+        [string]$LogLabel = 'delete-encrypted-check')
     $cfg = $Ctx.Config
     $remote = [string]$cfg['Remote']
     $mirrorRoot = [string]$cfg['MirrorRoot']
     $crypt = [string]$cfg['PrivateRemote']
     $refused = "'{0}' holds a folder that is still synced on this PC; stop that folder first." -f $Label
     $unchecked = "The encrypted folder couldn't be checked in PikPak. Try again."
-    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'delete-encrypted-check'
+    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label $LogLabel
     $plainName = Get-FolderMarkerName -Kind 'pair'
     $encName = Get-FolderMarkerName -Kind 'private'
 
@@ -2333,6 +2335,8 @@ function Invoke-GuiActionPrivateReconnect {
             $out['pikpak'] = $newShown
             return $out
         }
+        # Never move the live data of a folder that is configured on this PC (as a delete checks before its purge).
+        Assert-GuiNothingSyncedInside -Ctx $Ctx -RawPath $rawPath -Label $label -LogLabel 'reconnect-encrypted-check'
         Write-GuiLog $cfg ('Reconnecting: moving {0} to {1} in PikPak (log {2})' -f $from, $to, $log)
         $message = $null
         try {
@@ -2342,6 +2346,10 @@ function Invoke-GuiActionPrivateReconnect {
         catch { $message = [string]$_.Exception.Message }
         if ($null -ne $message) {
             Write-GuiLog $cfg ('Reconnect move failed: ' + $message)
+            # Moved but not verified: the folder is at its new place now, and the owner should look at it there.
+            if ($message -like '* was moved but its size does not match *') {
+                $message = $message + (' The folder now sits at {0} in PikPak; check it there before you try again.' -f $newShown)
+            }
             throw (New-GuiException 'remote-failed' ("The folder couldn't be moved to its place in PikPak, so it wasn't reconnected: {0}" -f $message))
         }
         Write-GuiLog $cfg ('Reconnect: moved {0} to {1} in PikPak' -f $from, $to)
@@ -2355,7 +2363,14 @@ function Invoke-GuiActionPrivateReconnect {
 
     $addCtx = $Ctx.Clone()
     $addCtx.Args = $addArgs.Clone()
-    $out = Invoke-GuiActionFoldersAdd -Ctx $addCtx
+    try { $out = Invoke-GuiActionFoldersAdd -Ctx $addCtx }
+    catch {
+        $code = Get-GuiErrorCode $_.Exception
+        if (-not $moved -or $null -eq $code) { throw }
+        # The move is done and stays done: a second Reconnect to the same PC folder finds it in place, no move.
+        Write-GuiLog $cfg ('Reconnect: the folder was moved to {0} in PikPak, but the entry was not saved ({1}).' -f $to, $code)
+        throw (New-GuiException $code ('{0} The folder was already moved in PikPak to {1}; Reconnect again to finish.' -f (Get-GuiErrorMessage $_.Exception), $newShown))
+    }
     if ($addCtx.ContainsKey('Warning') -and $addCtx.Warning) { $Ctx.Warning = $addCtx.Warning }
     $out['moved'] = $moved
     $out['pikpak'] = $newShown
