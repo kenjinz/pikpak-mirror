@@ -3536,6 +3536,27 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             ($script:Logged -join ' ') | Should -Not -Match 'Locked'
         }
 
+        It 'a PC-Private folder whose Id a tree row already has is listed once' {
+            $script:Marker = '{"app":"pikpak-mirror","version":1,"id":"22222222-2222-4333-8444-555555555555","kind":"encrypted","name":"OldOne","pikpak":"private:OldOne","lastPath":"D:\\Parent\\Locked","updated":"2026-11-01"}'
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:Marker) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' -and $RcloneArgs[1] -eq 'private:OldOne/.pikpak-encrypted.json' }
+            $script:KeyDirs = @('OldOne/', 'Other/')
+            $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg
+            $r.ok | Should -BeTrue
+            @($r.data.folders.name) | Should -Be @('L1', 'Other')
+            @($r.data.folders.place) | Should -Be @('pikpak:PC-Mirror/D/Parent/enc-Locked', 'private:Other')
+        }
+
+        It 'private.usekey does not search the tree, so a search that would fail cannot fail the accepted key' {
+            $s = New-TestSetup -Private
+            Mock Find-RemoteEncryptedFolders { throw 'encrypted-search-failed: rclone lsf exit code 1 for pikpak:PC-Mirror' }
+            $r = Invoke-Req (New-Req 'private.usekey' @{ recoveryKey = (New-RecoveryKey) }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.source | Should -Be 'idfiles'
+            @($r.data.folders.name) | Should -Be @('OldOne')
+            Should -Invoke Find-RemoteEncryptedFolders -Times 0 -Exactly
+            Should -Invoke New-MirrorPrivateRemote -Times 1 -Exactly
+        }
+
         It 'a failed search without a backup is remote-failed' {
             Mock Find-RemoteEncryptedFolders { throw 'encrypted-search-failed: rclone lsf exit code 1 for pikpak:PC-Mirror' }
             $r = Invoke-Req (New-Req 'setup.usekey' @{ recoveryKey = (New-RecoveryKey) }) $script:NoCfg

@@ -95,8 +95,11 @@ function Get-GuiEncryptedRestoreList {
     # folder found at a tree place (never those in _unconnected: Settings > Show > Reconnect brings those back), then
     # one row per folder still directly in the encrypted remote, each with its ID file. pairs: from the backup, the
     # synced folders that lie inside the encrypted folders (the readable backup leaves them out); none for the
-    # ID-file list. No decrypted name reaches the log.
-    param([Parameter(Mandatory)][hashtable]$Ctx)
+    # ID-file list. A PC-Private folder whose Id a tree row already has (an interrupted reorganisation) is left out.
+    # -NoTreeSearch (Settings, where the key is already kept and the ID-file list is not used): no tree search, so
+    # backup rows keep '<Private>:<Name>' and the ID-file list has only the PC-Private rows. No decrypted name reaches
+    # the log.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [switch]$NoTreeSearch)
     $names = Get-GuiKeyRemotes -Ctx $Ctx
     $remote = $names.Private + ':'
     $cat = Invoke-GuiRclone -RcloneArgs @('cat', ($remote + $script:BackupEncryptedName))
@@ -115,14 +118,16 @@ function Get-GuiEncryptedRestoreList {
             if ($rows.Count -gt 0) {
                 # Where each folder is in the tree (by Id), for its size only: a failed search keeps the old places.
                 $byId = @{}
-                try {
-                    foreach ($f in @(Find-GuiEncryptedTreeFolders -Ctx $Ctx)) {
-                        if ($null -eq $f -or [string]::IsNullOrEmpty([string]$f.Id)) { continue }
-                        $k = ([string]$f.Id).ToLowerInvariant()
-                        if (-not $byId.ContainsKey($k)) { $byId[$k] = [string]$f.RawPath }
+                if (-not $NoTreeSearch) {
+                    try {
+                        foreach ($f in @(Find-GuiEncryptedTreeFolders -Ctx $Ctx)) {
+                            if ($null -eq $f -or [string]::IsNullOrEmpty([string]$f.Id)) { continue }
+                            $k = ([string]$f.Id).ToLowerInvariant()
+                            if (-not $byId.ContainsKey($k)) { $byId[$k] = [string]$f.RawPath }
+                        }
                     }
+                    catch { Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message) }
                 }
-                catch { Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message) }
                 foreach ($row in $rows) {
                     if ([string]::IsNullOrEmpty([string]$row.id)) { continue }
                     $k = ([string]$row.id).ToLowerInvariant()
@@ -135,17 +140,20 @@ function Get-GuiEncryptedRestoreList {
     # No usable companion file: what PikPak itself holds. First the encrypted folders at their tree places (those in
     # _unconnected are left to Settings > Show > Reconnect: a restore does not move them).
     $rows = New-Object System.Collections.Generic.List[object]
-    $found = $null
-    try { $found = @(Find-GuiEncryptedTreeFolders -Ctx $Ctx) }
-    catch {
-        Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message)
-        throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
+    $treeIds = @{}
+    $found = @()
+    if (-not $NoTreeSearch) {
+        try { $found = @(Find-GuiEncryptedTreeFolders -Ctx $Ctx) }
+        catch {
+            Write-GuiLog $Ctx.Config ('Searching for encrypted folders in PikPak failed: ' + $_.Exception.Message)
+            throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
+        }
     }
     foreach ($f in $found) {
         if ($null -eq $f -or $f.Unconnected -eq $true) { continue }
         $name = [string]$f.Label
         if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$f.Leaf }
-        $id = $null; if (-not [string]::IsNullOrEmpty([string]$f.Id)) { $id = [string]$f.Id }
+        $id = $null; if (-not [string]::IsNullOrEmpty([string]$f.Id)) { $id = [string]$f.Id; $treeIds[$id.ToLowerInvariant()] = $true }
         $last = $null; if (-not [string]::IsNullOrWhiteSpace([string]$f.LastPath)) { $last = [string]$f.LastPath }
         $rows.Add(@{ name = $name; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last)
                 place = (Get-GuiEncryptedTreePlace -Ctx $Ctx -RawPath ([string]$f.RawPath)) })
@@ -156,16 +164,18 @@ function Get-GuiEncryptedRestoreList {
     if ($null -eq $cfg) { $cfg = @{ PrivateRemote = $names.Private } }
     foreach ($n in @(Get-GuiRemotePrivateNames -Ctx @{ Config = $cfg })) {
         $r = Invoke-GuiRclone -RcloneArgs @('cat', ($remote + $n + '/' + (Get-FolderMarkerName -Kind 'private')))
-        $found = ConvertTo-RemoteMarkerResult -Result $r
-        if ($found.Failed) {
+        $marker = ConvertTo-RemoteMarkerResult -Result $r
+        if ($marker.Failed) {
             Write-GuiLog $Ctx.Config ('Reading the ID file of {0}{1} failed (exit {2})' -f $remote, $n, $r.ExitCode)
             throw (New-GuiException 'remote-failed' "Your encrypted folders in PikPak couldn't be listed. Try again.")
         }
         $id = $null; $last = $null
-        if ($found.Found -and -not $found.Marker.ContainsKey('Invalid')) {
-            $id = [string]$found.Marker.Id
-            if (-not [string]::IsNullOrEmpty([string]$found.Marker.LastPath)) { $last = [string]$found.Marker.LastPath }
+        if ($marker.Found -and -not $marker.Marker.ContainsKey('Invalid')) {
+            $id = [string]$marker.Marker.Id
+            if (-not [string]::IsNullOrEmpty([string]$marker.Marker.LastPath)) { $last = [string]$marker.Marker.LastPath }
         }
+        # The same folder already listed at its tree place (a reorganisation stopped half way): one row only.
+        if (-not [string]::IsNullOrEmpty($id) -and $treeIds.ContainsKey($id.ToLowerInvariant())) { continue }
         $rows.Add(@{ name = $n; id = $id; lastPath = $last; paused = $false; entry = $null; resolved = (Get-GuiRestorePathInfo -Path $last); place = ($remote + $n) })
     }
     @{ source = 'idfiles'; folders = $rows.ToArray(); pairs = @() }
@@ -265,7 +275,8 @@ function Invoke-GuiUseKey {
         }
     }
     finally { $k = $null }
-    $res = Get-GuiEncryptedRestoreList -Ctx $Ctx
+    # Settings (no -Setup) drops the ID-file list and already keeps the key: a tree search there could only fail it.
+    $res = Get-GuiEncryptedRestoreList -Ctx $Ctx -NoTreeSearch:(-not $Setup)
     $res['usedExisting'] = $false
     $res
 }
