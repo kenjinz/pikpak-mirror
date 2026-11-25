@@ -15,7 +15,8 @@
 Spec: `docs/superpowers/specs/2026-11-22-mirror-tree-design.md`. One PikPak tree under `PC-Mirror` matching the PC;
 nested plain and encrypted folders; an encrypted folder's own name is encrypted; an ID file in every directory so
 moved/re-added folders are moved inside PikPak instead of uploaded twice; stop a parent = stop its tree; stop means
-stop; a folder's kind never changes as a side effect; `PC-Private` deleted after migration; no PikPak holding for
+stop; a folder's kind never changes as a side effect; `PC-Private` is NOT deleted after migration: it is kept as the
+key's home and holds only the encrypted folder-list backup (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.); no PikPak holding for
 encrypted folders (owner: evaluate later).
 
 ## Done
@@ -37,7 +38,8 @@ findings were fixed or ruled on (rulings listed in the two carry-over notes).
 2. **Live migration** (after Part 3 is built and tested): stop and ask the owner; run from the dev build on the
    live config; expected moves: Documents (`PC-Mirror/C-Users/OneDrive/Documents` →
    `PC-Mirror/C/Users/User/OneDrive/Documents`), PrivateMock → `PC-Mirror/D/`, FolderA and FolderB →
-   `PC-Mirror/H/NewFolder/New folder/Pictures/`; then delete `PC-Private`; check the next sync uploads only ID files.
+   `PC-Mirror/H/NewFolder/New folder/Pictures/`; then `PC-Private` is kept (only the encrypted backup file may remain;
+   empty folders left in it are removed with `rmdirs --leave-root`; Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.); check the next sync uploads only ID files.
 3. **Merge `mirror-tree` into `main`** once the live migration has succeeded (owner decides; also whether to push
    and release).
 4. **Part 4 — App (not planned yet).** Tree view with plain/encrypted and syncing/paused/stopped; Stop sync /

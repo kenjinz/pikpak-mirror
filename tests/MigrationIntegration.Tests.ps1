@@ -255,6 +255,32 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
         (Get-PlaceSize -Place 'private:Enc1').Count | Should -Be 3   # e1.txt, RCLONE_TEST, .pikpak-encrypted.json
     }
 
+    It 'rclone rmdirs --leave-root removes empty folders only (never a file, never the root); lsf -R --files-only sees files at any depth' {
+        if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
+        # What step 8 relies on, against real rclone.
+        $t = New-OldLayout
+        $root = Join-Path $t.Cloud 'Keep'
+        New-Item -ItemType Directory -Path (Join-Path $root 'empty\deeper') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $root 'full\sub') -Force | Out-Null
+        Write-TestFile (Join-Path $root 'top.txt') 'top'
+        Write-TestFile (Join-Path $root 'full\sub\deep.txt') 'deep'
+        $r = Invoke-TestRclone @('lsf', '-R', '--files-only', 'pikpak:Keep')
+        $r.ExitCode | Should -Be 0
+        @($r.Output | Where-Object { $_ } | Sort-Object) | Should -Be @('full/sub/deep.txt', 'top.txt')
+        (Invoke-TestRclone @('lsf', '-R', '--files-only', 'pikpak:Nope')).ExitCode | Should -Be 3
+        $r = Invoke-TestRclone @('rmdirs', 'pikpak:Keep', '--leave-root')
+        $r.ExitCode | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $root 'empty') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $root 'full\sub\deep.txt') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $root 'top.txt') | Should -BeTrue
+        # an all-empty tree: the root stays
+        $only = Join-Path $t.Cloud 'OnlyEmpty'
+        New-Item -ItemType Directory -Path (Join-Path $only 'a\b') -Force | Out-Null
+        (Invoke-TestRclone @('rmdirs', 'pikpak:OnlyEmpty', '--leave-root')).ExitCode | Should -Be 0
+        Test-Path -LiteralPath $only -PathType Container | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $only -Force) | Should -BeNullOrEmpty
+    }
+
     It 'moves every folder to its tree place, verified, then the first sync resyncs without uploading again' {
         if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
         $t = New-OldLayout

@@ -237,10 +237,10 @@ key, no longer a PikPak path. State keys stay as today (pair `Name`, `private:<N
    confirms in the migration box ("Deleted encrypted files kept until <newest date> will be removed").
 4. Verify by listing every moved directory through its new remote and comparing counts and sizes with the
    pre-move listing.
-5. Only when every check passes: `PC-Private` is kept, never deleted. It must hold no directories and, of files,
-   only the encrypted folder-list backup (`.pikpak-sync-encrypted.json`, under its encrypted name), which is never
-   moved or deleted. Anything else left (see *Unconnected encrypted folders*) stops the migration until the owner
-   answers. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
+5. Only when every check passes: `PC-Private` is kept, never deleted. Of files (at any depth) it must hold only
+   the encrypted folder-list backup (`.pikpak-sync-encrypted.json`, under its encrypted name), which is never moved
+   or deleted; empty folders left in it are removed (`rclone rmdirs --leave-root`). Any other file left (see
+   *Unconnected encrypted folders*) stops the migration until the owner answers. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 6. Every migrated region's first sync is a merge.
 
 Migration is resumable: each step records progress in state, and a run interrupted halfway continues from

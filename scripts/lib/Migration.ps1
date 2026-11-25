@@ -513,8 +513,9 @@ function Invoke-MirrorMigration {
     #  7. Unconnected: 'keep' -> <MirrorRoot>/_unconnected/<RawName> (verified; an interrupted keep, no longer listed in
     #     PC-Private, is verified from its saved size, R8); 'delete' -> purge of that folder only. 7b: the
     #     old holding folder purged (only that folder).
-    #  8. PC-Private is kept as the key's home (owner decision 2026-11-25), never deleted: it must hold no folders and,
-    #     of files, only the encrypted folder-list backup (its encrypted name); anything else stops the migration.
+    #  8. PC-Private is kept as the key's home (owner decision 2026-11-25), never deleted: of files (at any depth) it may
+    #     hold only the encrypted folder-list backup (its encrypted name), which is never touched; any other file stops the
+    #     migration. Empty folders left in it are removed with `rmdirs --leave-root` (R15).
     #  9. (R3) State: every moved or rewritten folder gets ResyncPending and its new Get-FolderIdentity (no "mapping
     #     changed" toast), saved with State.Migration still there; then the config (Rewrites, Layout 'tree') through
     #     Save-MirrorConfig; then State.Migration is removed.
@@ -749,33 +750,37 @@ function Invoke-MirrorMigration {
             }
         }
 
-        # 8. PC-Private stays as the key's home (owner decision 2026-11-25): it is never deleted. It may hold no folders and,
-        # of files, only the encrypted folder-list backup (Backup.ps1); that file is never touched here.
-        $dl = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', $plainBase) + $logArgs)
-        if ($dl.ExitCode -ne 0 -and $dl.ExitCode -ne 3) {
-            return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $dl.ExitCode, $LogFile))
+        # 8. PC-Private stays as the key's home (owner decision 2026-11-25, R15): it is never deleted. Of files (counted at
+        # every depth) it may hold only the encrypted folder-list backup, which is never touched. Empty folders left in it
+        # are removed (`rmdirs --leave-root` never deletes a file); a folder that still holds a file stops the run.
+        $fl = Invoke-RcloneOutput -Arguments (@('lsf', '-R', '--files-only', $plainBase) + $logArgs)
+        if ($fl.ExitCode -ne 0 -and $fl.ExitCode -ne 3) {
+            return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $fl.ExitCode, $LogFile))
         }
-        if ($dl.ExitCode -eq 0) {
-            $dirsLeft = @(Get-MigrationDirNames $dl.Output)
-            if ($dirsLeft.Count -gt 0) {
-                $stop = 'PC-Private ({0}) still holds {1} folder(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $dirsLeft.Count, $LogFile
+        if ($fl.ExitCode -eq 0) {
+            $filesLeft = @(@($fl.Output) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_) -replace '[\r\n]+$', '' } | Where-Object { $_.Length -gt 0 })
+            $backupName = [string]$script:BackupEncryptedName
+            if ([string]::IsNullOrEmpty($backupName)) { $backupName = '.pikpak-sync-encrypted.json' }
+            $backupEnc = ''
+            if (@($filesLeft | Where-Object { $_ -notmatch '/' }).Count -gt 0) {
+                $backupEnc = [string](ConvertTo-EncryptedNames -Config @{ PrivateRemote = $privRemote } -Names @($backupName) -LogFile $LogFile)[$backupName]
+            }
+            # The backup is the one file at the top; a name with a '/' is a file inside a folder.
+            $strays = @($filesLeft | Where-Object { $_ -match '/' -or $_ -cne $backupEnc })
+            if ($strays.Count -gt 0) {
+                $stop = 'PC-Private ({0}) still holds {1} file(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $strays.Count, $LogFile
                 & $note $stop
                 return (& $out $false $stop)
             }
-            $fl = Invoke-RcloneOutput -Arguments (@('lsf', '--files-only', $plainBase) + $logArgs)
-            if ($fl.ExitCode -ne 0 -and $fl.ExitCode -ne 3) {
-                return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $fl.ExitCode, $LogFile))
+            $dl = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', $plainBase) + $logArgs)
+            if ($dl.ExitCode -ne 0 -and $dl.ExitCode -ne 3) {
+                return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $dl.ExitCode, $LogFile))
             }
-            $filesLeft = @(@($fl.Output) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_) -replace '[\r\n]+$', '' } | Where-Object { $_.Length -gt 0 })
-            if ($filesLeft.Count -gt 0) {
-                $backupName = [string]$script:BackupEncryptedName
-                if ([string]::IsNullOrEmpty($backupName)) { $backupName = '.pikpak-sync-encrypted.json' }
-                $backupEnc = (ConvertTo-EncryptedNames -Config @{ PrivateRemote = $privRemote } -Names @($backupName) -LogFile $LogFile)[$backupName]
-                $strays = @($filesLeft | Where-Object { $_ -cne [string]$backupEnc })
-                if ($strays.Count -gt 0) {
-                    $stop = 'PC-Private ({0}) still holds {1} file(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $strays.Count, $LogFile
-                    & $note $stop
-                    return (& $out $false $stop)
+            if ($dl.ExitCode -eq 0 -and @(Get-MigrationDirNames $dl.Output).Count -gt 0) {
+                $r = Invoke-RcloneOutput -Arguments (@('rmdirs', $plainBase, '--leave-root') + $logArgs)
+                & $note ('rmdirs {0} --leave-root: exit code {1}' -f $plainBase, $r.ExitCode)
+                if ($r.ExitCode -ne 0) {
+                    return (& $out $false ('Removing the empty folders left in {0} failed (rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $r.ExitCode, $LogFile))
                 }
             }
         }
