@@ -19,8 +19,8 @@ stopped, re-added or moved.
 
 1. **Add a tree.** Adding a folder covers everything under it. Its loose files take its kind (plain or
    encrypted). A subfolder that is already set up keeps its own kind; any other subfolder takes the parent's.
-2. **One root.** `PC-Mirror` is the only sync root in PikPak. `PC-Private` goes away once its contents are
-   moved into `PC-Mirror` (see *Migration*).
+2. **One root.** `PC-Mirror` is the only sync root in PikPak. `PC-Private` is emptied once its contents are
+   moved into `PC-Mirror` (see *Migration*), but it stays as the key's home. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 3. **PikPak tree = PC tree.** A folder's place in PikPak follows its PC path. Plain folders keep readable names.
    An encrypted folder's own name is encrypted too, and so is everything inside it (owner's choice; plain
    folders inside an encrypted one keep readable names).
@@ -51,7 +51,8 @@ stopped, re-added or moved.
   copy that any delete already leaves).
 - Encrypted data uploaded readable, or encrypted gibberish downloaded onto the PC as files.
 - Two syncs writing the same files.
-- `PC-Private` deleted while anything in it is not yet safely in `PC-Mirror`.
+- `PC-Private` emptied while anything in it is not yet safely in `PC-Mirror`, or anything but the encrypted
+  folder-list backup left in it after migration. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 - A directory moved in PikPak onto a place that already holds a different directory.
 
 ## Approaches
@@ -102,8 +103,8 @@ stopped, re-added or moved.
   `private,remote='<plain remote>:<PikPak path of the region's parent>':<encrypted leaf>`. Checked 2026-11-22:
   the key stays in the rclone config (never on a command line), and names encrypt the same as before. Code
   that splits a remote path at its first `:` must handle the quoted override.
-- The rclone remote `private` (crypt over `PC-Private`) is retired after migration; the key (password + salt)
-  is kept, it is the same key.
+- The rclone remote `private` (crypt over `PC-Private`) stays after migration; the key (password + salt) is the
+  same key. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 
 ### Region syncs and what each skips
 
@@ -232,12 +233,14 @@ key, no longer a PikPak path. State keys stay as today (pair `Name`, `private:<N
 2. For each set-up folder: compute its new PikPak place; move its current PikPak directory there server-side
    (plain: `PC-Mirror/<Remote>` → derived path when different; encrypted: `PC-Private/<enc(Name)>` →
    `PC-Mirror/<plain anchor>/<enc(leaf)>`). Encrypted file names inside are unchanged, so no re-upload.
-3. `private:_holding` (old encrypted holding) is not moved; it is deleted with `PC-Private` after the owner
+3. `private:_holding` (old encrypted holding) is not moved; it is deleted (that folder only) after the owner
    confirms in the migration box ("Deleted encrypted files kept until <newest date> will be removed").
 4. Verify by listing every moved directory through its new remote and comparing counts and sizes with the
    pre-move listing.
-5. Only when every check passes and `PC-Private` holds nothing but empty directories: delete `PC-Private`.
-   Anything left (see *Unconnected encrypted folders*) blocks the delete until the owner answers.
+5. Only when every check passes: `PC-Private` is kept, never deleted. It must hold no directories and, of files,
+   only the encrypted folder-list backup (`.pikpak-sync-encrypted.json`, under its encrypted name), which is never
+   moved or deleted. Anything else left (see *Unconnected encrypted folders*) stops the migration until the owner
+   answers. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 6. Every migrated region's first sync is a merge.
 
 Migration is resumable: each step records progress in state, and a run interrupted halfway continues from
@@ -248,7 +251,8 @@ the last confirmed move.
 On 2026-11-22 the live `PC-Private` held three folders (`PrivateMock`, `FolderA`, `FolderB`), all connected to
 PC folders, so migration moves everything. If a folder with no PC connection is found at migration time, the
 app lists it by its real name and asks the owner: keep it (moved to `PC-Mirror/_unconnected/`, still
-encrypted) or delete it. `PC-Private` is deleted only after every such folder is answered.
+encrypted) or delete it. The migration finishes only after every such folder is answered; `PC-Private` itself
+stays (see *Migration* step 5).
 
 ## Decisions added during the build (2026-11-22 to 2026-11-24)
 

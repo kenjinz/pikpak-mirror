@@ -193,6 +193,12 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
             $r = Invoke-TestRclone @('copy', $oldSrc, 'private:Old')
             $r.ExitCode | Should -Be 0
             Write-TestFile (Join-Path $t.Cloud 'PC-Mirror\C-Users\Docs\cloud-only.txt') 'cloud only'
+            # The encrypted folder-list backup, as Backup.ps1 uploads it: private:.pikpak-sync-encrypted.json (the one file
+            # PC-Private keeps after the migration, as the key's home).
+            $t.BackupSrc = Join-Path $t.Dir 'backup-src.json'
+            Write-TestFile $t.BackupSrc '{"folders":["Enc1","Enc2"]}'
+            $r = Invoke-TestRclone @('copyto', $t.BackupSrc, ('private:' + $script:BackupEncryptedName))
+            $r.ExitCode | Should -Be 0
 
             $st = New-MirrorState
             foreach ($k in @('Docs', 'private:Enc1', 'private:Enc2')) {
@@ -207,6 +213,7 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
             $t.EncEnc1 = Get-EncName 'Enc1'
             $t.EncVault = Get-EncName 'Vault'
             $t.EncOld = Get-EncName 'Old'
+            $t.EncBackup = Get-EncName $script:BackupEncryptedName
             $t.Enc1Over = "private,remote='pikpak:PC-Mirror/{0}':Enc1" -f $t.DocsPlace
             $t.Enc2Over = "private,remote='pikpak:PC-Mirror/{0}':Vault" -f $t.DPlace
             $t.OldOver = "private,remote='pikpak:PC-Mirror/_unconnected':Old"
@@ -277,8 +284,19 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
         # the unconnected folder kept, under its encrypted name
         Test-Path -LiteralPath (Join-Path $t.Cloud ('PC-Mirror\_unconnected\' + $t.EncOld)) -PathType Container | Should -BeTrue
         Get-RemoteFiles $t.OldOver | Should -Be $oldBefore
-        # nothing left at the old places
-        Test-Path -LiteralPath (Join-Path $t.Cloud 'PC-Private') | Should -BeFalse
+        # nothing left at the old places; PC-Private stays as the key's home, holding only the folder-list backup
+        Test-Path -LiteralPath (Join-Path $t.Cloud 'PC-Private') -PathType Container | Should -BeTrue
+        $dirs = Invoke-TestRclone @('lsf', '--dirs-only', 'pikpak:PC-Private')
+        $dirs.ExitCode | Should -Be 0
+        @($dirs.Output | Where-Object { $_ }) | Should -BeNullOrEmpty
+        $r = Invoke-TestRclone @('cat', ('private:' + $script:BackupEncryptedName))
+        $r.ExitCode | Should -Be 0
+        ($r.Output -join '') | Should -BeExactly '{"folders":["Enc1","Enc2"]}'
+        $r = Invoke-TestRclone @('lsf', 'private:')
+        $r.ExitCode | Should -Be 0
+        @($r.Output | Where-Object { $_ }) | Should -Be @($script:BackupEncryptedName)
+        # (under its encrypted name in the plain remote)
+        @(Get-RemoteFiles 'pikpak:PC-Private') | Should -Be @($t.EncBackup)
         Get-RemoteFiles 'pikpak:PC-Mirror/C-Users' | Should -BeNullOrEmpty
 
         # The config: tree layout, the derived Remote, the old one kept in the .bak.
@@ -400,7 +418,10 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
         Get-RemoteFiles $t.Enc1Over | Should -Be $enc1Before
         Get-RemoteFiles $t.Enc2Over | Should -Contain 'e2.txt'
         Get-RemoteFiles $t.OldOver | Should -Contain 'o.txt'
-        Test-Path -LiteralPath (Join-Path $t.Cloud 'PC-Private') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $t.Cloud 'PC-Private') -PathType Container | Should -BeTrue
+        (Invoke-TestRclone @('lsf', '--dirs-only', 'pikpak:PC-Private')).Output | Where-Object { $_ } | Should -BeNullOrEmpty
+        $r = Invoke-TestRclone @('lsf', 'private:')
+        @($r.Output | Where-Object { $_ }) | Should -Be @($script:BackupEncryptedName)
         (Get-RawMirrorConfig -Path $t.CfgPath).Layout | Should -BeExactly 'tree'
         (Get-MirrorState -StateDir $t.StateDir).Migration | Should -BeNullOrEmpty
     }

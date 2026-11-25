@@ -394,6 +394,11 @@ Describe 'Migration: Invoke-MirrorMigration' {
             param([string]$Path)
             @($script:Cloud.Keys | Where-Object { Test-Under -Key $_ -Path $Path })
         }
+        function script:Get-CloudFileCount {
+            param([string]$Path)
+            [long](@(Get-CloudKeys -Path $Path) | ForEach-Object { $script:Cloud[$_].Count } | Measure-Object -Sum).Sum
+        }
+        $script:BackupFile = 'enc-.pikpak-sync-encrypted.json'
         # A measured place as a path in the fake cloud: crypt names are 'enc-<name>'.
         function script:ConvertTo-CloudPath {
             param([string]$Place)
@@ -457,6 +462,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
         $script:ShowExit = 0
         $script:ShowBase = 'pikpak:PC-Private'
         $script:Hidden = @()
+        $script:LeaveEmpty = @()
         $script:PrivListExit = $null
         $script:LoseOn = $null
         $script:MoveExit = 0
@@ -482,6 +488,16 @@ Describe 'Migration: Invoke-MirrorMigration' {
                 'lsjson' { return (& $ok @($script:HoldJson)) }
                 'lsf' {
                     $t = @($p | Select-Object -Skip 1 | Where-Object { $_.Contains(':') })[0]
+                    if ($p -contains '--files-only') {
+                        # The files directly in a folder: its Files names, else Count anonymous ones.
+                        if (@(Get-CloudKeys -Path $t).Count -eq 0) { return (& $code 3) }
+                        $names = @()
+                        if ($script:Cloud.ContainsKey($t)) {
+                            if ($null -ne $script:Cloud[$t].Files) { $names = @($script:Cloud[$t].Files) }
+                            else { $names = @(for ($i = 1; $i -le [int]$script:Cloud[$t].Count; $i++) { 'loose-' + $i }) }
+                        }
+                        return (& $ok $names)
+                    }
                     if ($p -contains '--dirs-only') {
                         $decrypt = ($t -ceq 'private:')
                         $real = $t
@@ -518,6 +534,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
                         $script:Cloud[$dst + $k.Substring($src.Length)] = $v
                     }
                     Set-ParentKept -Path $src
+                    if ($script:LeaveEmpty -contains $src) { $script:Cloud[$src] = @{ Count = 0; Bytes = 0 } }   # rclone kept the empty source folder
                     return (& $ok @())
                 }
                 'purge' {
@@ -532,7 +549,8 @@ Describe 'Migration: Invoke-MirrorMigration' {
         }
     }
 
-    It 'happy path: moves and verifies every folder, purges PC-Private, switches the config, marks the state' {
+    It 'happy path: moves and verifies every folder, keeps PC-Private and its backup file, switches the config, marks the state' {
+        $script:Cloud['pikpak:PC-Private'] = @{ Count = 1; Bytes = 40; Files = @($script:BackupFile) }   # the folder-list backup
         $st = New-MirrorState
         $st.Pairs['Documents'] = @{ Seeded = $true; FilterHash = 'f'; Identity = 'old-identity'; LastExit = 0; LastRun = $null }
         Save-MirrorState -StateDir $script:StateDir -State $st
@@ -550,11 +568,15 @@ Describe 'Migration: Invoke-MirrorMigration' {
         $script:Cloud['pikpak:PC-Mirror/C/Users/K/OneDrive/Documents/Sub'].Count | Should -Be 1
         $script:Cloud['pikpak:PC-Mirror/D/enc-PrivateMock'].Bytes | Should -Be 200
         $script:Cloud['pikpak:PC-Mirror/H/NewFolder/New folder/Pictures/enc-Normal'].Bytes | Should -Be 400
-        @(Get-CloudKeys -Path 'pikpak:PC-Private').Count | Should -Be 0
+        # PC-Private stays, holding only the backup file (never purged, never moved).
+        @(Get-CloudKeys -Path 'pikpak:PC-Private') | Should -Be @('pikpak:PC-Private')
+        $script:Cloud['pikpak:PC-Private'].Files | Should -Be @($script:BackupFile)
+        (Get-CloudFileCount -Path 'pikpak:PC-Private') | Should -Be 1
         # The emptied old parent folders stay (empty); no file is left at the old place.
         @(Get-CloudKeys -Path 'pikpak:PC-Mirror/C-Users/OneDrive/Documents').Count | Should -Be 0
         (@(Get-CloudKeys -Path 'pikpak:PC-Mirror/C-Users') | ForEach-Object { $script:Cloud[$_].Count } | Measure-Object -Sum).Sum | Should -Be 0
-        @(Get-Calls 'purge' | ForEach-Object { $_[1] }) -join ',' | Should -BeExactly 'pikpak:PC-Private'
+        @(Get-Calls 'purge').Count | Should -Be 0
+        @(Get-Calls 'moveto' | Where-Object { $_[1] -ceq 'pikpak:PC-Private' }).Count | Should -Be 0
 
         $raw = Get-RawMirrorConfig -Path $script:CfgPath
         $raw.Layout | Should -BeExactly 'tree'
@@ -770,27 +792,57 @@ Describe 'Migration: Invoke-MirrorMigration' {
         @(Get-Calls 'moveto' | Where-Object { $_[1] -ceq 'pikpak:PC-Private/enc-Old' -and $_[2] -ceq 'pikpak:PC-Mirror/_unconnected/enc-Old' }).Count | Should -Be 1
         @(Get-Calls 'size' | Where-Object { $_[1] -ceq 'private:Old' }).Count | Should -Be 1
         @(Get-Calls 'size' | Where-Object { $_[1] -ceq "private,remote='pikpak:PC-Mirror/_unconnected':Old" }).Count | Should -Be 1
-        @(Get-CloudKeys -Path 'pikpak:PC-Private').Count | Should -Be 0
+        (Get-CloudFileCount -Path 'pikpak:PC-Private') | Should -Be 0
     }
 
-    It 'delete: only that unconnected folder is purged (then the empty PC-Private)' {
+    It 'delete: only that unconnected folder is purged; PC-Private itself is not' {
         $script:Cloud['pikpak:PC-Private/enc-Old'] = @{ Count = 1; Bytes = 5 }
         $script:Cloud['pikpak:PC-Private/enc-Old2'] = @{ Count = 2; Bytes = 6 }
         $r = Invoke-Mig -Decisions @{ 'enc-Old' = 'delete'; 'enc-Old2' = 'keep' }
         $r.Ok | Should -BeTrue -Because $r.Message
-        @(Get-Calls 'purge' | ForEach-Object { $_[1] }) -join ',' | Should -BeExactly 'pikpak:PC-Private/enc-Old,pikpak:PC-Private'
+        @(Get-Calls 'purge' | ForEach-Object { $_[1] }) -join ',' | Should -BeExactly 'pikpak:PC-Private/enc-Old'
         $script:Cloud['pikpak:PC-Mirror/_unconnected/enc-Old2'].Count | Should -Be 2
         @(Get-CloudKeys -Path 'pikpak:PC-Mirror/_unconnected/enc-Old').Count | Should -Be 0
     }
 
-    It 'PC-Private still holding files after every step is kept, and the config is not switched' {
-        $script:Cloud['pikpak:PC-Private'] = @{ Count = 1; Bytes = 9 }   # a loose file at the top
+    It 'PC-Private holding a stray file after every step stops the run, and the config is not switched' {
+        $script:Cloud['pikpak:PC-Private'] = @{ Count = 1; Bytes = 9; Files = @('enc-stray.txt') }   # a loose file at the top
         $r = Invoke-Mig
         $r.Ok | Should -BeFalse
         $r.Message | Should -BeExactly ('PC-Private (pikpak:PC-Private) still holds 1 file(s), so it was kept. Nothing else was changed; see {0}.' -f $script:Log)
         @(Get-Calls 'purge').Count | Should -Be 0
         [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
         @($r.Done).Count | Should -Be 3
+    }
+
+    It 'the backup file next to a stray file: only the stray file is counted, and the backup is untouched' {
+        $script:Cloud['pikpak:PC-Private'] = @{ Count = 2; Bytes = 49; Files = @($script:BackupFile, 'enc-stray.txt') }
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('PC-Private (pikpak:PC-Private) still holds 1 file(s), so it was kept. Nothing else was changed; see {0}.' -f $script:Log)
+        @(Get-Calls 'purge').Count | Should -Be 0
+        $script:Cloud['pikpak:PC-Private'].Files | Should -Be @($script:BackupFile, 'enc-stray.txt')
+        [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
+    }
+
+    It 'a folder left in PC-Private after every step stops the run, naming the count and the place' {
+        # a move that leaves its (empty) source folder behind: PC-Private holds a folder, so nothing is purged and the config stays
+        $script:Cloud['pikpak:PC-Private'] = @{ Count = 1; Bytes = 40; Files = @($script:BackupFile) }
+        $script:LeaveEmpty = @('pikpak:PC-Private/enc-Normal')
+        $r = Invoke-Mig
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('PC-Private (pikpak:PC-Private) still holds 1 folder(s), so it was kept. Nothing else was changed; see {0}.' -f $script:Log)
+        @(Get-Calls 'purge').Count | Should -Be 0
+        $script:Cloud['pikpak:PC-Private'].Files | Should -Be @($script:BackupFile)
+        [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
+    }
+
+    It 'an empty PC-Private after every step passes and is not purged' {
+        $r = Invoke-Mig
+        $r.Ok | Should -BeTrue -Because $r.Message
+        @(Get-Calls 'purge').Count | Should -Be 0
+        @(Get-Calls 'size' | Where-Object { $_[1] -ceq 'pikpak:PC-Private' }).Count | Should -Be 0
+        (Get-RawMirrorConfig -Path $script:CfgPath).Layout | Should -BeExactly 'tree'
     }
 
     It '-Preview returns the plan and makes no rclone writes' {
@@ -812,7 +864,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
         @(Get-Calls 'purge').Count | Should -Be 0
     }
 
-    It 'holding with _holding = delete: purged before the PC-Private count check' {
+    It 'holding with _holding = delete: only the holding folder is purged, before the PC-Private check' {
         $script:Cloud['pikpak:PC-Private/enc-_holding/2026-11-20'] = @{ Count = 1; Bytes = 10 }
         $script:HoldJson = '[{"Path":"2026-11-20/x.txt","ModTime":"2026-11-20T12:00:00Z"}]'
         $r = Invoke-Mig -Decisions @{ '_holding' = 'delete' }
@@ -821,11 +873,12 @@ Describe 'Migration: Invoke-MirrorMigration' {
         $iHold = -1; $iSize = -1
         for ($i = 0; $i -lt $all.Count; $i++) {
             if ($all[$i][0] -ceq 'purge' -and $all[$i][1] -ceq 'pikpak:PC-Private/enc-_holding') { $iHold = $i }
-            if ($all[$i][0] -ceq 'size' -and $all[$i][1] -ceq 'pikpak:PC-Private') { $iSize = $i }
+            if ($all[$i][0] -ceq 'lsf' -and $all[$i] -contains '--files-only' -and $all[$i] -contains 'pikpak:PC-Private') { $iSize = $i }
         }
         $iHold | Should -BeGreaterThan -1
         $iSize | Should -BeGreaterThan $iHold
-        @(Get-CloudKeys -Path 'pikpak:PC-Private').Count | Should -Be 0
+        @(Get-Calls 'purge' | ForEach-Object { $_[1] }) -join ',' | Should -BeExactly 'pikpak:PC-Private/enc-_holding'
+        (Get-CloudFileCount -Path 'pikpak:PC-Private') | Should -Be 0
     }
 
     It 'nested old places (one old place inside another) stop before any move, naming both folders' {
@@ -941,7 +994,7 @@ Describe 'Migration: Invoke-MirrorMigration' {
         @($mid.Migration.Done).Count | Should -Be 3
         $mid.Pairs['Documents'].ResyncPending | Should -BeTrue
         $mid.Pairs['private:Normal'].Identity | Should -Not -BeNullOrEmpty
-        @(Get-CloudKeys -Path 'pikpak:PC-Private').Count | Should -Be 0
+        (Get-CloudFileCount -Path 'pikpak:PC-Private') | Should -Be 0
 
         $script:FailSave = $false
         $script:Calls.Clear()
@@ -1141,25 +1194,28 @@ Describe 'Migration: Invoke-MirrorMigration' {
         [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
     }
 
-    It 'final review 2: PC-Private that cannot be removed names the file count, the place and the log' {
+    It 'final review 2: a PC-Private with stray files names the file count, the place and the log' {
         $script:Cloud['pikpak:PC-Private'] = @{ Count = 3; Bytes = 9 }
         $r = Invoke-Mig
         $r.Ok | Should -BeFalse
         $r.Message | Should -BeExactly ('PC-Private (pikpak:PC-Private) still holds 3 file(s), so it was kept. Nothing else was changed; see {0}.' -f $script:Log)
     }
 
-    It 'R14: an interrupted move that left an empty old folder and a matching new place counts as done (the empty folder is left alone)' {
+    It 'R14: an interrupted move that left an empty old folder and a matching new place counts as done (the empty folder is left alone; PC-Private then stops the run naming it)' {
         $st = New-MirrorState
         $st.Migration = @{ Done = [string[]]@(); Measured = @{ 'private:Normal' = @{ Count = [long]4; Bytes = [long]400 } } }
         Save-MirrorState -StateDir $script:StateDir -State $st
         $script:Cloud['pikpak:PC-Private/enc-Normal'] = @{ Count = 0; Bytes = 0 }   # the empty source directory rclone kept
         $script:Cloud['pikpak:PC-Mirror/H/NewFolder/New folder/Pictures/enc-Normal'] = @{ Count = 4; Bytes = 400 }
         $r = Invoke-Mig
-        $r.Ok | Should -BeTrue -Because $r.Message
+        # The move is done; the empty folder is a folder PC-Private still holds, so step 8 stops there (no purge).
+        $r.Ok | Should -BeFalse
+        $r.Message | Should -BeExactly ('PC-Private (pikpak:PC-Private) still holds 1 folder(s), so it was kept. Nothing else was changed; see {0}.' -f $script:Log)
         @($r.Done) -contains 'private:Normal' | Should -BeTrue
         @(Get-Calls 'moveto' | Where-Object { $_[1] -ceq 'pikpak:PC-Private/enc-Normal' }).Count | Should -Be 0
+        @(Get-Calls 'purge').Count | Should -Be 0
         $script:Cloud['pikpak:PC-Mirror/H/NewFolder/New folder/Pictures/enc-Normal'].Count | Should -Be 4
-        (Get-RawMirrorConfig -Path $script:CfgPath).Layout | Should -BeExactly 'tree'
+        [IO.File]::ReadAllText($script:CfgPath) | Should -BeExactly $script:OriginalConfigText
     }
 
     It 'R14: an empty old folder with a new place that does not match the saved size stops with the size-mismatch message' {

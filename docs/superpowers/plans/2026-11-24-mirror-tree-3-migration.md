@@ -4,7 +4,7 @@
 
 **Goal:** A one-time, resumable, owner-started migration moves the live PikPak data from the old layout
 (`PC-Mirror/<Remote>` for plain folders, `PC-Private/<encrypted Name>` for encrypted ones) into the tree layout
-with server-side moves only, verifies every move, deletes `PC-Private` when it is empty, and sets
+with server-side moves only, verifies every move, keeps `PC-Private` (only the encrypted backup file may remain), and sets
 `Layout = 'tree'` so the Part 1/2 engine starts syncing.
 
 **Architecture:** A new `scripts/lib/Migration.ps1` holds a planner (old place → new place per configured
@@ -39,8 +39,9 @@ at migration*). Carry-over: `docs/superpowers/notes/2026-11-22-mirror-tree-part1
   migration with a message; nothing is merged or overwritten.
 - Each move is verified: file count and total bytes of the old place before the move equal those of the new place
   after it (`rclone size --json`; encrypted places measured through the crypt remote).
-- `PC-Private` is deleted only when every configured encrypted folder has been moved and verified, every
-  unconnected folder has an owner decision carried out, and `PC-Private` then holds 0 files.
+- `PC-Private` is never deleted. The migration finishes only when every configured encrypted folder has been moved
+  and verified, every unconnected folder has an owner decision carried out, and `PC-Private` then holds no
+  directories and no file but the encrypted folder-list backup. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 - An encrypted folder's directory name changes from `enc(<config Name>)` to `enc(<PC leaf>)` when the two differ
   (moveto renames); file names inside are unchanged.
 - Config is rewritten only at the end, through `Save-MirrorConfig` (validated; `.bak` kept as today): every pair's
@@ -177,21 +178,25 @@ Steps, in order (each failure returns `Ok = $false` with a plain message and cha
    already returned `Ok = $false` with `Message = 'Confirm that the deleted encrypted files kept until <Newest,
    yyyy-MM-dd> may be removed.'` (step 4 checks this together with the unconnected decisions). Then
    `rclone purge <Remote>:PC-Private/<Holding.RawName>`.
-8. `Get-PlaceSize <Remote>:PC-Private` must be `Count = 0` (or `$null`); then `rclone purge <Remote>:PC-Private`.
-   Count > 0 → stop: `'PC-Private still holds files; it was kept.'`.
+8. `PC-Private` is kept (no purge). `lsf --dirs-only <Remote>:PC-Private` must list nothing (else stop: count and
+   place), and `lsf --files-only` may list only the backup file's encrypted name (`ConvertTo-EncryptedNames` of
+   `.pikpak-sync-encrypted.json`); any other file → stop: `'PC-Private (<place>) still holds <n> file(s), so it was
+   kept. Nothing else was changed; see <log>.'`. A missing or empty `PC-Private` passes. The backup file is never
+   moved or deleted. (Owner decision 2026-11-25: PC-Private is kept as the key's home; it holds only the encrypted folder-list backup; the key checks and setup keep using it.)
 9. Config: load raw config, apply `Rewrites`, set `Layout = 'tree'`, `Save-MirrorConfig` (errors → stop with them).
 10. State: for every migrated StateKey set `ResyncPending = $true` and `Identity` = the new `Get-FolderIdentity`
     (no "mapping changed" toast); remove `State.Migration`; save; release the lock (always, in `finally`).
 - Log every rclone call (`--log-file`, `--log-level INFO`).
 
 - [ ] **Step 1: Write failing tests** (temp ConfigPath + StateDir, mocked rclone keeping a fake remote tree):
-  happy path → 3 moves, PC-Private purged, config has `Layout = 'tree'` and Documents' derived Remote, state has
+  happy path → 3 moves, PC-Private kept with its backup file (no purge of it), config has `Layout = 'tree'` and Documents' derived Remote, state has
   `ResyncPending` and new identities, no `Migration` left; resume (first move already done: source gone, target
   present) → 2 moveto calls; target exists with source present → stops, no moveto, config unchanged; size mismatch →
   stops after that move, PC-Private kept, config unchanged; key check fails → nothing moved; lock held → refused;
   unconnected without decision → `Ok = $false` with plan; `keep` → moved to `_unconnected`; `delete` → purge of that
   one folder only; `-Preview` → no rclone writes; holding present without `_holding = 'delete'` → `Ok = $false`,
-  nothing moved; with it → holding purged before the `PC-Private` count check.
+  nothing moved; with it → holding purged before the `PC-Private` check; a stray file or a leftover directory in
+  `PC-Private` stops the run.
 - [ ] **Step 2–4:** FAIL → implement → PASS (full suite).
 - [ ] **Step 5:** Commit `feat(migration): resumable, verified migration`.
 
@@ -253,7 +258,7 @@ nested under a plain parent; an unconnected encrypted folder `Old` in `PC-Privat
 
 - [ ] **Step 1: Write the test:** run `Invoke-MirrorMigration` with `Old = 'keep'`; assert every folder at its tree
   place (encrypted ones readable through the new override remote with the same files), `_unconnected/<enc Old>`
-  present, `PC-Private` gone, config `Layout = 'tree'` and derived Remote; then `Invoke-MirrorRun` once: no
+  present, `PC-Private` kept with no directories and only the backup file (readable through `private:`), config `Layout = 'tree'` and derived Remote; then `Invoke-MirrorRun` once: no
   re-upload (cloud-only file still present; transferred bytes only ID/marker files), regions resynced,
   `ResyncPending` cleared, and (amendment D) every set-up folder's `.pikpak-id` on the PC holds its config Id
   (lower-cased) with `set:true`. Second test: interrupt after the first move (mock a failure on the second moveto), re-run,

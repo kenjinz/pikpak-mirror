@@ -511,8 +511,10 @@ function Invoke-MirrorMigration {
     #     in case: Invoke-MigrationCaseMove), then recorded in Done and saved. A folder never synced (no state entry or
     #     not Seeded) that is at neither place has nothing to move and counts as done (R7).
     #  7. Unconnected: 'keep' -> <MirrorRoot>/_unconnected/<RawName> (verified; an interrupted keep, no longer listed in
-    #     PC-Private, is verified from its saved size, R8); 'delete' -> purge. 7b: holding purged.
-    #  8. PC-Private must hold 0 files, then it is purged.
+    #     PC-Private, is verified from its saved size, R8); 'delete' -> purge of that folder only. 7b: the
+    #     old holding folder purged (only that folder).
+    #  8. PC-Private is kept as the key's home (owner decision 2026-11-25), never deleted: it must hold no folders and,
+    #     of files, only the encrypted folder-list backup (its encrypted name); anything else stops the migration.
     #  9. (R3) State: every moved or rewritten folder gets ResyncPending and its new Get-FolderIdentity (no "mapping
     #     changed" toast), saved with State.Migration still there; then the config (Rewrites, Layout 'tree') through
     #     Save-MirrorConfig; then State.Migration is removed.
@@ -747,18 +749,34 @@ function Invoke-MirrorMigration {
             }
         }
 
-        # 8. PC-Private, when it holds nothing any more.
-        $left = Get-PlaceSize -Place $plainBase -LogFile $LogFile
-        if ($null -ne $left) {
-            if ([long]$left.Count -gt 0) {
-                $stop = 'PC-Private ({0}) still holds {1} file(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $left.Count, $LogFile
+        # 8. PC-Private stays as the key's home (owner decision 2026-11-25): it is never deleted. It may hold no folders and,
+        # of files, only the encrypted folder-list backup (Backup.ps1); that file is never touched here.
+        $dl = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', $plainBase) + $logArgs)
+        if ($dl.ExitCode -ne 0 -and $dl.ExitCode -ne 3) {
+            return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $dl.ExitCode, $LogFile))
+        }
+        if ($dl.ExitCode -eq 0) {
+            $dirsLeft = @(Get-MigrationDirNames $dl.Output)
+            if ($dirsLeft.Count -gt 0) {
+                $stop = 'PC-Private ({0}) still holds {1} folder(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $dirsLeft.Count, $LogFile
                 & $note $stop
                 return (& $out $false $stop)
             }
-            $r = Invoke-RcloneOutput -Arguments (@('purge', $plainBase) + $logArgs)
-            & $note ('purge {0}: exit code {1}' -f $plainBase, $r.ExitCode)
-            if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3) {
-                return (& $out $false ('Removing the empty {0} from PikPak failed (rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $r.ExitCode, $LogFile))
+            $fl = Invoke-RcloneOutput -Arguments (@('lsf', '--files-only', $plainBase) + $logArgs)
+            if ($fl.ExitCode -ne 0 -and $fl.ExitCode -ne 3) {
+                return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $fl.ExitCode, $LogFile))
+            }
+            $filesLeft = @(@($fl.Output) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_) -replace '[\r\n]+$', '' } | Where-Object { $_.Length -gt 0 })
+            if ($filesLeft.Count -gt 0) {
+                $backupName = [string]$script:BackupEncryptedName
+                if ([string]::IsNullOrEmpty($backupName)) { $backupName = '.pikpak-sync-encrypted.json' }
+                $backupEnc = (ConvertTo-EncryptedNames -Config @{ PrivateRemote = $privRemote } -Names @($backupName) -LogFile $LogFile)[$backupName]
+                $strays = @($filesLeft | Where-Object { $_ -cne [string]$backupEnc })
+                if ($strays.Count -gt 0) {
+                    $stop = 'PC-Private ({0}) still holds {1} file(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $strays.Count, $LogFile
+                    & $note $stop
+                    return (& $out $false $stop)
+                }
             }
         }
 
