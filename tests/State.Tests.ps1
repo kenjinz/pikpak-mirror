@@ -45,6 +45,30 @@ Describe 'Get-MirrorState' {
         (Get-MirrorState -StateDir $dir).EncryptedMarkerName | Should -BeExactly 'nkkvabcr3534bmjdl1ldtjn5ch4b6vit2312jf61qaia2qdbrntg'
     }
 
+    It 'keeps migration progress (Migration): empty in an old state, round-trips Done and Measured, clears to null' {
+        $dir = Join-Path $TestDrive 'oldstate-migration'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'state.json'), '{"Month":"2026-10","TransferredBytes":5,"Pairs":{}}')
+        $s = Get-MirrorState -StateDir $dir
+        $s.Migration | Should -BeNullOrEmpty
+        $s.Migration = @{ Done = [string[]]@('private:Normal', 'Documents'); Measured = @{ 'private:PrivateMock' = @{ Count = [long]3; Bytes = [long]5000000000 } } }
+        Save-MirrorState -StateDir $dir -State $s
+        $r = Get-MirrorState -StateDir $dir
+        $r.Migration | Should -BeOfType [hashtable]
+        @($r.Migration.Done) -join ',' | Should -BeExactly 'private:Normal,Documents'
+        $r.Migration.Measured['private:PrivateMock'].Count | Should -Be 3
+        $r.Migration.Measured['private:PrivateMock'].Bytes | Should -Be 5000000000
+        $r.Migration.Measured['private:PrivateMock'].Bytes | Should -BeOfType [long]
+        $r.Migration = @{ Done = [string[]]@(); Measured = @{} }
+        Save-MirrorState -StateDir $dir -State $r
+        $e = Get-MirrorState -StateDir $dir
+        @($e.Migration.Done).Count | Should -Be 0
+        $e.Migration.Measured.Count | Should -Be 0
+        $e.Migration = $null
+        Save-MirrorState -StateDir $dir -State $e
+        (Get-MirrorState -StateDir $dir).Migration | Should -BeNullOrEmpty
+    }
+
     It 'round-trips through disk' {
         $dir = Join-Path $TestDrive 'rt'
         $s = Get-MirrorState -StateDir $dir

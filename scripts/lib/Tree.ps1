@@ -185,8 +185,9 @@ function ConvertTo-EncryptedNames {
     # never on the command line). Results are cached for the life of the process; only uncached names are asked for.
     # Throws 'crypt-names-failed: <detail>' on a non-zero exit or when a name is missing from the output; the whole
     # output is validated before anything is cached, so a failure leaves the cache untouched.
+    # -LogFile: rclone logs the call there (level INFO).
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names)
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names, [string]$LogFile)
 
     $remote = [string]$Config.PrivateRemote
     if ([string]::IsNullOrWhiteSpace($remote)) { $remote = 'private' }
@@ -211,7 +212,9 @@ function ConvertTo-EncryptedNames {
     if ($missing.Count -eq 0) { return $result }
 
     # '--' keeps a name that starts with '-' from being read as a flag.
-    $r = Invoke-RcloneOutput -Arguments (@('cryptdecode', '--reverse', ($remote + ':'), '--') + $missing.ToArray())
+    $logArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($LogFile)) { $logArgs = @('--log-level', 'INFO', '--log-file', $LogFile) }
+    $r = Invoke-RcloneOutput -Arguments (@('cryptdecode', '--reverse', ($remote + ':')) + $logArgs + @('--') + $missing.ToArray())
     if ($r.ExitCode -ne 0) { throw ('crypt-names-failed: rclone cryptdecode exited with code {0}' -f $r.ExitCode) }
 
     $parsed = New-OrdinalTable

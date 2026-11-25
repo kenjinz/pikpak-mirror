@@ -1,6 +1,14 @@
 # One-time migration from the old layout (a pair's free-form Remote, encrypted folders under PC-Private) to the
-# mirror tree layout. This file holds the planner only: it reads (rclone config show, lsf, lsjson, crypt name
-# computation) and never writes to PikPak or to the config. Windows PowerShell 5.1 compatible.
+# mirror tree layout: the planner (Get-MigrationPlan, read-only), the size snapshot (Get-PlaceSize) and the executor
+# (Invoke-MirrorMigration: server-side moves, each verified, then the config switch). Every rclone call is logged to
+# the -LogFile it is given. Windows PowerShell 5.1 compatible.
+
+function Get-MigrationLogArgs {
+    # The rclone flags that log a call to -LogFile (level INFO); none without a log file.
+    param([string]$LogFile)
+    if ([string]::IsNullOrWhiteSpace($LogFile)) { return @() }
+    @('--log-level', 'INFO', '--log-file', $LogFile)
+}
 
 function Write-MigrationPlanLog {
     # Best effort: one line to -LogFile (UTF-8, no BOM). Never throws.
@@ -17,8 +25,8 @@ function Get-MigrationCryptBase {
     # The folder the named crypt remote sits on, from `rclone config show <PrivateRemote>` ('remote = <x>:<path>'):
     # @{ Remote; Path } (Split-RemoteSpec), or $null when there is no such remote section. Throws
     # 'migration-key-unreadable: ...' when the section exists but its base cannot be read.
-    param([Parameter(Mandatory)][string]$PrivateRemote)
-    $r = Invoke-RcloneOutput -Arguments @('config', 'show', $PrivateRemote)
+    param([Parameter(Mandatory)][string]$PrivateRemote, [string]$LogFile)
+    $r = Invoke-RcloneOutput -Arguments (@('config', 'show', $PrivateRemote) + @(Get-MigrationLogArgs $LogFile))
     if ($r.ExitCode -ne 0) { return $null }
     foreach ($line in @($r.Output)) {
         if ([string]$line -match '^\s*remote\s*=\s*(.+?)\s*$') {
@@ -85,7 +93,7 @@ function Get-MigrationPlan {
     # 1. What PC-Private holds (read-only).
     $base = $null
     $dirs = @()
-    $base = Get-MigrationCryptBase -PrivateRemote $privRemote
+    $base = Get-MigrationCryptBase -PrivateRemote $privRemote -LogFile $LogFile
     if ($null -eq $base -and $privEntries.Count -gt 0) {
         $msg = "migration-key-unreadable: the encrypted remote '{0}' is not set up (rclone config show failed)." -f $privRemote
         Write-MigrationPlanLog -LogFile $LogFile -Message $msg
@@ -97,7 +105,7 @@ function Get-MigrationPlan {
             Write-MigrationPlanLog -LogFile $LogFile -Message $msg
             throw $msg
         }
-        $ls = Invoke-RcloneOutput -Arguments @('lsf', '--dirs-only', ($privRemote + ':'))
+        $ls = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', ($privRemote + ':')) + @(Get-MigrationLogArgs $LogFile))
         if ($ls.ExitCode -eq 0) {
             $dirs = @(@($ls.Output) | ForEach-Object { ([string]$_).Trim().TrimEnd('/') } | Where-Object { $_.Length -gt 0 })
         }
@@ -136,7 +144,7 @@ function Get-MigrationPlan {
         }
         foreach ($n in $unconnectedNames) { $want.Add($n) }
         if ($hasHolding) { $want.Add('_holding') }
-        if ($want.Count -gt 0) { $enc = ConvertTo-EncryptedNames -Config $tree -Names $want.ToArray() }
+        if ($want.Count -gt 0) { $enc = ConvertTo-EncryptedNames -Config $tree -Names $want.ToArray() -LogFile $LogFile }
         $folders = @(Get-SyncFolders -Config $tree)
     }
     catch { & $fail $_ }
@@ -193,7 +201,7 @@ function Get-MigrationPlan {
     $unconnected = @(foreach ($n in $unconnectedNames) { @{ RawName = [string]$enc[$n]; Name = $n } })
     $holding = $null
     if ($hasHolding) {
-        $lj = Invoke-RcloneOutput -Arguments @('lsjson', '-R', '--files-only', ($privRemote + ':_holding'))
+        $lj = Invoke-RcloneOutput -Arguments (@('lsjson', '-R', '--files-only', ($privRemote + ':_holding')) + @(Get-MigrationLogArgs $LogFile))
         if ($lj.ExitCode -eq 0) {
             $json = (@($lj.Output) -join "`n")
             $rows = @()
@@ -234,9 +242,7 @@ function Get-PlaceSize {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Place, [string]$LogFile)
 
-    $args2 = @('size', $Place, '--json')
-    if (-not [string]::IsNullOrWhiteSpace($LogFile)) { $args2 += @('--log-level', 'INFO', '--log-file', $LogFile) }
-    $r = Invoke-RcloneOutput -Arguments $args2
+    $r = Invoke-RcloneOutput -Arguments (@('size', $Place, '--json') + @(Get-MigrationLogArgs $LogFile))
     if ($r.ExitCode -eq 3) {
         Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message ('{0}: not found' -f $Place)
         return $null
@@ -258,4 +264,423 @@ function Get-PlaceSize {
     }
     Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message ('{0}: {1} file(s), {2} byte(s)' -f $Place, $count, $bytes)
     @{ Count = $count; Bytes = $bytes }
+}
+
+function Test-MigrationPlace {
+    # $true when the raw place exists (`rclone lsf <Place> --max-depth 1` exit 0), $false when it does not (exit 3).
+    # Any other exit throws 'migration-read-failed: ...'.
+    param([Parameter(Mandatory)][string]$Place, [string]$LogFile)
+    $r = Invoke-RcloneOutput -Arguments (@('lsf', $Place, '--max-depth', '1') + @(Get-MigrationLogArgs $LogFile))
+    if ($r.ExitCode -eq 0) { return $true }
+    if ($r.ExitCode -eq 3) { return $false }
+    throw ('migration-read-failed: {0} (rclone lsf exit code {1})' -f $Place, $r.ExitCode)
+}
+
+function Get-MigrationDirNames {
+    # Directory names (no trailing '/') from `rclone lsf --dirs-only` output lines.
+    param([AllowNull()][object[]]$Lines)
+    @(@($Lines) | Where-Object { $null -ne $_ } | ForEach-Object { ([string]$_).Trim().TrimEnd('/') } | Where-Object { $_.Length -gt 0 })
+}
+
+function Format-MigrationSize {
+    param($Size)
+    if ($null -eq $Size) { return 'not found' }
+    '{0} files, {1} bytes' -f $Size.Count, $Size.Bytes
+}
+
+function Test-MigrationSizeEqual {
+    param($Before, $After)
+    ($null -ne $Before) -and ($null -ne $After) -and ([long]$Before.Count -eq [long]$After.Count) -and ([long]$Before.Bytes -eq [long]$After.Bytes)
+}
+
+function Invoke-MigrationMoveTo {
+    # One server-side `rclone moveto`; $null when it worked, else the stop message.
+    param([string]$Name, [string]$From, [string]$To, [string]$LogFile)
+    $r = Invoke-RcloneOutput -Arguments (@('moveto', $From, $To) + @(Get-MigrationLogArgs $LogFile))
+    Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('moveto {0} -> {1}: exit code {2}' -f $From, $To, $r.ExitCode)
+    if ($r.ExitCode -eq 0) { return $null }
+    'Moving {0} from {1} to {2} failed (rclone exit code {3}). Nothing else was changed; see {4}.' -f $Name, $From, $To, $r.ExitCode, $LogFile
+}
+
+function Invoke-MigrationVerifiedMove {
+    # One verified move (step 6 of Invoke-MirrorMigration). Returns $null when the folder is at -To (moved now, or by an
+    # earlier run), else the stop message. Never moves onto a place that exists. The old place is measured (through
+    # -FromMeasure) and that size is saved in -Migration.Measured[-Key] (through -SaveState) before the move, so a re-run
+    # that finds the source gone and the target there verifies the target against it instead of trusting it.
+    param(
+        [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To,
+        [Parameter(Mandatory)][string]$FromMeasure, [Parameter(Mandatory)][string]$ToMeasure,
+        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile
+    )
+    $measured = $Migration.Measured
+    $mismatch = {
+        param($b, $a)
+        '{0} was moved but its size does not match (before: {1}; after: {2}). Nothing else was changed; see {3}.' -f $Name, (Format-MigrationSize $b), (Format-MigrationSize $a), $LogFile
+    }
+    $src = Test-MigrationPlace -Place $From -LogFile $LogFile
+    $dst = Test-MigrationPlace -Place $To -LogFile $LogFile
+    if ($src -and $dst) {
+        return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $To)
+    }
+    if (-not $src) {
+        if (-not $dst) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+        # Moved by an earlier run that stopped before recording it.
+        if ($measured.ContainsKey($Key)) {
+            $after = Get-PlaceSize -Place $ToMeasure -LogFile $LogFile
+            if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (& $mismatch $measured[$Key] $after) }
+        }
+        Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: already at {1}' -f $Name, $To)
+        return $null
+    }
+    $before = Get-PlaceSize -Place $FromMeasure -LogFile $LogFile
+    if ($null -eq $before) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+    $measured[$Key] = $before
+    & $SaveState
+    $failed = Invoke-MigrationMoveTo -Name $Name -From $From -To $To -LogFile $LogFile
+    if ($null -ne $failed) { return $failed }
+    $after = Get-PlaceSize -Place $ToMeasure -LogFile $LogFile
+    if (-not (Test-MigrationSizeEqual $before $after)) { return (& $mismatch $before $after) }
+    $null
+}
+
+function Invoke-MigrationCaseMove {
+    # A plain folder whose old and new places differ only in capital letters. PikPak may treat both spellings as one
+    # folder, so "source present / target present" cannot be told apart: the folder goes to a temporary name next to
+    # the new place first (<To>.pikpak-move-<8 hex of the StateKey>, the same name on every run), then to the new
+    # place, each step verified against the size measured before the first. A re-run that finds the temporary name
+    # continues from it. A folder that is (still) at the new place under a separate spelling is never merged into:
+    # the move stops there with the folder kept at the temporary name. Returns $null or the stop message.
+    param(
+        [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To,
+        [Parameter(Mandatory)][hashtable]$Migration, [Parameter(Mandatory)][scriptblock]$SaveState, [string]$LogFile
+    )
+    $measured = $Migration.Measured
+    $temp = $To + '.pikpak-move-' + (Get-TextHash -Lines @($Key.ToLowerInvariant())).Substring(0, 8)
+    $mismatch = {
+        param($b, $a)
+        '{0} was moved but its size does not match (before: {1}; after: {2}). Nothing else was changed; see {3}.' -f $Name, (Format-MigrationSize $b), (Format-MigrationSize $a), $LogFile
+    }
+    if (Test-MigrationPlace -Place $temp -LogFile $LogFile) {
+        if (Test-MigrationPlace -Place $From -LogFile $LogFile) {
+            return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $temp)
+        }
+    }
+    else {
+        if (-not (Test-MigrationPlace -Place $From -LogFile $LogFile)) {
+            if (-not (Test-MigrationPlace -Place $To -LogFile $LogFile)) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+            if ($measured.ContainsKey($Key)) {
+                $after = Get-PlaceSize -Place $To -LogFile $LogFile
+                if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (& $mismatch $measured[$Key] $after) }
+            }
+            return $null
+        }
+        $before = Get-PlaceSize -Place $From -LogFile $LogFile
+        if ($null -eq $before) { return ('{0} is missing in PikPak ({1}).' -f $Name, $From) }
+        $measured[$Key] = $before
+        & $SaveState
+        $failed = Invoke-MigrationMoveTo -Name $Name -From $From -To $temp -LogFile $LogFile
+        if ($null -ne $failed) { return $failed }
+        $mid = Get-PlaceSize -Place $temp -LogFile $LogFile
+        if (-not (Test-MigrationSizeEqual $before $mid)) { return (& $mismatch $before $mid) }
+    }
+    # The folder is at the temporary name now.
+    if (Test-MigrationPlace -Place $To -LogFile $LogFile) {
+        return ('PikPak already has a folder at {0}; nothing was replaced. {1} is kept at {2} for now. Remove or rename the folder at {0} in PikPak, then try again.' -f $To, $Name, $temp)
+    }
+    $before = $null
+    if ($measured.ContainsKey($Key)) { $before = $measured[$Key] }
+    else {
+        $before = Get-PlaceSize -Place $temp -LogFile $LogFile
+        $measured[$Key] = $before
+        & $SaveState
+    }
+    $failed = Invoke-MigrationMoveTo -Name $Name -From $temp -To $To -LogFile $LogFile
+    if ($null -ne $failed) { return $failed }
+    $after = Get-PlaceSize -Place $To -LogFile $LogFile
+    if (-not (Test-MigrationSizeEqual $before $after)) { return (& $mismatch $before $after) }
+    $null
+}
+
+function Find-MigrationNesting {
+    # The first pair of moves whose old places sit one inside the other (or are the same), compared per path segment
+    # and ignoring case (PikPak may): @{ Outer; Inner } (move items), else $null. Moving the outer one would carry
+    # the inner one's files along and leave it "missing".
+    param([AllowNull()][object[]]$Moves)
+    $list = @(@($Moves) | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        for ($j = 0; $j -lt $list.Count; $j++) {
+            if ($i -eq $j) { continue }
+            $o = ([string]$list[$i].From).TrimEnd('/').ToLowerInvariant()
+            $n = ([string]$list[$j].From).TrimEnd('/').ToLowerInvariant()
+            if ($n -eq $o -and $j -lt $i) { continue }   # the same place: reported once
+            if ($n -eq $o -or $n.StartsWith($o + '/')) { return @{ Outer = $list[$i]; Inner = $list[$j] } }
+        }
+    }
+    $null
+}
+
+function ConvertTo-MigrationMessage {
+    # A plain message for a 'migration-...' failure (or any other error) of Invoke-MirrorMigration.
+    param([string]$Message, [string]$LogFile)
+    $detail = $Message -replace '^migration-[a-z-]+:\s*', ''
+    if ($Message.StartsWith('migration-key-unreadable')) { return ('Your encrypted folders in PikPak could not be read, so nothing was moved: {0}' -f $detail) }
+    if ($Message.StartsWith('migration-crypt-failed')) { return ('The encrypted folder names could not be worked out, so nothing was moved: {0}' -f $detail) }
+    if ($Message.StartsWith('migration-place-invalid')) { return ('A folder has no place in the new PikPak folder tree, so nothing was moved: {0}' -f $detail) }
+    if ($Message.StartsWith('migration-measure-failed')) { return ('A folder in PikPak could not be measured ({0}). Nothing further was changed; see {1}.' -f $detail, $LogFile) }
+    if ($Message.StartsWith('migration-read-failed')) { return ('PikPak could not be read ({0}). Nothing further was changed; see {1}.' -f $detail, $LogFile) }
+    'The reorganisation stopped: {0} Nothing further was changed; see {1}.' -f $Message, $LogFile
+}
+
+function Invoke-MirrorMigration {
+    # The one-time move of PikPak from the old layout to the mirror tree, server-side only, resumable:
+    #  1. Layout 'tree' already: 'Already done.' (a State.Migration left by an interruption after the config save is
+    #     removed, under the sync lock when it is free).
+    #  2. The sync lock (Enter-MirrorLock), held to the end and always released.
+    #  3. Key check (R2/R5), when the config has PrivatePaths or the plain PC-Private exists: the crypt remote must be
+    #     set up and `lsf --dirs-only <PrivateRemote>:` must succeed and list as many folders as the plain listing
+    #     (a wrong key hides the names it cannot decrypt instead of failing).
+    #  4. The plan (Get-MigrationPlan); every unconnected folder needs 'keep' or 'delete' in -Decisions (by RawName),
+    #     an old encrypted holding needs -Decisions['_holding'] = 'delete'; old places nested in each other stop here.
+    #  5. -Preview: the plan, nothing else.
+    #  6. Each move not in State.Migration.Done: verified (Invoke-MigrationVerifiedMove; a pair whose places differ only
+    #     in case: Invoke-MigrationCaseMove), then recorded in Done and saved.
+    #  7. Unconnected: 'keep' -> <MirrorRoot>/_unconnected/<RawName> (verified); 'delete' -> purge. 7b: holding purged.
+    #  8. PC-Private must hold 0 files, then it is purged.
+    #  9. (R3) State: every moved or rewritten folder gets ResyncPending and its new Get-FolderIdentity (no "mapping
+    #     changed" toast), saved with State.Migration still there; then the config (Rewrites, Layout 'tree') through
+    #     Save-MirrorConfig; then State.Migration is removed.
+    # Returns @{ Ok; Done (StateKeys moved, by this run or earlier ones); Message; Plan }. A failure is Ok = $false with
+    # a plain message and nothing further changed; it never throws.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [AllowNull()][hashtable]$Decisions = @{},
+        [datetime]$Now = (Get-Date),
+        [Parameter(Mandatory)][string]$LogFile,
+        [switch]$Preview
+    )
+    if ($null -eq $Decisions) { $Decisions = @{} }
+    $done = New-Object System.Collections.Generic.List[string]
+    $plan = $null
+    $out = { param([bool]$Ok, [string]$Message) @{ Ok = $Ok; Done = [string[]]$done.ToArray(); Message = $Message; Plan = $plan } }
+    $note = { param([string]$m) Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message $m }
+    $decision = { param([string]$k) if ($Decisions.ContainsKey($k)) { [string]$Decisions[$k] } else { '' } }
+
+    $cfg = $null
+    try { $cfg = Get-MirrorConfig -Path $ConfigPath }
+    catch { return (& $out $false ('The settings could not be read: {0}' -f $_.Exception.Message)) }
+
+    # 1. Already done.
+    if ([string]$cfg['Layout'] -ceq 'tree') {
+        $lock = Enter-MirrorLock -StateDir $cfg.StateDir
+        if ($null -ne $lock) {
+            try {
+                $st = Get-MirrorState -StateDir $cfg.StateDir
+                if ($null -ne $st.Migration) {
+                    $st.Migration = $null
+                    Save-MirrorState -StateDir $cfg.StateDir -State $st
+                    & $note 'the config is already on the tree layout: leftover migration progress removed'
+                }
+            }
+            catch { & $note ('leftover migration progress not removed: ' + $_.Exception.Message) }
+            finally { Exit-MirrorLock $lock }
+        }
+        return (& $out $true 'Already done.')
+    }
+
+    # 2. Lock.
+    $lock = Enter-MirrorLock -StateDir $cfg.StateDir
+    if ($null -eq $lock) { return (& $out $false 'A sync is running. Try again when it has finished.') }
+    try {
+        & $note ('started {0} (preview: {1})' -f $Now.ToString('o'), [bool]$Preview)
+        $remote = [string]$cfg['Remote']
+        $mirror = [string]$cfg['MirrorRoot']
+        $privRemote = [string]$cfg['PrivateRemote']
+        if ([string]::IsNullOrWhiteSpace($privRemote)) { $privRemote = 'private' }
+        $privEntries = @(@($cfg['PrivatePaths']) | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_['Path']) })
+        $logArgs = @(Get-MigrationLogArgs $LogFile)
+
+        # 3. Key check.
+        $keyMessage = 'Your recovery key does not open your encrypted folders in PikPak, so nothing was moved.'
+        $base = $null
+        try { $base = Get-MigrationCryptBase -PrivateRemote $privRemote -LogFile $LogFile }
+        catch { & $note $_.Exception.Message; return (& $out $false $keyMessage) }
+        $basePath = 'PC-Private'
+        if ($null -ne $base) { $basePath = [string]$base.Path }
+        $plainBase = Join-RemotePath $remote @($basePath)
+        $pl = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', $plainBase) + $logArgs)
+        if ($pl.ExitCode -ne 0 -and $pl.ExitCode -ne 3) {
+            return (& $out $false ('PikPak could not be read ({0}, rclone exit code {1}), so nothing was moved. See {2}.' -f $plainBase, $pl.ExitCode, $LogFile))
+        }
+        $plainExists = ($pl.ExitCode -eq 0)
+        if ($privEntries.Count -gt 0 -or $plainExists) {
+            if ($null -eq $base) { & $note ("the encrypted remote '{0}' is not set up" -f $privRemote); return (& $out $false $keyMessage) }
+            if ([string]$base.Remote -cne $remote) {
+                return (& $out $false ('Your encrypted folders are kept on another remote ({0}:{1}), so they cannot be moved inside PikPak. Nothing was moved.' -f $base.Remote, $base.Path))
+            }
+            $pr = Invoke-RcloneOutput -Arguments (@('lsf', '--dirs-only', ($privRemote + ':')) + $logArgs)
+            $keyOk = $false
+            if ($plainExists) {
+                $plainCount = @(Get-MigrationDirNames $pl.Output).Count
+                $privCount = @(Get-MigrationDirNames $pr.Output).Count
+                $keyOk = ($pr.ExitCode -eq 0 -and $privCount -eq $plainCount)
+                if (-not $keyOk) { & $note ('key check: {0} lists {1} folder(s), {2}: lists {3} (exit code {4})' -f $plainBase, $plainCount, $privRemote, $privCount, $pr.ExitCode) }
+            }
+            else {
+                # No PC-Private at all: nothing encrypted to open (a configured folder that is not there stops at its move).
+                $keyOk = ($pr.ExitCode -eq 3 -or ($pr.ExitCode -eq 0 -and @(Get-MigrationDirNames $pr.Output).Count -eq 0))
+                if (-not $keyOk) { & $note ('key check: {0}: exit code {1}' -f $privRemote, $pr.ExitCode) }
+            }
+            if (-not $keyOk) { return (& $out $false $keyMessage) }
+        }
+
+        # 4. Plan and decisions.
+        try { $plan = Get-MigrationPlan -Config $cfg -LogFile $LogFile }
+        catch { & $note $_.Exception.Message; return (& $out $false (ConvertTo-MigrationMessage -Message $_.Exception.Message -LogFile $LogFile)) }
+        foreach ($u in @($plan.Unconnected)) {
+            $d = & $decision ([string]$u.RawName)
+            if ($d -cne 'keep' -and $d -cne 'delete') {
+                return (& $out $false 'Choose what to do with the encrypted folders that are not connected to this PC.')
+            }
+        }
+        if ($null -ne $plan.Holding -and (& $decision '_holding') -cne 'delete') {
+            $day = ([datetime]$plan.Holding.Newest).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            return (& $out $false ('Confirm that the deleted encrypted files kept until {0} may be removed.' -f $day))
+        }
+        $nest = Find-MigrationNesting -Moves @($plan.Moves)
+        if ($null -ne $nest) {
+            $msg = '{0} is stored inside {1} in PikPak ({2} is inside {3}), so they cannot be moved one at a time. Nothing was moved.' -f $nest.Inner.Name, $nest.Outer.Name, $nest.Inner.From, $nest.Outer.From
+            & $note $msg
+            return (& $out $false $msg)
+        }
+
+        # 5. Preview.
+        if ($Preview) { return (& $out $true ('{0} folder(s) to move.' -f @($plan.Moves).Count)) }
+
+        # The folders' new identities, worked out before anything moves (a failure here changes nothing).
+        $marks = New-Object System.Collections.Generic.List[string]
+        foreach ($m in @($plan.Moves)) { if ($marks -notcontains [string]$m.StateKey) { $marks.Add([string]$m.StateKey) } }
+        foreach ($rw in @($plan.Rewrites)) { if ($marks -notcontains [string]$rw.Name) { $marks.Add([string]$rw.Name) } }
+        $treeCfg = @{} + $cfg
+        $treeCfg['Layout'] = 'tree'
+        $treeCfg['Pairs'] = @(foreach ($p in @($cfg['Pairs'])) {
+                if ($null -eq $p) { continue }
+                $c = @{} + $p
+                foreach ($rw in @($plan.Rewrites)) { if ([string]$p['Name'] -ceq [string]$rw.Name) { $c['Remote'] = [string]$rw.New } }
+                $c
+            })
+        $identity = @{}
+        foreach ($f in @(Get-SyncFolders -Config $treeCfg)) {
+            if ($marks -notcontains [string]$f.StateKey) { continue }
+            try { $identity[[string]$f.StateKey] = Get-FolderIdentity -Folder $f }
+            catch { return (& $out $false ('The new place of {0} could not be worked out, so nothing was moved: {1}' -f $f.Name, $_.Exception.Message)) }
+        }
+
+        # Progress.
+        $state = Get-MirrorState -StateDir $cfg.StateDir
+        if ($null -eq $state.Migration) { $state.Migration = @{ Done = [string[]]@(); Measured = @{} } }
+        $mig = $state.Migration
+        if ($null -eq $mig.Measured) { $mig.Measured = @{} }
+        foreach ($k in @($mig.Done)) { if (-not [string]::IsNullOrEmpty([string]$k) -and $done -notcontains [string]$k) { $done.Add([string]$k) } }
+        $saveState = {
+            $mig.Done = [string[]]$done.ToArray()
+            Save-MirrorState -StateDir $cfg.StateDir -State $state
+        }
+
+        # 6. Moves.
+        foreach ($m in @($plan.Moves)) {
+            $key = [string]$m.StateKey
+            if ($done -contains $key) { continue }
+            $from = [string]$m.From; $to = [string]$m.To
+            if ($m.Kind -eq 'pair' -and $from -ieq $to) {
+                $stop = Invoke-MigrationCaseMove -Name ([string]$m.Name) -Key $key -From $from -To $to -Migration $mig -SaveState $saveState -LogFile $LogFile
+            }
+            else {
+                $stop = Invoke-MigrationVerifiedMove -Name ([string]$m.Name) -Key $key -From $from -To $to `
+                    -FromMeasure ([string]$m.FromMeasure) -ToMeasure ([string]$m.ToMeasure) -Migration $mig -SaveState $saveState -LogFile $LogFile
+            }
+            if ($null -ne $stop) { & $note $stop; return (& $out $false $stop) }
+            $done.Add($key)
+            if ($mig.Measured.ContainsKey($key)) { $mig.Measured.Remove($key) }
+            & $saveState
+            & $note ('{0}: done ({1})' -f $m.Name, $to)
+        }
+
+        # 7. Unconnected encrypted folders.
+        $unconnectedBase = Join-RemotePath $remote @($mirror, '_unconnected')
+        foreach ($u in @($plan.Unconnected)) {
+            $raw = [string]$u.RawName
+            $from = Join-RemotePath $remote @($basePath, $raw)
+            if ((& $decision $raw) -ceq 'delete') {
+                $r = Invoke-RcloneOutput -Arguments (@('purge', $from) + $logArgs)
+                & $note ('purge {0}: exit code {1}' -f $from, $r.ExitCode)
+                if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3) {
+                    return (& $out $false ('Deleting the encrypted folder {0} from PikPak failed (rclone exit code {1}). Nothing else was changed; see {2}.' -f $u.Name, $r.ExitCode, $LogFile))
+                }
+                continue
+            }
+            $toMeasure = '{0},remote={1}:{2}' -f $privRemote, (ConvertTo-RcloneQuoted $unconnectedBase), [string]$u.Name
+            $stop = Invoke-MigrationVerifiedMove -Name ([string]$u.Name) -Key ('unconnected:' + $raw) -From $from -To (Join-RemoteChild -Base $unconnectedBase -Parts @($raw)) `
+                -FromMeasure (Join-RemotePath $privRemote @([string]$u.Name)) -ToMeasure $toMeasure -Migration $mig -SaveState $saveState -LogFile $LogFile
+            if ($null -ne $stop) { & $note $stop; return (& $out $false $stop) }
+            if ($mig.Measured.ContainsKey('unconnected:' + $raw)) { $mig.Measured.Remove('unconnected:' + $raw); & $saveState }
+        }
+
+        # 7b. The old encrypted holding (the owner confirmed it, step 4).
+        if ($null -ne $plan.Holding) {
+            $hold = Join-RemotePath $remote @($basePath, [string]$plan.Holding.RawName)
+            $r = Invoke-RcloneOutput -Arguments (@('purge', $hold) + $logArgs)
+            & $note ('purge {0}: exit code {1}' -f $hold, $r.ExitCode)
+            if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3) {
+                return (& $out $false ('Deleting the kept deleted encrypted files from PikPak failed (rclone exit code {0}). Nothing else was changed; see {1}.' -f $r.ExitCode, $LogFile))
+            }
+        }
+
+        # 8. PC-Private, when it holds nothing any more.
+        $left = Get-PlaceSize -Place $plainBase -LogFile $LogFile
+        if ($null -ne $left) {
+            if ([long]$left.Count -gt 0) { return (& $out $false 'PC-Private still holds files; it was kept.') }
+            $r = Invoke-RcloneOutput -Arguments (@('purge', $plainBase) + $logArgs)
+            & $note ('purge {0}: exit code {1}' -f $plainBase, $r.ExitCode)
+            if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3) {
+                return (& $out $false ('Removing the empty {0} from PikPak failed (rclone exit code {1}). Nothing else was changed; see {2}.' -f $plainBase, $r.ExitCode, $LogFile))
+            }
+        }
+
+        # 9. (R3) State marks first, with the progress kept; then the config; then the progress goes.
+        foreach ($k in $marks) {
+            $ps = $state.Pairs[$k]
+            if ($null -eq $ps) { $ps = @{}; $state.Pairs[$k] = $ps }
+            $ps['ResyncPending'] = $true
+            if ($identity.ContainsKey($k)) { $ps['Identity'] = $identity[$k] }
+        }
+        & $saveState
+        $raw = Get-RawMirrorConfig -Path $ConfigPath
+        if ($raw.ContainsKey('Pairs')) {
+            $raw['Pairs'] = @(foreach ($p in @($raw['Pairs'])) {
+                    if ($null -eq $p) { continue }
+                    $c = @{} + $p
+                    foreach ($rw in @($plan.Rewrites)) { if ([string]$p['Name'] -ceq [string]$rw.Name) { $c['Remote'] = [string]$rw.New } }
+                    $c
+                })
+        }
+        $raw['Layout'] = 'tree'
+        $errs = @(Save-MirrorConfig -Path $ConfigPath -Config $raw)
+        if ($errs.Count -gt 0) {
+            $msg = 'PikPak was reorganised, but the new settings could not be saved, so nothing syncs yet: {0}' -f (@($errs | ForEach-Object { [string]$_ }) -join ' ')
+            & $note $msg
+            return (& $out $false $msg)
+        }
+        $state.Migration = $null
+        Save-MirrorState -StateDir $cfg.StateDir -State $state
+        & $note 'finished: the config is on the tree layout'
+        return (& $out $true 'PikPak has been reorganised for the new folder tree.')
+    }
+    catch {
+        & $note ('stopped: ' + $_.Exception.Message)
+        return (& $out $false (ConvertTo-MigrationMessage -Message $_.Exception.Message -LogFile $LogFile))
+    }
+    finally { Exit-MirrorLock $lock }
 }

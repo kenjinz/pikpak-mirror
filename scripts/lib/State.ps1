@@ -14,6 +14,9 @@
 # LastPruneDay ('yyyy-MM-dd'): the day the holding areas were last pruned without a failure (prune runs once a day),
 # EncryptedMarkerName: the encrypted (crypt standard) name of .pikpak-encrypted.json, kept from the last run that could
 # get it, so a run without a working cryptdecode still leaves stale encrypted copies out (Set-RegionEncryptedMarker).
+# Migration: $null, or the progress of the one-time move to the mirror tree layout (Invoke-MirrorMigration):
+# @{ Done = <StateKeys of the moves done>; Measured = @{ <move key> = @{ Count; Bytes } (the old place measured just
+# before its move, so a re-run can verify a move that was interrupted) } }.
 
 function New-MirrorState {
     [pscustomobject]@{
@@ -32,6 +35,7 @@ function New-MirrorState {
         MonthStopped         = $null
         LastPruneDay         = $null
         EncryptedMarkerName  = $null
+        Migration            = $null
     }
 }
 
@@ -83,6 +87,20 @@ function Get-MirrorState {
     if ($props -contains 'MonthStopped' -and $null -ne $json.MonthStopped) { $state.MonthStopped = [string]$json.MonthStopped }
     if ($props -contains 'EncryptedMarkerName' -and $null -ne $json.EncryptedMarkerName) {
         $state.EncryptedMarkerName = [string]$json.EncryptedMarkerName
+    }
+    if ($props -contains 'Migration' -and $null -ne $json.Migration) {
+        $m = $json.Migration
+        $mprops = @($m.PSObject.Properties | ForEach-Object { $_.Name })
+        $done = @()
+        if ($mprops -contains 'Done') { $done = [string[]]@(@($m.Done) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }) }
+        $measured = @{}
+        if ($mprops -contains 'Measured' -and $null -ne $m.Measured) {
+            foreach ($p in $m.Measured.PSObject.Properties) {
+                if ($null -eq $p.Value) { continue }
+                $measured[$p.Name] = @{ Count = [long]$p.Value.PSObject.Properties['Count'].Value; Bytes = [long]$p.Value.PSObject.Properties['Bytes'].Value }
+            }
+        }
+        $state.Migration = @{ Done = $done; Measured = $measured }
     }
     if ($props -contains 'QuotaWarned') { $state.QuotaWarned = [bool]$json.QuotaWarned }
     if ($props -contains 'BudgetPauseNotified') { $state.BudgetPauseNotified = [bool]$json.BudgetPauseNotified }
