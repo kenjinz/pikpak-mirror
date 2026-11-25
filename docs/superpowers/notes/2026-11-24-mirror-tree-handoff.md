@@ -31,10 +31,8 @@ findings were fixed or ruled on (rulings listed in the two carry-over notes).
 
 ## Left to do
 
-1. **Part 3 — Migration (planned, not started).** Plan: `plans/2026-11-24-mirror-tree-3-migration.md` (6 tasks:
-   planner, size snapshot, resumable verified executor, app actions + status, Home banner + box, real-rclone
-   integration test). Execution method chosen by the owner: subagent-driven, one reviewer per task, final
-   whole-branch review. The owner has not yet confirmed the plan text itself — ask first.
+1. **Part 3 — Migration: BUILT and reviewed (2026-11-25)**, commits d11bee6..4db8e19, 1361 tests. Decisions and
+   leftovers: `notes/2026-11-25-mirror-tree-part3-carryover.md` (includes the owner decision to keep PC-Private).
 2. **Live migration** (after Part 3 is built and tested): stop and ask the owner; run from the dev build on the
    live config; expected moves: Documents (`PC-Mirror/C-Users/OneDrive/Documents` →
    `PC-Mirror/C/Users/User/OneDrive/Documents`), PrivateMock → `PC-Mirror/D/`, FolderA and FolderB →
