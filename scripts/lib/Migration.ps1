@@ -332,12 +332,22 @@ function Invoke-MigrationVerifiedMove {
     $src = Test-MigrationPlace -Place $From -LogFile $LogFile
     $dst = Test-MigrationPlace -Place $To -LogFile $LogFile
     if ($src -and $dst) {
-        if ($measured.ContainsKey($Key)) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $To -LogFile $LogFile) }
+        if ($measured.ContainsKey($Key)) {
+            # R14: rclone keeps the empty source directory when it moves a folder file by file. An old place that holds
+            # no file, with the new place matching the saved size, is a move that finished before it was recorded.
+            $left = Get-PlaceSize -Place $FromMeasure -LogFile $LogFile
+            if ($null -eq $left -or [long]$left.Count -gt 0) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $To -LogFile $LogFile) }
+            $after = Get-PlaceSize -Place $ToMeasure -LogFile $LogFile
+            if (-not (Test-MigrationSizeEqual $measured[$Key] $after)) { return (Get-MigrationMismatchMessage -Name $Name -Before $measured[$Key] -After $after -LogFile $LogFile) }
+            Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: already at {1} (the empty old folder {2} was left alone)' -f $Name, $To, $From)
+            return $null
+        }
         return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $To)
     }
     if (-not $src) {
         if (-not $dst) {
-            if ($NotSeeded) {
+            # A saved size means a move began and real data was measured: never "never synced".
+            if ($NotSeeded -and -not $measured.ContainsKey($Key)) {
                 # Never synced (R7): nothing to move; the first sync uploads it at its new place.
                 Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: never synced and not in PikPak, nothing to move' -f $Name)
                 return $null
@@ -382,8 +392,12 @@ function Invoke-MigrationCaseMove {
     $before = $null
     if (Test-MigrationPlace -Place $temp -LogFile $LogFile) {
         if (Test-MigrationPlace -Place $From -LogFile $LogFile) {
-            if ($measured.ContainsKey($Key)) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $temp -LogFile $LogFile) }
-            return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $temp)
+            if (-not $measured.ContainsKey($Key)) { return ('PikPak already has a folder at {0}; nothing was replaced. Remove or rename it in PikPak, then try again.' -f $temp) }
+            # R14: an old place that holds no file is the empty directory rclone keeps after a file-by-file move; the
+            # folder is at the temporary name, verified below, and the empty old folder is left alone.
+            $left = Get-PlaceSize -Place $From -LogFile $LogFile
+            if ($null -eq $left -or [long]$left.Count -gt 0) { return (Get-MigrationInterruptedMessage -Name $Name -From $From -To $temp -LogFile $LogFile) }
+            Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: the empty old folder {1} was left alone' -f $Name, $From)
         }
         # Resumed at the temporary name: it must hold what the old place held.
         $mid = Get-PlaceSize -Place $temp -LogFile $LogFile
@@ -400,7 +414,7 @@ function Invoke-MigrationCaseMove {
     else {
         if (-not (Test-MigrationPlace -Place $From -LogFile $LogFile)) {
             if (-not (Test-MigrationPlace -Place $To -LogFile $LogFile)) {
-                if ($NotSeeded) {
+                if ($NotSeeded -and -not $measured.ContainsKey($Key)) {
                     Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration' -Message ('{0}: never synced and not in PikPak, nothing to move' -f $Name)
                     return $null
                 }
@@ -736,7 +750,11 @@ function Invoke-MirrorMigration {
         # 8. PC-Private, when it holds nothing any more.
         $left = Get-PlaceSize -Place $plainBase -LogFile $LogFile
         if ($null -ne $left) {
-            if ([long]$left.Count -gt 0) { return (& $out $false 'PC-Private still holds files; it was kept.') }
+            if ([long]$left.Count -gt 0) {
+                $stop = 'PC-Private ({0}) still holds {1} file(s), so it was kept. Nothing else was changed; see {2}.' -f $plainBase, $left.Count, $LogFile
+                & $note $stop
+                return (& $out $false $stop)
+            }
             $r = Invoke-RcloneOutput -Arguments (@('purge', $plainBase) + $logArgs)
             & $note ('purge {0}: exit code {1}' -f $plainBase, $r.ExitCode)
             if ($r.ExitCode -ne 0 -and $r.ExitCode -ne 3) {
