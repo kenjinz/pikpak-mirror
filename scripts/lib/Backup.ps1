@@ -534,3 +534,148 @@ function Find-RemoteSyncedFolders {
     }
     $found | Sort-Object -Property @{ Expression = { $_.Remote } }
 }
+
+# ===== Finding encrypted folders at their tree places ===============================================
+
+function Find-RemoteEncryptedFolders {
+    # The encrypted folders under <Remote>:<MirrorRoot> (the mirror tree): each folder whose encrypted top marker
+    # (.pikpak-encrypted.json, stored under its encrypted name) is found by one 'rclone lsf -R', plus every folder
+    # directly in <MirrorRoot>/_unconnected (where the migration keeps encrypted folders it could not place; they may
+    # have no marker). Only the outermost folder of a chain is kept: one found inside a kept one is dropped unread.
+    # Every segment after the first is decoded in one ConvertFrom-EncryptedNames; a folder whose own name does not
+    # decrypt is skipped. A kept folder with a marker has it read through the crypt rooted at the folder itself
+    # (<PrivateRemote>,remote='<Remote>:<MirrorRoot>/<RawPath>':.pikpak-encrypted.json), so no command line names a
+    # decrypted folder; a missing or invalid marker, or one not of kind 'encrypted', leaves Id, Label, LastPath $null.
+    # Items, emitted unrolled in ordinal RawPath order (wrap in @()):
+    #   @{ RawPath (place below MirrorRoot as PikPak spells it); Parts (drive or '_unconnected' first, then each
+    #      segment decrypted where it decrypts); Flags (one char per segment after the first, '1' = decrypted);
+    #      Leaf (the folder's decrypted name); Unconnected; Id (lower-case) or $null; Label (marker name) or $null;
+    #      LastPath or $null }
+    # Logs (Write-MirrorLog, best effort) name raw paths only. Throws 'encrypted-search-failed: <detail>' when the
+    # encrypted marker name cannot be had, a listing or a marker read fails, or the decode fails; the detail never
+    # holds a decrypted name. -LogFile: rclone logs the name, listing and read calls there (not the decode).
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [string]$LogFile)
+
+    $log = {
+        param([string]$Message)
+        try { Write-MirrorLog -Config $Config -Message ('Encrypted folder search: ' + $Message) } catch { }
+    }
+    $logArgs = @(Get-MigrationLogArgs -LogFile $LogFile)
+    $crypt = [string]$Config['PrivateRemote']
+    if ([string]::IsNullOrWhiteSpace($crypt)) { $crypt = 'private' }
+    $remote = [string]$Config['Remote']
+    $mirrorRoot = [string]$Config['MirrorRoot']
+    $root = Join-RemotePath $remote @($mirrorRoot)
+    $unconnected = '_unconnected'
+
+    # 1. The marker's encrypted name.
+    $marker = Get-FolderMarkerName -Kind 'private'
+    $encMarker = $null
+    try { $encMarker = [string](ConvertTo-EncryptedNames -Config $Config -Names @($marker) -LogFile $LogFile)[$marker] }
+    catch { throw ('encrypted-search-failed: ' + $_.Exception.Message) }
+    if ([string]::IsNullOrEmpty($encMarker)) { throw 'encrypted-search-failed: no encrypted name for the encrypted marker' }
+
+    # 2. Every encrypted marker: its parent folder is a candidate.
+    $cands = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::Ordinal)
+    $list = Invoke-RcloneOutput -Arguments ([string[]](@('lsf', '-R', '--files-only', '--include', ('**/' + $encMarker), $root) + $logArgs))
+    if ([int]$list.ExitCode -eq 3) { return }
+    if ([int]$list.ExitCode -ne 0) { throw ('encrypted-search-failed: rclone lsf exit code {0} for {1}' -f $list.ExitCode, $root) }
+    $tail = '/' + $encMarker
+    foreach ($line in @($list.Output)) {
+        $f = ([string]$line).Trim()
+        if (-not $f.EndsWith($tail, [StringComparison]::Ordinal)) { continue }
+        $cands[$f.Substring(0, $f.Length - $tail.Length)] = $true
+    }
+
+    # 3. The folders directly in _unconnected (a marker only when step 2 found one there).
+    $uRoot = Join-RemotePath $remote @($mirrorRoot, $unconnected)
+    $u = Invoke-RcloneOutput -Arguments ([string[]](@('lsf', '--dirs-only', $uRoot) + $logArgs))
+    if ([int]$u.ExitCode -ne 0 -and [int]$u.ExitCode -ne 3) {
+        throw ('encrypted-search-failed: rclone lsf exit code {0} for {1}' -f $u.ExitCode, $uRoot)
+    }
+    if ([int]$u.ExitCode -eq 0) {
+        foreach ($line in @($u.Output)) {
+            $d = ([string]$line).Trim().TrimEnd('/')
+            if ($d -eq '') { continue }
+            $k = $unconnected + '/' + $d
+            if (-not $cands.ContainsKey($k)) { $cands[$k] = $false }
+        }
+    }
+
+    # 4. Outermost only: shallow first, then ordinal; a candidate under a kept one is dropped.
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $cands.Keys) {
+        $segs = @($k.Split('/'))
+        if ($segs.Count -lt 2 -or ($segs[0] -cne $unconnected -and $segs[0] -notmatch '\A[A-Za-z]\z') -or @($segs | Where-Object { $_ -eq '' }).Count -gt 0) {
+            & $log ('{0} is not a folder place and was skipped' -f $k)
+            continue
+        }
+        $all.Add(@{ Raw = $k; Segs = $segs; HasMarker = $cands[$k] })
+    }
+    $sorted = $all.ToArray()
+    [Array]::Sort($sorted, [Comparison[object]] {
+            param($a, $b)
+            $c = $a.Segs.Count.CompareTo($b.Segs.Count)
+            if ($c -ne 0) { return $c }
+            [string]::CompareOrdinal([string]$a.Raw, [string]$b.Raw)
+        })
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $sorted) {
+        $nested = $false
+        foreach ($k in $kept) { if ($c.Raw.StartsWith($k.Raw + '/', [StringComparison]::OrdinalIgnoreCase)) { $nested = $true; break } }
+        if (-not $nested) { $kept.Add($c) }
+    }
+
+    # 5. Decode every segment after the first, in one call.
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $kept) { for ($i = 1; $i -lt $c.Segs.Count; $i++) { $names.Add([string]$c.Segs[$i]) } }
+    $decoded = $null
+    try { $decoded = ConvertFrom-EncryptedNames -Config $Config -Names $names.ToArray() }
+    catch { throw ('encrypted-search-failed: ' + $_.Exception.Message) }
+
+    # 6. Read each kept folder's marker through the crypt rooted at the folder.
+    $out = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([StringComparer]::Ordinal)
+    foreach ($c in $kept) {
+        $segs = $c.Segs
+        if (-not $decoded.ContainsKey([string]$segs[-1])) {
+            & $log ('{0}: the folder name does not decrypt with this key; skipped' -f $c.Raw)
+            continue
+        }
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add([string]$segs[0])
+        $flags = New-Object System.Text.StringBuilder
+        for ($i = 1; $i -lt $segs.Count; $i++) {
+            $s = [string]$segs[$i]
+            if ($decoded.ContainsKey($s)) { $parts.Add([string]$decoded[$s]); [void]$flags.Append('1') }
+            else { $parts.Add($s); [void]$flags.Append('0') }
+        }
+        $id = $null; $label = $null; $last = $null
+        if ($c.HasMarker) {
+            $base = Join-RemotePath $remote @($mirrorRoot, $c.Raw)
+            $target = '{0},remote={1}:{2}' -f $crypt, (ConvertTo-RcloneQuoted $base), $marker
+            $r = Invoke-RcloneOutput -Arguments ([string[]](@('cat', $target) + $logArgs))
+            $res = ConvertTo-RemoteMarkerResult -Result $r
+            if ($res.Failed) { throw ('encrypted-search-failed: rclone could not read the marker of {0} (exit code {1})' -f $c.Raw, $r.ExitCode) }
+            if (-not $res.Found) { & $log ('{0}: the marker could not be found' -f $c.Raw) }
+            elseif ($res.Marker.ContainsKey('Invalid')) { & $log ('{0}: the marker is not valid' -f $c.Raw) }
+            elseif ([string]$res.Marker.Kind -cne 'encrypted') { & $log ('{0}: the marker is not of an encrypted folder' -f $c.Raw) }
+            else {
+                $id = ([string]$res.Marker.Id).ToLowerInvariant()
+                if (-not [string]::IsNullOrEmpty([string]$res.Marker.Name)) { $label = [string]$res.Marker.Name }
+                if (-not [string]::IsNullOrWhiteSpace([string]$res.Marker.LastPath)) { $last = [string]$res.Marker.LastPath }
+            }
+        }
+        $out[[string]$c.Raw] = @{
+            RawPath     = [string]$c.Raw
+            Parts       = [string[]]$parts.ToArray()
+            Flags       = $flags.ToString()
+            Leaf        = [string]$parts[$parts.Count - 1]
+            Unconnected = ([string]$segs[0] -ceq $unconnected)
+            Id          = $id
+            Label       = $label
+            LastPath    = $last
+        }
+    }
+    foreach ($v in $out.Values) { $v }
+}

@@ -235,6 +235,72 @@ function ConvertTo-EncryptedNames {
     return $result
 }
 
+function ConvertFrom-EncryptedNames {
+    # rclone crypt (standard) names -> plain names, as a case-sensitive hashtable encrypted name -> plain name holding
+    # only the names that decrypt (a name that does not is answered '<name> <TAB> Failed to decrypt', exit 0, and left
+    # out). `rclone cryptdecode <PrivateRemote>: -- <names>` (the key stays in rclone.conf) in calls of at most 100
+    # distinct names, never logged to a file (the output holds decrypted names). No names, no call. Not cached.
+    # Throws 'crypt-decode-failed: rclone cryptdecode exit code <n>' on a non-zero exit.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names)
+
+    $remote = [string]$Config.PrivateRemote
+    if ([string]::IsNullOrWhiteSpace($remote)) { $remote = 'private' }
+
+    $result = New-OrdinalTable
+    $distinct = New-OrdinalTable
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $Names) {
+        if ([string]::IsNullOrEmpty($n) -or $distinct.ContainsKey($n)) { continue }
+        $distinct[$n] = $true
+        $list.Add($n)
+    }
+    for ($start = 0; $start -lt $list.Count; $start += 100) {
+        $chunk = $list.GetRange($start, [Math]::Min(100, $list.Count - $start)).ToArray()
+        # '--' keeps a name that starts with '-' from being read as a flag.
+        $d = Invoke-RcloneOutput -Arguments (@('cryptdecode', ($remote + ':'), '--') + $chunk)
+        if ([int]$d.ExitCode -ne 0) { throw ('crypt-decode-failed: rclone cryptdecode exit code {0}' -f $d.ExitCode) }
+        foreach ($line in @($d.Output)) {
+            # '<name> <TAB> <plain>': exactly one space on each side of the tab, so a plain name keeps outer spaces.
+            $s = ([string]$line).TrimEnd("`r", "`n")
+            $t = $s.IndexOf("`t")
+            if ($t -lt 0) { continue }
+            $in = $s.Substring(0, $t)
+            if ($in.EndsWith(' ')) { $in = $in.Substring(0, $in.Length - 1) }
+            $out = $s.Substring($t + 1)
+            if ($out.StartsWith(' ')) { $out = $out.Substring(1) }
+            if ($out -eq '' -or $out -ceq 'Failed to decrypt' -or -not $distinct.ContainsKey($in)) { continue }
+            $result[$in] = $out
+        }
+    }
+    return $result
+}
+
+function Get-RawTreePath {
+    # The folder's place below MirrorRoot as PikPak spells it, segments joined with '/' (D/Parent/<encrypted Locked>):
+    # the Get-TreePlaceSegments names, each encrypted one replaced by its encrypted name (from -Names, a name ->
+    # encrypted name table, when given; else through ConvertTo-EncryptedNames). A path with no encrypted segment makes
+    # no rclone call. Throws 'crypt-names-failed: ...' when a name cannot be had, as Get-RemotePlace does.
+    # -Entries: Get-TreeEntries of -Config, if at hand.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Path,
+        [object[]]$Entries,
+        [hashtable]$Names
+    )
+    if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
+    $segs = @(Get-TreePlaceSegments -Entries $Entries -Path $Path)
+    $need = [string[]]@($segs | Where-Object { $_.Encrypted } | ForEach-Object { [string]$_.Name })
+    if ($need.Count -gt 0) {
+        if ($null -eq $Names) { $Names = ConvertTo-EncryptedNames -Config $Config -Names $need }
+        foreach ($n in $need) {
+            if (-not $Names.ContainsKey($n)) { throw ("crypt-names-failed: no encrypted name for '{0}'" -f $n) }
+        }
+    }
+    (@($segs | ForEach-Object { if ($_.Encrypted) { [string]$Names[[string]$_.Name] } else { [string]$_.Name } })) -join '/'
+}
+
 function Get-TreePlaceRoot {
     # Internal: the entry a tree entry's place is built from. A private entry inside another private entry (a
     # same-kind nested entry) hangs off the top-most private entry of that chain; anything else is itself.

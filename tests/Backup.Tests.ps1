@@ -717,3 +717,156 @@ Describe 'Backup: Find-RemoteSyncedFolders' {
         { Find-RemoteSyncedFolders -Remote 'pikpak' -MirrorRoot 'PC-Mirror' } | Should -Throw
     }
 }
+
+Describe 'Backup: Find-RemoteEncryptedFolders' {
+    BeforeAll {
+        function script:MarkerBody([string]$Id, [string]$Name, [string]$LastPath, [string]$Kind = 'encrypted') {
+            (@{ app = 'pikpak-mirror'; version = 1; id = $Id; kind = $Kind; name = $Name; lastPath = $LastPath } | ConvertTo-Json -Compress)
+        }
+        function script:CatTarget([string]$Raw) { "private,remote='pikpak:PC-Mirror/" + $Raw + "':.pikpak-encrypted.json" }
+        $script:id = 'AAAAAAAA-1111-2222-3333-444444444444'
+        $script:id2 = 'bbbbbbbb-1111-2222-3333-444444444444'
+    }
+    BeforeEach {
+        $script:TreeCryptCache = $null
+        $script:cfg = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; StateDir = (Join-Path $TestDrive 'encsearch') }
+        $script:Listing = @(); $script:ListExit = 0
+        $script:Unconnected = @(); $script:UnconnectedExit = 0
+        $script:Bodies = @{}; $script:CatExit = @{}
+        $script:RevExit = 0; $script:DecExit = 0
+        Mock Write-MirrorLog { }
+        Mock Invoke-RcloneOutput {
+            $a = @($Arguments)
+            if ($a[0] -eq 'lsf' -and $a -contains '-R') { return [pscustomobject]@{ ExitCode = $script:ListExit; Output = $script:Listing } }
+            if ($a[0] -eq 'lsf' -and $a -contains '--dirs-only' -and ([string]$a[2]).EndsWith('/_unconnected')) {
+                return [pscustomobject]@{ ExitCode = $script:UnconnectedExit; Output = $script:Unconnected }
+            }
+            if ($a[0] -eq 'cryptdecode' -and $a[1] -eq '--reverse') {
+                return [pscustomobject]@{ ExitCode = $script:RevExit; Output = @(".pikpak-encrypted.json `t enc-marker") }
+            }
+            if ($a[0] -eq 'cryptdecode') {
+                if ($script:DecExit -ne 0) { return [pscustomobject]@{ ExitCode = $script:DecExit; Output = @() } }
+                $i = [array]::IndexOf($a, '--')
+                return [pscustomobject]@{ ExitCode = 0; Output = @($a | Select-Object -Skip ($i + 1) | ForEach-Object {
+                            if ($_ -like 'enc-*') { "$_ `t " + $_.Substring(4) } else { "$_ `t Failed to decrypt" } }) }
+            }
+            if ($a[0] -eq 'cat') {
+                $t = [string]$a[1]
+                if ($script:CatExit.ContainsKey($t)) { return [pscustomobject]@{ ExitCode = $script:CatExit[$t]; Output = @() } }
+                $b = $script:Bodies[$t]
+                if ($null -eq $b) { return [pscustomobject]@{ ExitCode = 3; Output = @() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = @($b) }
+            }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+    }
+    AfterEach { $script:TreeCryptCache = $null }
+
+    It 'finds a folder by its encrypted marker and reads the marker through a crypt rooted at the folder' {
+        $script:Listing = @('D/Parent/enc-Locked/enc-marker')
+        $script:Bodies = @{ "private,remote='pikpak:PC-Mirror/D/Parent/enc-Locked':.pikpak-encrypted.json" = (MarkerBody $id 'Label1' 'D:\Parent\Locked') }
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 1
+        $r[0].RawPath | Should -BeExactly 'D/Parent/enc-Locked'; $r[0].Leaf | Should -BeExactly 'Locked'
+        ($r[0].Parts -join '/') | Should -BeExactly 'D/Parent/Locked'; $r[0].Flags | Should -BeExactly '01'
+        $r[0].Id | Should -BeExactly $id.ToLowerInvariant(); $r[0].Label | Should -Be 'Label1'; $r[0].LastPath | Should -Be 'D:\Parent\Locked'
+        $r[0].Unconnected | Should -BeFalse
+    }
+
+    It 'lists once: lsf -R --files-only --include **/enc-marker pikpak:PC-Mirror' {
+        $null = @(Find-RemoteEncryptedFolders -Config $cfg)
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'lsf' -and $Arguments -contains '-R' }
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'lsf -R --files-only --include **/enc-marker pikpak:PC-Mirror' }
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { ($Arguments -join ' ') -ceq 'lsf --dirs-only pikpak:PC-Mirror/_unconnected' }
+        $log = Join-Path $TestDrive 'search.log'
+        $null = @(Find-RemoteEncryptedFolders -Config $cfg -LogFile $log)
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter {
+            ($Arguments -join ' ') -ceq ('lsf -R --files-only --include **/enc-marker pikpak:PC-Mirror --log-level INFO --log-file ' + $log) }
+    }
+
+    It 'drops a folder found inside a found one, and never reads its marker' {
+        $script:Listing = @('D/Parent/enc-Locked/enc-Inner/enc-marker', 'D/Parent/enc-Locked/enc-marker')
+        $script:Bodies[(CatTarget 'D/Parent/enc-Locked')] = MarkerBody $id 'Label1' 'D:\Parent\Locked'
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 1
+        $r[0].RawPath | Should -BeExactly 'D/Parent/enc-Locked'
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly -ParameterFilter { $Arguments[0] -eq 'cat' -and $Arguments[1] -like '*Inner*' }
+    }
+
+    It 'lists a folder directly in _unconnected without a marker (Id null, Unconnected true) and one with a marker once' {
+        $script:Listing = @('_unconnected/enc-Two/enc-marker')
+        $script:Unconnected = @('enc-Kept/', 'enc-Two/')
+        $script:Bodies[(CatTarget '_unconnected/enc-Two')] = MarkerBody $id2 'Label2' 'D:\Two'
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 2
+        $r[0].RawPath | Should -BeExactly '_unconnected/enc-Kept'
+        $r[0].Leaf | Should -BeExactly 'Kept'; ($r[0].Parts -join '/') | Should -BeExactly '_unconnected/Kept'; $r[0].Flags | Should -BeExactly '1'
+        $r[0].Unconnected | Should -BeTrue
+        $r[0].Id | Should -BeNullOrEmpty; $r[0].Label | Should -BeNullOrEmpty; $r[0].LastPath | Should -BeNullOrEmpty
+        $r[1].RawPath | Should -BeExactly '_unconnected/enc-Two'
+        $r[1].Id | Should -BeExactly $id2; $r[1].Unconnected | Should -BeTrue
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'cat' }
+    }
+
+    It 'an invalid marker, or one whose kind is not encrypted, gives Id null and a log line naming the raw path only' {
+        $script:Listing = @('D/A/enc-Bad/enc-marker', 'D/A/enc-Syn/enc-marker', 'D/A/enc-Gone/enc-marker')
+        $script:Bodies[(CatTarget 'D/A/enc-Bad')] = 'not json'
+        $script:Bodies[(CatTarget 'D/A/enc-Syn')] = MarkerBody $id 'Label1' 'D:\A\Syn' 'synced'
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 3
+        foreach ($x in $r) { $x.Id | Should -BeNullOrEmpty; $x.Label | Should -BeNullOrEmpty; $x.LastPath | Should -BeNullOrEmpty }
+        (@($r | ForEach-Object { $_.Leaf }) -join ',') | Should -BeExactly 'Bad,Gone,Syn'
+        Should -Invoke Write-MirrorLog -Times 1 -ParameterFilter { $Message -like 'Encrypted folder search: *D/A/enc-Bad*' }
+        Should -Invoke Write-MirrorLog -Times 1 -ParameterFilter { $Message -like 'Encrypted folder search: *D/A/enc-Syn*' }
+        Should -Invoke Write-MirrorLog -Times 0 -ParameterFilter { $Message -cmatch '/(Bad|Syn|Gone)\b|Label1' }
+    }
+
+    It 'skips a marker folder whose own name does not decrypt' {
+        $script:Listing = @('D/Parent/plainname/enc-marker', 'D/Parent/enc-Locked/enc-marker')
+        $script:Bodies[(CatTarget 'D/Parent/enc-Locked')] = MarkerBody $id 'Label1' 'D:\Parent\Locked'
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 1
+        $r[0].Leaf | Should -BeExactly 'Locked'
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly -ParameterFilter { $Arguments[0] -eq 'cat' -and $Arguments[1] -like '*plainname*' }
+        Should -Invoke Write-MirrorLog -Times 1 -ParameterFilter { $Message -like 'Encrypted folder search: *D/Parent/plainname*' }
+    }
+
+    It 'returns nothing when PC-Mirror does not exist (lsf exit 3), and treats a missing _unconnected as empty' {
+        $script:ListExit = 3
+        @(Find-RemoteEncryptedFolders -Config $cfg).Count | Should -Be 0
+        $script:ListExit = 0
+        $script:UnconnectedExit = 3
+        $script:Listing = @('D/Parent/enc-Locked/enc-marker')
+        $script:Bodies[(CatTarget 'D/Parent/enc-Locked')] = MarkerBody $id 'Label1' 'D:\Parent\Locked'
+        @(Find-RemoteEncryptedFolders -Config $cfg).Count | Should -Be 1
+    }
+
+    It 'throws encrypted-search-failed when the marker name, the listing, a marker read or the decode fails' {
+        $script:Listing = @('D/Parent/enc-Locked/enc-marker')
+        $script:RevExit = 1
+        { Find-RemoteEncryptedFolders -Config $cfg } | Should -Throw 'encrypted-search-failed: *'
+        $script:RevExit = 0; $script:TreeCryptCache = $null
+        $script:ListExit = 1
+        { Find-RemoteEncryptedFolders -Config $cfg } | Should -Throw 'encrypted-search-failed: *'
+        $script:ListExit = 0
+        $script:UnconnectedExit = 1
+        { Find-RemoteEncryptedFolders -Config $cfg } | Should -Throw 'encrypted-search-failed: *'
+        $script:UnconnectedExit = 0
+        $script:CatExit[(CatTarget 'D/Parent/enc-Locked')] = 1
+        { Find-RemoteEncryptedFolders -Config $cfg } | Should -Throw 'encrypted-search-failed: *'
+        try { Find-RemoteEncryptedFolders -Config $cfg } catch { $_.Exception.Message | Should -Not -Match '(?<!enc-)Locked' }
+        $script:CatExit = @{}
+        $script:DecExit = 2
+        { Find-RemoteEncryptedFolders -Config $cfg } | Should -Throw 'encrypted-search-failed: *'
+    }
+
+    It 'never logs a decrypted name' {
+        $script:Listing = @('D/Parent/enc-Locked/enc-marker', 'D/Parent/enc-Locked/enc-Inner/enc-marker', 'D/Parent/plain/enc-marker', 'D/X/enc-Gone/enc-marker')
+        $script:Unconnected = @('enc-Kept/')
+        $script:Bodies[(CatTarget 'D/Parent/enc-Locked')] = MarkerBody $id 'Label1' 'D:\Parent\Locked'
+        $r = @(Find-RemoteEncryptedFolders -Config $cfg)
+        $r.Count | Should -Be 3
+        Should -Invoke Write-MirrorLog -Times 0 -ParameterFilter { $Message -match 'Locked|Label1' }
+        Should -Invoke Write-MirrorLog -Times 0 -ParameterFilter { $Message -cmatch '(?<!enc-)(Kept|Gone|Inner)' }
+    }
+}

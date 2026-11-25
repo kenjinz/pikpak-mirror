@@ -446,3 +446,93 @@ Describe 'Set-RegionEncryptedMarker' {
         Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
     }
 }
+
+Describe 'Tree: decoding and raw places' {
+    BeforeAll {
+        function script:Get-Calls([string]$Kind) {
+            @($script:Calls | Where-Object {
+                    if ($Kind -eq 'decode') { $_[0] -eq 'cryptdecode' -and $_[1] -ne '--reverse' }
+                    elseif ($Kind -eq 'reverse') { $_[0] -eq 'cryptdecode' -and $_[1] -eq '--reverse' }
+                    else { $_[0] -eq $Kind }
+                })
+        }
+        $script:rcfg = @{ Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'
+            Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent' }, @{ Name = 'B'; Local = 'D:\Parent\Locked\B'; Remote = 'D/Parent/Locked/B' })
+            PrivatePaths = @(@{ Name = 'L'; Path = 'D:\Parent\Locked' }) }
+    }
+    BeforeEach {
+        $script:TreeCryptCache = $null
+        $script:Calls = New-Object System.Collections.Generic.List[object]
+        $script:DecExit = 0
+        $script:RevExit = 0
+        # Answers by argument shape: 'enc-X' decodes to 'X', anything else fails to decrypt; --reverse gives 'enc-X'.
+        Mock Invoke-RcloneOutput {
+            $a = @($Arguments)
+            $script:Calls.Add($a)
+            $i = [array]::IndexOf($a, '--')
+            $names = @($a | Select-Object -Skip ($i + 1))
+            if ($a[0] -eq 'cryptdecode' -and $a[1] -eq '--reverse') {
+                if ($script:RevExit -ne 0) { return [pscustomobject]@{ ExitCode = $script:RevExit; Output = @() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = @($names | ForEach-Object { "$_ `t enc-$_" }) }
+            }
+            if ($a[0] -eq 'cryptdecode') {
+                if ($script:DecExit -ne 0) { return [pscustomobject]@{ ExitCode = $script:DecExit; Output = @() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = @($names | ForEach-Object {
+                            if ($_ -like 'enc-*') { "$_ `t " + $_.Substring(4) } else { "$_ `t Failed to decrypt" } }) }
+            }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+    }
+    AfterEach { $script:TreeCryptCache = $null }
+
+    It 'ConvertFrom-EncryptedNames keeps only names that decrypt, in calls of at most 100' {
+        $names = @('enc-A', 'plain') + @(1..150 | ForEach-Object { 'enc-s' + $_ })
+        $t = ConvertFrom-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names $names
+        $t['enc-A'] | Should -BeExactly 'A'; $t.ContainsKey('plain') | Should -BeFalse
+        $t['enc-s150'] | Should -BeExactly 's150'
+        $t.Count | Should -Be 151
+        @(Get-Calls 'decode').Count | Should -Be 2   # 152 names -> 100 + 52
+        @(Get-Calls 'decode')[0][1] | Should -BeExactly 'private:'
+        @(Get-Calls 'decode')[0][2] | Should -BeExactly '--'
+        @(Get-Calls 'decode')[0].Count | Should -Be 103
+        @(Get-Calls 'decode')[1].Count | Should -Be 55
+        @(Get-Calls 'decode' | Where-Object { $_ -contains '--log-file' }).Count | Should -Be 0
+    }
+
+    It 'ConvertFrom-EncryptedNames asks once per distinct name, case apart, and is not cached' {
+        $t = ConvertFrom-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('enc-A', 'enc-A', 'enc-a')
+        $t['enc-A'] | Should -BeExactly 'A'; $t['enc-a'] | Should -BeExactly 'a'
+        @(Get-Calls 'decode')[0].Count | Should -Be 5
+        $null = ConvertFrom-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('enc-A')
+        @(Get-Calls 'decode').Count | Should -Be 2
+    }
+
+    It 'ConvertFrom-EncryptedNames throws crypt-decode-failed on a non-zero exit, and makes no call for no names' {
+        $script:DecExit = 2
+        { ConvertFrom-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @('enc-A') } |
+            Should -Throw 'crypt-decode-failed: rclone cryptdecode exit code 2'
+        $script:Calls.Clear()
+        (ConvertFrom-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @()).Count | Should -Be 0
+        $script:Calls.Count | Should -Be 0
+    }
+
+    It 'Get-RawTreePath spells encrypted segments with their encrypted names and plain ones as they are' {
+        $cfg = $script:rcfg
+        Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked'   | Should -BeExactly 'D/Parent/enc-Locked'
+        Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked\B' | Should -BeExactly 'D/Parent/enc-Locked/B'
+        Get-RawTreePath -Config $cfg -Path 'D:\Parent'          | Should -BeExactly 'D/Parent'
+    }
+
+    It 'Get-RawTreePath makes no rclone call for a plain path, uses -Names when given, and throws crypt-names-failed when rclone fails' {
+        $cfg = $script:rcfg
+        Get-RawTreePath -Config $cfg -Path 'D:\Parent\Plain' | Should -BeExactly 'D/Parent/Plain'
+        $script:Calls.Count | Should -Be 0
+        $n = New-OrdinalTable; $n['Locked'] = 'given-L'
+        Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked\B' -Names $n -Entries @(Get-TreeEntries -Config $cfg) |
+            Should -BeExactly 'D/Parent/given-L/B'
+        $script:Calls.Count | Should -Be 0
+        { Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked' -Names (New-OrdinalTable) } | Should -Throw 'crypt-names-failed*'
+        $script:RevExit = 1
+        { Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked' } | Should -Throw 'crypt-names-failed*'
+    }
+}

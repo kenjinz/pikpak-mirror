@@ -605,8 +605,8 @@ function Find-RemoteDirectoryIds {
     # once every requested ID is found. A `cat` that fails is never taken for "not found": when, at the end, a
     # requested ID is still unfound and any file could not be read, it throws 'id-search-failed: <n> ID file(s) could
     # not be read'.
-    # Only the matched files' paths are decoded: `rclone cryptdecode <PrivateRemote>: -- <segs>` in calls of at most
-    # 100 segments. A decoded segment ('<seg> <TAB> <decoded>') is stored encrypted (flag '1', PC name = decoded
+    # Only the matched files' paths are decoded (ConvertFrom-EncryptedNames: `rclone cryptdecode <PrivateRemote>: --
+    # <segs>` in calls of at most 100 segments). A decoded segment ('<seg> <TAB> <decoded>') is stored encrypted (flag '1', PC name = decoded
     # name); one that fails ('<seg> <TAB> Failed to decrypt', exit 0) is plain (flag '0'). The PC path is
     # '<drive>:\seg\...', the drive letter as PikPak has it (never re-cased: a config with 'd:\...' places its
     # folders under 'd').
@@ -704,18 +704,12 @@ function Find-RemoteDirectoryIds {
                 if (-not $distinct.ContainsKey($s)) { $distinct[$s] = $true; $names.Add($s) }
             }
         }
-        for ($start = 0; $start -lt $names.Count; $start += 100) {
-            $chunk = $names.GetRange($start, [Math]::Min(100, $names.Count - $start)).ToArray()
-            $d = Invoke-RcloneOutput -Arguments (@('cryptdecode', ($privateRemote + ':'), '--') + $chunk)
-            if ([int]$d.ExitCode -ne 0) { throw ('id-search-failed: rclone cryptdecode exit code {0}' -f $d.ExitCode) }
-            foreach ($line in @($d.Output)) {
-                $t = ([string]$line).IndexOf("`t")
-                if ($t -lt 0) { continue }
-                $in = ([string]$line).Substring(0, $t).Trim()
-                $out = ([string]$line).Substring($t + 1).Trim()
-                if ($out -eq '' -or $out -ceq 'Failed to decrypt') { continue }
-                $decoded[$in] = $out
-            }
+        try { $decoded = ConvertFrom-EncryptedNames -Config $Config -Names $names.ToArray() }
+        catch {
+            $msg = $_.Exception.Message
+            $pre = 'crypt-decode-failed: '
+            if ($msg.StartsWith($pre, [StringComparison]::Ordinal)) { throw ('id-search-failed: ' + $msg.Substring($pre.Length)) }
+            throw
         }
     }
 
