@@ -4,10 +4,10 @@
 
 function Write-MigrationPlanLog {
     # Best effort: one line to -LogFile (UTF-8, no BOM). Never throws.
-    param([string]$LogFile, [string]$Message)
+    param([string]$LogFile, [string]$Message, [string]$Tag = 'migration-plan')
     if ([string]::IsNullOrWhiteSpace($LogFile)) { return }
     try {
-        $line = '{0} migration-plan: {1}{2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message, [Environment]::NewLine
+        $line = '{0} {1}: {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Tag, $Message, [Environment]::NewLine
         [IO.File]::AppendAllText($LogFile, $line, (New-Object Text.UTF8Encoding $false))
     }
     catch { }
@@ -224,4 +224,38 @@ function Get-MigrationPlan {
 
     Write-MigrationPlanLog -LogFile $LogFile -Message ('{0} move(s), {1} config rewrite(s), {2} unconnected folder(s), old encrypted holding: {3}' -f $moves.Count, $rewrites.Count, $unconnected.Count, ($null -ne $holding))
     @{ Moves = $moves.ToArray(); Rewrites = $rewrites.ToArray(); Unconnected = $unconnected; Holding = $holding }
+}
+
+function Get-PlaceSize {
+    # The file count and total bytes of a place, from `rclone size --json <Place>`: @{ Count = <long>; Bytes = <long> }.
+    # $null when the place does not exist (rclone exit code 3). Any other failure (or output that is not
+    # {"count":N,"bytes":M}) throws 'migration-measure-failed: <place>'. The place is one rclone argument, untouched,
+    # so an encrypted place spelled as a crypt override (private,remote='...':<leaf>) works as it does for a sync.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Place, [string]$LogFile)
+
+    $args2 = @('size', $Place, '--json')
+    if (-not [string]::IsNullOrWhiteSpace($LogFile)) { $args2 += @('--log-level', 'INFO', '--log-file', $LogFile) }
+    $r = Invoke-RcloneOutput -Arguments $args2
+    if ($r.ExitCode -eq 3) {
+        Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message ('{0}: not found' -f $Place)
+        return $null
+    }
+    $fail = {
+        param($why)
+        $m = 'migration-measure-failed: {0} ({1})' -f $Place, $why
+        Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message $m
+        throw $m
+    }
+    if ($r.ExitCode -ne 0) { & $fail ('rclone size exit code {0}' -f $r.ExitCode) }
+    $o = $null
+    try { $o = ConvertFrom-Json -InputObject (@($r.Output) -join "`n") -ErrorAction Stop } catch { $o = $null }
+    if ($null -eq $o -or $null -eq $o.count -or $null -eq $o.bytes) { & $fail 'unreadable rclone size output' }
+    $count = [long]0
+    $bytes = [long]0
+    if (-not ([long]::TryParse([string]$o.count, [ref]$count) -and [long]::TryParse([string]$o.bytes, [ref]$bytes))) {
+        & $fail 'unreadable rclone size output'
+    }
+    Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message ('{0}: {1} file(s), {2} byte(s)' -f $Place, $count, $bytes)
+    @{ Count = $count; Bytes = $bytes }
 }

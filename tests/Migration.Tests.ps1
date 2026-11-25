@@ -282,3 +282,67 @@ Describe 'Migration: Get-MigrationPlan' {
         [IO.File]::ReadAllText($log) | Should -BeLike '*migration-plan: 3 move(s)*'
     }
 }
+
+Describe 'Migration: Get-PlaceSize' {
+    BeforeEach {
+        $script:SizeCalls = New-Object System.Collections.Generic.List[object]
+        $script:SizeExit = 0
+        $script:SizeOut = @('{"count":3,"bytes":12345}')
+        Mock Invoke-RcloneOutput {
+            $script:SizeCalls.Add(@($Arguments))
+            [pscustomobject]@{ ExitCode = $script:SizeExit; Output = $script:SizeOut }
+        }
+    }
+
+    It 'returns the file count and total bytes as longs' {
+        $s = Get-PlaceSize -Place 'pikpak:PC-Mirror/D/Docs' -LogFile (Join-Path $TestDrive 'size.log')
+        $s.Count | Should -Be 3
+        $s.Bytes | Should -Be 12345
+        $s.Count | Should -BeOfType [long]
+        $s.Bytes | Should -BeOfType [long]
+    }
+
+    It 'keeps byte totals above 2 GB intact' {
+        $script:SizeOut = @('{"count":5000000000,"bytes":9007199254740991}')
+        $s = Get-PlaceSize -Place 'pikpak:PC-Mirror/Big'
+        $s.Count | Should -Be 5000000000
+        $s.Bytes | Should -Be 9007199254740991
+    }
+
+    It 'passes the place to rclone as one untouched argument, with the log file' {
+        $place = "private,remote='pikpak:PC-Mirror/D':Secret Folder"
+        $log = Join-Path $TestDrive 'size.log'
+        $null = Get-PlaceSize -Place $place -LogFile $log
+        $script:SizeCalls.Count | Should -Be 1
+        $a = @($script:SizeCalls[0])
+        $a[0] | Should -BeExactly 'size'
+        $a | Should -Contain '--json'
+        ($a | Where-Object { $_ -ceq $place }).Count | Should -Be 1
+        $a[$a.IndexOf('--log-file') + 1] | Should -BeExactly $log
+    }
+
+    It 'returns null when the place does not exist (exit code 3)' {
+        $script:SizeExit = 3
+        $script:SizeOut = @()
+        Get-PlaceSize -Place 'pikpak:PC-Mirror/Nope' | Should -BeNullOrEmpty
+    }
+
+    It 'throws migration-measure-failed on any other failure, naming the place' {
+        $script:SizeExit = 1
+        $script:SizeOut = @()
+        { Get-PlaceSize -Place 'pikpak:PC-Mirror/Bad' } | Should -Throw 'migration-measure-failed: pikpak:PC-Mirror/Bad*'
+    }
+
+    It 'throws migration-measure-failed when the output is not the expected json' {
+        $script:SizeOut = @('not json')
+        { Get-PlaceSize -Place 'pikpak:PC-Mirror/Odd' } | Should -Throw 'migration-measure-failed: pikpak:PC-Mirror/Odd*'
+        $script:SizeOut = @('{"count":1}')
+        { Get-PlaceSize -Place 'pikpak:PC-Mirror/Odd' } | Should -Throw 'migration-measure-failed*'
+    }
+
+    It 'writes a line to the log file' {
+        $log = Join-Path $TestDrive 'size2.log'
+        $null = Get-PlaceSize -Place 'pikpak:PC-Mirror/D/Docs' -LogFile $log
+        [IO.File]::ReadAllText($log) | Should -BeLike '*migration-size: pikpak:PC-Mirror/D/Docs*3 file(s)*12345 byte(s)*'
+    }
+}
