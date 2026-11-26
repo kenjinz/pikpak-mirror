@@ -144,3 +144,23 @@ Deferred minors (4a):
 - Final review: "Get-SyncFolders includes Stopped entries, so Show treats a stopped folder as connected" was carried to
   4b (now D11). The 4a limits for the docs (old folders without ID files are invisible to the check; a leftover
   directory in `PC-Private` on an unmigrated account counts as encrypted) are in `docs/HANDOFF.md`.
+
+
+## Final review of 4b (2026-11-26) — not yet fixed
+
+Range d63539b..954c229. No critical findings; every data-safety requirement holds and is pinned by tests. Stopped
+by the owner after the review; the fix wave below has NOT been run yet.
+
+- **Important — Locate on a stopped folder.** The same-ID box's "Switch to B" on a stopped copy calls
+  `folders.locate`, which keeps the entry stopped while the box and done line say it syncs and merges; active
+  set-up folders inside B then become stopped silently. No data risk (Start's first sync is a merge). Fix:
+  `Invoke-GuiActionFoldersLocate` refuses a stopped folder ("'{0}' is stopped. Start sync first."), and
+  `addByCase` (folders.js) says "...is set up already and stopped. Use Start sync on its row." instead of opening
+  the same-ID box; one test that the config is unchanged.
+- Minor — `folders.adopt` on a stopped folder sets AcceptRemoteId and writes the ID file before Repair's stopped
+  refusal (bridge only); check stopped at the top.
+- Minor — a stopped copy with the same Id holds back the active one (duplicate-Id check counts stopped folders);
+  needs a hand-edited config.
+- Minor — this note said the listing-name helpers are in Tree.ps1; they are in `scripts/lib/Convert.ps1`.
+- Open checks answered: (a) above; (b) `pollStatus` does not clear the Home warning line (`foldersMsg` is outside
+  `#homeFolders`), so a warning stays until the next message.
