@@ -227,13 +227,43 @@ manual way:
 
 If you edit the config and it has a mistake, the sync stops and a notification tells you what is wrong.
 
-What the app allows today: a synced folder can't be added inside or around another synced folder, or inside an
-encrypted one (around an encrypted one is fine). An encrypted folder can't be added inside or around another
-encrypted folder, or around a synced one; inside a synced folder, use **Add an encrypted folder**. A synced folder
-inside an encrypted one can only be set up in the config for now.
+**A folder can be added anywhere**, also inside or around a folder that is already on Home (a parent of a folder
+you have set up, or a folder inside one). What the app refuses: a whole drive (choose a folder on it), the same
+folder twice, a folder inside a stopped folder (**Start sync** that one first), and the folders where PikPak Sync keeps
+its own files (the 30-day folder, the state folder and the app's own folder). When the folder you pick has folders
+inside it that were set up before (their `.pikpak-id` file says so), the add box lists them, one line each:
+a folder set up as the same kind simply stays part of the new one; one set up as the other kind (a synced folder
+inside an encrypted parent, or the reverse) is added to Home as a folder of its own with its kind kept, and is
+marked stopped when it lies inside a stopped folder. A folder is never switched between synced and encrypted by
+adding a parent. If a folder inside has the same ID as a folder that is already on Home somewhere else (a copy), or
+two folders inside share one ID, the add is refused and nothing is saved; **Give a new ID** on the copy first. If
+scanning takes longer than 20 seconds the box says not every folder inside could be checked, and the add goes on
+(a folder that was missed is held back by the sync's ID check until you sort it out, nothing is lost). The box also
+warns, without refusing, when a path is so long that rclone's record file name would pass 255 characters (see
+*Known limits*).
 
-**Stop syncing a folder.** In the app: on Home, the **...** button on the folder's row, **Stop syncing**. Nothing
-is deleted on either side. The manual way: delete its line from `Pairs`.
+**Stop sync, Start sync.** On Home, the **...** button on a folder's row has **Stop sync**. A box asks you to confirm.
+Nothing is deleted on the PC or in PikPak. It is offered when no sync is running. The folder
+stays on Home, greyed, with a **Stopped** label and a **Start sync** button, and the sync leaves it alone on both
+sides (new and changed files are not copied either way, and a file deleted on the PC while it is stopped is not
+deleted in PikPak). Stopping a folder stops the set-up folders inside it too. It is offered for every folder,
+also an encrypted folder inside a synced one (that one stays locked while stopped: it is never uploaded readable).
+While a folder is stopped, **Pause syncing**, **Make encrypted** / **Remove encryption** and **Repair** are not
+offered on it (start it first).
+
+**Start sync** (the row's button or menu) starts only that folder; the folders inside it stay stopped.
+**Start sync for all subfolders** starts it and every stopped folder inside it. A folder inside a stopped folder has
+no button of its own (its row says which folder it is inside); start the outer folder, or the one above it.
+Nothing needs a confirmation: the first sync after **Start sync** is a merge of both sides, so only what is missing
+on either side is copied, and a file that was deleted on the PC while the folder was stopped comes back from PikPak.
+If a sync is running when you press it, or the app cannot save its records, the folder stays stopped and nothing
+changes.
+
+**Remove from list.** In the menu of a stopped folder that is not inside another folder on Home. It takes the
+folder off Home; nothing is deleted on the PC or in PikPak, and the ID files and the markers stay where they are,
+so adding the folder again later keeps its kind (and its sync starts as a merge). Folders that were inside it stay
+on Home, still stopped, as folders of their own. (The manual way of stopping: set `Stopped = $true` on its line in
+`Pairs` or `PrivatePaths`, and on the lines of folders inside it; deleting the line also works.)
 
 ## Adding an encrypted folder
 
@@ -261,9 +291,14 @@ encrypted*. The manual way:
 (see *Changing a folder between synced and encrypted*).
 
 In the app, an encrypted folder shows an **Encrypted** label next to its name on Home. On Home, the **...** button on
-the row of an encrypted folder also has **Stop syncing**: nothing is deleted on the PC or in PikPak, the encrypted copy
-stays in PikPak, and new and changed files in the folder are no longer synced. A folder that is inside a synced folder
-has no **Stop syncing**, because it would then be uploaded readable with that folder; use **Remove encryption** there.
+the row of an encrypted folder has **Stop sync**, like a synced folder: nothing is deleted on the PC or in PikPak, the
+encrypted copy stays in PikPak, and new and changed files in the folder are no longer synced. It stays on Home as
+**Stopped** until you press **Start sync** or **Remove from list**. A stopped encrypted folder inside a synced folder
+stays locked: the app writes its encrypted ID file first (if that cannot be written, you get a warning and the folder
+stays out of syncs), so the synced folder around it never uploads it readable. In **Settings**, **Encrypted folders
+in PikPak**, **Show**, a stopped folder is listed as stopped, with **Download a copy** and **Delete from PikPak**
+(allowed also when stopped folders sit inside it; refused while a folder inside it is syncing) but no **Reconnect**:
+**Start sync** on Home does that.
 
 ## Changing a folder between synced and encrypted
 
@@ -425,7 +460,7 @@ greyed, with a **Resume** button. While it is paused the sync skips it and does 
 files in PikPak are left as they are. **Resume** continues with a normal sync that only sends what changed.
 Pausing a folder pauses everything below it too, including folders inside it that are on Home on their own.
 An encrypted folder stays locked while it is paused: it is still never uploaded readable. The difference with
-**Stop syncing**: that removes the folder from Home. (**Settings**, **Pause syncing** pauses everything.)
+**Stop sync**: that leaves the folder on Home as **Stopped**; the sync does not touch it at all. (**Settings**, **Pause syncing** pauses everything.)
 
 ## The ID files (don't delete them)
 

@@ -1,6 +1,6 @@
 # PikPak Sync: where the project stands and what's next
 
-Last updated 2026-11-25. Read this first when you pick the project up again.
+Last updated 2026-11-26. Read this first when you pick the project up again.
 
 ## The folder tree (branch `mirror-tree`, not merged yet)
 
@@ -12,8 +12,7 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   once the config has `Layout = 'tree'`. Without that line the sync is gated (`layout-migration-needed`) and Home
   shows **Reorganise...** (the one-time migration, `scripts/lib/Migration.ps1`).
 - **Nesting** of both kinds is allowed in the config; each region syncs on its own and the outer one excludes the
-  inner one on both sides. The app's add boxes still refuse most overlaps (only an encrypted folder inside a
-  synced one is offered).
+  inner one on both sides. Since 4b the app's add boxes take a folder anywhere (see Part 4b below).
 - **ID files:** every synced directory has a hidden `.pikpak-id` (`{"id","kind","set"}`); the PC keeps
   `<StateDir>\id-index.json`. Before the syncs, reconcile (`scripts/lib/Reconcile.ps1`) moves folders that moved
   on the PC inside PikPak. The top markers `.pikpak-sync.json` / `.pikpak-encrypted.json` stay.
@@ -35,6 +34,25 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   names are labels; 4d). The setup layout check (below) cannot see an old-layout synced folder without a readable
   `.pikpak-sync.json`; and on an account that was never reorganised, any directory left in `PC-Private` counts as
   old encrypted folders (the safe direction: a warning, and **Set up anyway** still works).
+- **Part 4b (done on branch `part4`, not merged):** a folder can be added anywhere in the tree (inside or around a
+  set-up folder); **Stop sync**, **Start sync**, **Start sync for all subfolders** and **Remove from list** replace
+  the old "Stop syncing" (`folders.remove` and `private.remove` and the `private.add` bridge route are retired;
+  `folders.stop` / `folders.start` / `folders.forget` take `name` + `private`). A stopped folder keeps its row on Home
+  (`Stopped` pill; `StoppedBy`, `StoppedInside`, `TopLevel` per row) and is excluded from its region on both sides;
+  Start marks `ResyncPending` first, so the first sync is a merge. The add box lists the set-up folders inside the
+  chosen one (`Find-SetUpFolders`, `Get-AddTreePlan`; a folder of the other kind is recorded with its kind, a copied ID
+  refuses the add) and warns about long listing names. Settings > Encryption > Show lists a stopped encrypted folder
+  (download, delete, no Reconnect). `restoreArg` is a pure function with a Node test (`node --test` from the repo
+  root, Node 22.7 or newer). Decisions D1-D13, rulings, accepted limits and "Carry to 4c/4d":
+  [the 4b carry-over note](superpowers/notes/2026-11-25-mirror-tree-part4b-carryover.md) (it also holds 4a's rulings and
+  deferred minors).
+- **To try on the dev build (small test folders under 1 MB, never the live data):** stop a folder, delete a file on the
+  PC, sync, then **Start sync** and see the file come back; stop a parent holding a set-up folder and use **Start sync
+  for all subfolders**; add a parent over a folder you set up as the other kind and read the add box's list; try
+  **Remove from list** and add the folder again (it keeps its kind). Nobody has run a stopped folder against the
+  live account yet; the integration test (`tests/StopStartIntegration.Tests.ps1`) runs real rclone against local folders only.
+- **Next:** 4c (tree view on Home: nest the rows by `Local`, add the not-set-up subfolders on expand; it reuses
+  `folders.stop` / `start` / `forget` and `Get-TreeEntries`); 4d (leftovers in the carry-over note).
 - **New installs start on the tree.** Setup without a restore writes `Layout = 'tree'` (`New-GuiSetupConfig`) and
   derives each folder's `Remote`. The sample config (copied by `Install.ps1`) has `Layout = 'tree'` and `Remote`
   values that are the places of its fixed `D:` example paths (`Remote` is still required: nothing derives it on
