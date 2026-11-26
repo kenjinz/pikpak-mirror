@@ -32,6 +32,37 @@ function Get-BisyncSessionName {
     $a + '..' + $b
 }
 
+# The longest name rclone bisync gives a listing file in its workdir is <session> + this suffix; Windows refuses a
+# file name over $script:ListingNameLimit characters (UTF-16 units), so such a folder fails every run.
+$script:BisyncListingSuffix = '.path1.lst-new'
+$script:ListingNameLimit = 255
+
+function Get-FolderSessionName {
+    # rclone bisync's session name for a Get-SyncFolders item, or $null when it has no place (RemotePath $null).
+    # A pair: Get-BisyncSessionName on its plain place. An encrypted folder: rclone names the session after the
+    # crypt remote's name and the path after the base override, not the override itself
+    # (<local>..<PrivateRemote>_<leaf>, pinned by tests/StopStartIntegration.Tests.ps1 with real rclone); the leaf is
+    # the text after the last ':' of RemotePath.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
+    $remote = $Folder.RemotePath
+    if ($null -eq $remote -or [string]::IsNullOrEmpty([string]$remote)) { return $null }
+    $remote = [string]$remote
+    if ([string]$Folder.Kind -eq 'private') {
+        $leaf = $remote.Substring($remote.LastIndexOf(':') + 1)
+        $remote = [string]$Config.PrivateRemote + ':' + $leaf
+    }
+    Get-BisyncSessionName -Local ([string]$Folder.Local) -RemotePath $remote
+}
+
+function Get-FolderListingNameLength {
+    # The length (UTF-16 units, as Windows counts a file name) of the folder's longest bisync listing file name:
+    # Get-FolderSessionName + $script:BisyncListingSuffix. $null when the folder has no place.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
+    $s = Get-FolderSessionName -Config $Config -Folder $Folder
+    if ($null -eq $s) { return $null }
+    [int]($s.Length + $script:BisyncListingSuffix.Length)
+}
+
 function Remove-BisyncListings {
     # Deletes the bisync files of exactly one session in -WorkDir: <Session>.path1.lst / .path2.lst (with any
     # -new, -old, -err, -dry... suffix), <Session>.lck and <Session>.<name>.que. Nothing else, so the files of

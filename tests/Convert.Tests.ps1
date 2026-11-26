@@ -153,6 +153,24 @@ Describe 'Get-BisyncSessionName' {
     }
 }
 
+Describe 'Convert: listing names' {
+    It 'a plain folder uses the plain session name' {
+        $f = @{ Kind = 'pair'; Local = 'H:\Data\Photos\Album'; RemotePath = 'Pikpak remote:PC-Mirror/H/Data/Photos/Album' }
+        Get-FolderSessionName -Config @{ PrivateRemote = 'private' } -Folder $f |
+            Should -BeExactly 'H__Data_Photos_Album..Pikpak_remote_PC-Mirror_H_Data_Photos_Album'
+    }
+    It 'an encrypted folder is <local>..private_<leaf>' {
+        $f = @{ Kind = 'private'; Local = 'D:\Parent\Locked'; RemotePath = "private,remote='pikpak:PC-Mirror/D/Parent':Locked" }
+        Get-FolderSessionName -Config @{ PrivateRemote = 'private' } -Folder $f | Should -BeExactly 'D__Parent_Locked..private_Locked'
+    }
+    It 'the listing length is the session plus 14, counted in UTF-16 units, and $null without a place' {
+        $n = 'Nh' + [char]0x1EA1 + 'c'
+        $f = @{ Kind = 'pair'; Local = ('D:\' + $n); RemotePath = ('pikpak:PC-Mirror/D/' + $n) }
+        Get-FolderListingNameLength -Config @{} -Folder $f | Should -Be ((Get-FolderSessionName -Config @{} -Folder $f).Length + 14)
+        Get-FolderListingNameLength -Config @{} -Folder @{ Kind = 'pair'; Local = 'D:\X'; RemotePath = $null } | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Remove-BisyncListings' {
     It 'deletes the listing files of exactly one session' {
         $dir = Join-Path (New-TestRoot) 'bisync'
