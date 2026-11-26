@@ -22,20 +22,33 @@ function Get-MirrorStatus {
 
     # One row per sync folder (Get-SyncFolders order: encrypted folders, then pairs by Priority and Name),
     # each read from its own StateKey; Private tells an encrypted folder from a pair of the same Name.
-    $rows = @(Get-SyncFolders -Config $Config | ForEach-Object {
+    # A nested same-kind entry has no state of its own: its parent's region syncs it, so Seeded comes from that
+    # region's key. A stopped entry keeps what its own key says; Stopped is the effective flag (own or an ancestor's).
+    $rows = @((Get-SyncFolderItems -Config $Config).Items | ForEach-Object {
+        $f = $_.Folder
         $entry = $null
-        if ($State.Pairs.ContainsKey($_.StateKey)) { $entry = $State.Pairs[$_.StateKey] }
+        if ($State.Pairs.ContainsKey($f.StateKey)) { $entry = $State.Pairs[$f.StateKey] }
         $seeded = $false; $lastExit = $null; $lastRun = $null
         if ($null -ne $entry) {
             if ($entry.ContainsKey('Seeded')) { $seeded = [bool]$entry['Seeded'] }
             if ($entry.ContainsKey('LastExit')) { $lastExit = $entry['LastExit'] }
             if ($entry.ContainsKey('LastRun')) { $lastRun = $entry['LastRun'] }
         }
+        if (-not $f.Stopped -and -not (Test-TreeRegionRoot -TreeEntry $_.Tree)) {
+            $root = Get-TreeRegionRoot -TreeEntry $_.Tree
+            $seeded = $false
+            if ($null -ne $root) {
+                $rootKey = [string]$root.Entry['Name']
+                if ($root.Kind -eq 'private') { $rootKey = 'private:' + $rootKey }
+                if ($State.Pairs.ContainsKey($rootKey) -and $State.Pairs[$rootKey].ContainsKey('Seeded')) { $seeded = [bool]$State.Pairs[$rootKey]['Seeded'] }
+            }
+        }
         [pscustomobject]@{
-            Name     = [string]$_.Name
-            Private  = ($_.Kind -eq 'private')
-            Priority = [int]$_.Priority
+            Name     = [string]$f.Name
+            Private  = ($f.Kind -eq 'private')
+            Priority = [int]$f.Priority
             Seeded   = $seeded
+            Stopped  = [bool]$f.Stopped
             LastExit = $lastExit
             LastRun  = $lastRun
         }

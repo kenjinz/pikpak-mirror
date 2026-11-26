@@ -536,3 +536,30 @@ Describe 'Tree: decoding and raw places' {
         { Get-RawTreePath -Config $cfg -Path 'D:\Parent\Locked' } | Should -Throw 'crypt-names-failed*'
     }
 }
+
+
+Describe 'Tree: region of an entry' {
+    It 'a nested same-kind entry belongs to its parent region; an other-kind one is its own; a stopped one has none' {
+        $cfg = @{ Pairs = @(@{ Name='P'; Local='D:\Parent'; Remote='D/Parent'; Priority=1 }, @{ Name='Q'; Local='D:\Parent\Q'; Remote='D/Parent/Q'; Priority=1 },
+                            @{ Name='S'; Local='D:\Parent\S'; Remote='D/Parent/S'; Priority=1; Stopped=$true })
+                  PrivatePaths = @(@{ Name='L'; Path='D:\Parent\L' }) }
+        $t = @(Get-TreeEntries -Config $cfg); $by = { param($n) @($t | Where-Object { $_.Entry.Name -eq $n })[0] }
+        (Get-TreeRegionRoot -TreeEntry (& $by 'Q')).Entry.Name | Should -Be 'P'
+        (Get-TreeRegionRoot -TreeEntry (& $by 'L')).Entry.Name | Should -Be 'L'
+        (Get-TreeRegionRoot -TreeEntry (& $by 'P')).Entry.Name | Should -Be 'P'
+        Get-TreeRegionRoot -TreeEntry (& $by 'S') | Should -BeNullOrEmpty
+    }
+    It 'goes up through several same-kind levels, and stops at an other-kind parent' {
+        $cfg = @{ Pairs = @(@{ Name='A'; Local='D:\A'; Remote='D/A'; Priority=1 }, @{ Name='B'; Local='D:\A\B'; Remote='D/A/B'; Priority=1 },
+                            @{ Name='C'; Local='D:\A\B\X\C'; Remote='D/A/B/X/C'; Priority=1 }, @{ Name='Deep'; Local='D:\A\B\X\E\Deep'; Remote='D/A/B/X/E/Deep'; Priority=1 })
+                  PrivatePaths = @(@{ Name='E'; Path='D:\A\B\X\E' }) }
+        $t = @(Get-TreeEntries -Config $cfg); $by = { param($n) @($t | Where-Object { $_.Entry.Name -eq $n })[0] }
+        (Get-TreeRegionRoot -TreeEntry (& $by 'C')).Entry.Name | Should -Be 'A'
+        (Get-TreeRegionRoot -TreeEntry (& $by 'Deep')).Entry.Name | Should -Be 'Deep'
+    }
+    It 'an entry under a stopped parent has no region either' {
+        $cfg = @{ Pairs = @(@{ Name='P'; Local='D:\Parent'; Remote='D/Parent'; Priority=1; Stopped=$true }, @{ Name='Q'; Local='D:\Parent\Q'; Remote='D/Parent/Q'; Priority=1 }); PrivatePaths = @() }
+        $t = @(Get-TreeEntries -Config $cfg)
+        Get-TreeRegionRoot -TreeEntry (@($t | Where-Object { $_.Entry.Name -eq 'Q' })[0]) | Should -BeNullOrEmpty
+    }
+}

@@ -70,18 +70,19 @@ function Get-GuiStatus {
     $anyUnseeded = $false
     $missingDrives = @(); if ($Facts.ContainsKey('MissingDrives')) { $missingDrives = @(@($Facts['MissingDrives']) | Where-Object { $_ } | ForEach-Object { ([string]$_).Substring(0, 1).ToUpperInvariant() }) }
     $newRow = {
-        param($Name, $Local, $IsPrivate, $Seeded, $Paused, $Id)
+        param($Name, $Local, $IsPrivate, $Seeded, $Paused, $Id, $Stopped)
         $issue = $null
         $missing = $null
         foreach ($i in $issues) {
-            if ($Paused) { break }
+            if ($Paused -or $Stopped) { break }
             if ($null -ne $i['Pair'] -and [string]$i['Pair'] -eq $Name -and [bool]$i['Private'] -eq [bool]$IsPrivate) {
                 if ([string]$i['Kind'] -eq 'folder-missing') { if ($null -eq $missing) { $missing = $i } }
                 elseif ($null -eq $issue) { $issue = $i }
             }
         }
         $pill = 'Up to date'; $tone = 'ok'; $msg = $null; $kind = $null; $missingKind = $null
-        if ($Paused) { $pill = 'Paused'; $tone = 'wait' }
+        if ($Stopped) { $pill = 'Stopped'; $tone = 'wait' }
+        elseif ($Paused) { $pill = 'Paused'; $tone = 'wait' }
         elseif ($null -ne $issue) { $pill = 'Needs attention'; $tone = 'bad'; $msg = [string]$issue['Message']; $kind = [string]$issue['Kind'] }
         elseif ($null -ne $missing) {
             $pill = 'Folder not found'; $tone = 'warn'; $msg = [string]$missing['Message']; $kind = 'folder-missing'
@@ -93,20 +94,49 @@ function Get-GuiStatus {
         elseif (-not $Seeded) { $pill = 'Part-way'; $tone = 'wait' }
         elseif ($syncRunning) { $pill = 'Syncing'; $tone = 'wait' }
         # IssueKind lets the app word Repair for the problem (delete-safety: Repair brings the files back).
-        [pscustomobject]@{ Name = $Name; Local = $Local; Private = $IsPrivate; Pill = $pill; PillTone = $tone; Issue = $msg; IssueKind = $kind; Paused = [bool]$Paused; Missing = $missingKind; Id = $Id }
+        [pscustomobject]@{ Name = $Name; Local = $Local; Private = $IsPrivate; Pill = $pill; PillTone = $tone; Issue = $msg; IssueKind = $kind; Paused = [bool]$Paused; Missing = $missingKind; Id = $Id; Stopped = [bool]$Stopped }
     }
     $localByKey = @{}; $pausedByKey = @{}; $idByKey = @{}
     foreach ($f in @(Get-SyncFolders -Config $Config)) {
         $k = ([string][bool]($f.Kind -eq 'private')) + '|' + $f.Name
         $localByKey[$k] = [string]$f.Local; $pausedByKey[$k] = [bool]$f.Paused; $idByKey[$k] = $f.Id
     }
+    # The tree facts of each row (same key): StoppedBy (the Local of the top-most strictly enclosing entry whose own
+    # Stopped is $true), TopLevel (nothing encloses it) and StoppedInside (entries strictly under it whose own
+    # Stopped is $true).
+    $treeByKey = @{}; $insideByKey = @{}
+    $treeEntries = @(Get-TreeEntries -Config $Config)
+    $rawLocal = { param($t) if ($t.Kind -eq 'private') { [string]$t.Entry['Path'] } else { [string]$t.Entry['Local'] } }
+    foreach ($t in $treeEntries) {
+        $k = ([string][bool]($t.Kind -eq 'private')) + '|' + [string]$t.Entry['Name']
+        $treeByKey[$k] = $t
+        if ($null -eq $insideByKey[$k]) { $insideByKey[$k] = 0 }
+    }
+    foreach ($t in $treeEntries) {
+        if (-not $t.Entry['Stopped']) { continue }
+        for ($a = $t.Parent; $null -ne $a; $a = $a.Parent) {
+            $ak = ([string][bool]($a.Kind -eq 'private')) + '|' + [string]$a.Entry['Name']
+            $insideByKey[$ak] = [int]$insideByKey[$ak] + 1
+        }
+    }
     $rows = @(@($mstat.Pairs | Where-Object { -not $_.Private }) + @($mstat.Pairs | Where-Object { $_.Private }))
     foreach ($row in $rows) {
         $isPrivate = [bool]$row.Private
         $rk = ([string]$isPrivate) + '|' + $row.Name
         $isPaused = [bool]$pausedByKey[$rk]
-        if (-not $row.Seeded -and -not $isPaused) { $anyUnseeded = $true }
-        $r = & $newRow $row.Name $localByKey[$rk] $isPrivate $row.Seeded $isPaused $idByKey[$rk]
+        $isStopped = [bool]$row.Stopped
+        if (-not $row.Seeded -and -not $isPaused -and -not $isStopped) { $anyUnseeded = $true }
+        $r = & $newRow $row.Name $localByKey[$rk] $isPrivate $row.Seeded $isPaused $idByKey[$rk] $isStopped
+        $tt = $treeByKey[$rk]
+        $stoppedBy = $null; $topLevel = $true; $stoppedInside = 0
+        if ($null -ne $tt) {
+            $topLevel = ($null -eq $tt.Parent)
+            for ($a = $tt.Parent; $null -ne $a; $a = $a.Parent) { if ($a.Entry['Stopped']) { $stoppedBy = (& $rawLocal $a) } }
+            $stoppedInside = [int]$insideByKey[$rk]
+        }
+        $r | Add-Member -NotePropertyName StoppedBy -NotePropertyValue $stoppedBy
+        $r | Add-Member -NotePropertyName TopLevel -NotePropertyValue $topLevel
+        $r | Add-Member -NotePropertyName StoppedInside -NotePropertyValue $stoppedInside
         # InsidePair: an encrypted folder that sits inside a synced folder (that folder's filter excludes it).
         $inside = $false
         if ($isPrivate -and $r.Local) {
@@ -122,13 +152,13 @@ function Get-GuiStatus {
         $folders.Add($r)
     }
 
-    # Issues of paused folders do not count in the headline. When every issue belonged to a paused folder,
+    # Issues of paused or stopped folders do not count in the headline. When every issue belonged to such a folder,
     # the run counts as it would have with none (a failed run caused only by them is not a failure now).
     if ($issues.Count -gt 0) {
         $isPausedIssue = {
             param($i)
             if ($null -eq $i['Pair'] -or [string]::IsNullOrEmpty([string]$i['Pair'])) { return $false }
-            foreach ($f in $folders) { if ($f.Paused -and $f.Name -eq [string]$i['Pair'] -and [bool]$f.Private -eq [bool]$i['Private']) { return $true } }
+            foreach ($f in $folders) { if (($f.Paused -or $f.Stopped) -and $f.Name -eq [string]$i['Pair'] -and [bool]$f.Private -eq [bool]$i['Private']) { return $true } }
             $false
         }
         $kept = @($issues | Where-Object { -not (& $isPausedIssue $_) })
@@ -176,6 +206,9 @@ function Get-GuiStatus {
     }
     if ($syncRunning) {
         return (& $set 'running' 'ok' ('Syncing now' + $ellipsis) 'You can keep using your PC.')
+    }
+    if (@($folders | Where-Object { $_.Stopped }).Count -gt 0 -and @($folders | Where-Object { -not $_.Stopped -and -not $_.Paused }).Count -eq 0) {
+        return (& $set 'all-stopped' 'warn' 'No folder is syncing' 'Nothing is synced until you start or resume a folder.')
     }
     if ($folders.Count -gt 0 -and @($folders | Where-Object { -not $_.Paused }).Count -eq 0) {
         return (& $set 'all-paused' 'warn' 'All folders are paused' 'Nothing is synced until you resume a folder.')
@@ -240,7 +273,7 @@ function Get-GuiStatus {
     foreach ($i in $issues) {
         if ([string]$i['Kind'] -ne 'folder-missing') { continue }
         $pausedHere = $false
-        foreach ($f in $folders) { if ($f.Name -eq [string]$i['Pair'] -and [bool]$f.Private -eq [bool]$i['Private'] -and $f.Paused) { $pausedHere = $true; break } }
+        foreach ($f in $folders) { if ($f.Name -eq [string]$i['Pair'] -and [bool]$f.Private -eq [bool]$i['Private'] -and ($f.Paused -or $f.Stopped)) { $pausedHere = $true; break } }
         if ($pausedHere) { continue }
         $miss = $i; break
     }

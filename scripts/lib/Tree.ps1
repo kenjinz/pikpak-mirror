@@ -409,6 +409,18 @@ function Test-TreeRegionRoot {
     (-not $TreeEntry.Stopped) -and ($null -eq $TreeEntry.Parent -or $TreeEntry.Parent.Kind -ne $TreeEntry.Kind)
 }
 
+function Get-TreeRegionRoot {
+    # The tree entry whose region syncs -TreeEntry: itself when it is a region root, else the nearest enclosing entry
+    # that is one (a same-kind nested entry is synced by its parent's region). $null when -TreeEntry is (effectively)
+    # Stopped: nothing syncs it.
+    param([Parameter(Mandatory)][hashtable]$TreeEntry)
+    if ($TreeEntry.Stopped) { return $null }
+    for ($n = $TreeEntry; $null -ne $n; $n = $n.Parent) {
+        if (Test-TreeRegionRoot -TreeEntry $n) { return $n }
+    }
+    $null
+}
+
 function Get-SyncRegions {
     # The Get-SyncFolders items (same order) that are region roots (Test-TreeRegionRoot). Each gets Excludes: one
     # @{ PcRel; EncLeaf; Encrypted } per entry strictly inside it that is a region root of the other kind or is

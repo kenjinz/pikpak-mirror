@@ -3762,6 +3762,16 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             $state.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $script:S.Path))
         }
 
+        It 'a restored entry keeps Stopped = $true and drops a Stopped that is not a bool' {
+            $e = @(@{ Path = $script:Vault; Name = 'Vault'; Id = $script:GidV; Stopped = $true },
+                   @{ Path = (Join-Path $script:S.Root 'Taxes'); Name = 'Taxes'; Id = $script:GidT; Stopped = 'yes'; Paused = 'no' })
+            $got = Get-GuiRestoreEntries -Ctx @{ Args = @{ entries = $e } }
+            $got.Count | Should -Be 2
+            $got[0].Stopped | Should -BeTrue
+            $got[1].ContainsKey('Stopped') | Should -BeFalse
+            $got[1].ContainsKey('Paused') | Should -BeFalse
+        }
+
         It 'private.restore adds the synced folders inside a restored folder, moved with it, and not twice' {
             $elsewhere = Join-Path $script:S.Root 'Moved\Vault'
             $hp = @{ Name = 'Inner'; Local = (Join-Path $script:Vault 'Inner'); Remote = 'D/Docs/Vault/Inner'; Priority = 2; Id = '33333333-aaaa-4bbb-8ccc-000000000009' }

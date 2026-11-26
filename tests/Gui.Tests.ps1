@@ -568,3 +568,110 @@ Describe 'ConvertTo-HoldingItems input hardening' {
         $r.Count | Should -Be 1; $r[0].Name | Should -Be 'a.txt'; $r[0].Size | Should -Be 7
     }
 }
+
+Describe 'Get-GuiStatus: stopped folders' {
+    BeforeEach {
+        $script:cfg = New-GuiConfig -Root (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
+        $script:facts = New-GuiFacts
+        $script:inner = Join-Path $script:cfg.Pairs[0].Local 'Inner'
+        New-Item -ItemType Directory -Path $script:inner -Force | Out-Null
+        $script:cfg.Pairs = @($script:cfg.Pairs) + @(@{ Name = 'Inner'; Local = $script:inner; Remote = 'D/Alpha/Inner'; Priority = 1 })
+        $script:row = { param($r, $n) @($r.Folders | Where-Object { $_.Name -eq $n })[0] }
+    }
+
+    It 'a stopped row shows Stopped (wait), no issue, and the fields StoppedBy / TopLevel / StoppedInside' {
+        $script:cfg.Pairs[0].Stopped = $true; $script:cfg.Pairs[2].Stopped = $true
+        $info = @{ Result = 'failed'; Issues = @(@{ Pair = 'Inner'; Kind = 'needs-repair'; Message = 'Inner needs repair'; Log = $null }) }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts
+        $a = & $row $r 'Alpha'; $i = & $row $r 'Inner'; $b = & $row $r 'Beta'
+        $a.Pill | Should -Be 'Stopped'; $a.PillTone | Should -Be 'wait'; $a.Stopped | Should -BeTrue
+        $a.TopLevel | Should -BeTrue; $a.StoppedBy | Should -BeNullOrEmpty; $a.StoppedInside | Should -Be 1
+        $i.Pill | Should -Be 'Stopped'; $i.PillTone | Should -Be 'wait'; $i.Stopped | Should -BeTrue
+        $i.TopLevel | Should -BeFalse; $i.StoppedBy | Should -Be ([string]$a.Local); $i.StoppedInside | Should -Be 0
+        $i.Issue | Should -BeNullOrEmpty; $i.IssueKind | Should -BeNullOrEmpty
+        $b.Pill | Should -Be 'Up to date'; $b.Stopped | Should -BeFalse; $b.TopLevel | Should -BeTrue
+        $b.StoppedBy | Should -BeNullOrEmpty; $b.StoppedInside | Should -Be 0
+    }
+    It 'an entry under a stopped parent is Stopped (effective) even without its own flag' {
+        $script:cfg.Pairs[0].Stopped = $true
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $i = & $row $r 'Inner'
+        $i.Stopped | Should -BeTrue; $i.Pill | Should -Be 'Stopped'; $i.StoppedBy | Should -Be ([string](& $row $r 'Alpha').Local)
+        (& $row $r 'Alpha').StoppedInside | Should -Be 0
+    }
+    It 'StoppedBy is the top-most stopped ancestor when several enclose the row' {
+        $deep = Join-Path $script:inner 'Deep'
+        New-Item -ItemType Directory -Path $deep -Force | Out-Null
+        $script:cfg.Pairs = @($script:cfg.Pairs) + @(@{ Name = 'Deep'; Local = $deep; Remote = 'D/Alpha/Inner/Deep'; Priority = 1 })
+        $script:cfg.Pairs[0].Stopped = $true; $script:cfg.Pairs[2].Stopped = $true
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        (& $row $r 'Deep').StoppedBy | Should -Be ([string](& $row $r 'Alpha').Local)
+        (& $row $r 'Alpha').StoppedInside | Should -Be 1
+    }
+    It 'a stopped encrypted folder shows Stopped too' {
+        $p = Join-Path $TestDrive 'StopEnc'; New-Item -ItemType Directory -Path $p -Force | Out-Null
+        $cfg.PrivatePaths = @(@{ Path = $p; Name = 'Enc'; Stopped = $true })
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $e = & $row $r 'Enc'
+        $e.Private | Should -BeTrue; $e.Pill | Should -Be 'Stopped'; $e.TopLevel | Should -BeTrue
+    }
+    It 'a paused and stopped row shows Stopped and keeps Paused' {
+        $script:cfg.Pairs[1].Stopped = $true; $script:cfg.Pairs[1].Paused = $true
+        $b = & $row (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts) 'Beta'
+        $b.Pill | Should -Be 'Stopped'; $b.Paused | Should -BeTrue
+    }
+    It 'a stopped row does not show Syncing, Part-way or missing' {
+        $script:cfg.Pairs[1].Stopped = $true
+        $st = New-GuiState (Get-Ago 1) 'ok' $false
+        $st.LastRunInfo = @{ Result = 'ok'; Issues = @(@{ Pair = 'Beta'; Kind = 'folder-missing'; Message = 'Beta is gone'; Log = $null }) }
+        $b = & $row (Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts) 'Beta'
+        $b.Pill | Should -Be 'Stopped'; $b.Missing | Should -BeNullOrEmpty
+        $facts.SyncRunning = $true
+        (& $row (Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts) 'Beta').Pill | Should -Be 'Stopped'
+    }
+    It 'issues of stopped rows do not make the headline' {
+        $script:cfg.Pairs[1].Stopped = $true
+        $info = @{ Result = 'failed'; Issues = @(@{ Pair = 'Beta'; Kind = 'needs-repair'; Message = 'Beta needs repair'; Log = $null }) }
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts).Situation | Should -Be 'ok'
+        $script:cfg.Pairs[1].Stopped = $false; $script:cfg.Pairs[0].Stopped = $true
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts).Situation | Should -Be 'attention'
+    }
+    It 'a missing stopped folder does not give the missing situation' {
+        $script:cfg.Pairs[1].Stopped = $true
+        $info = @{ Result = 'ok'; Issues = @(@{ Pair = 'Beta'; Kind = 'folder-missing'; Message = 'Beta is gone'; Log = $null }) }
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts).Situation | Should -Be 'ok'
+    }
+    It 'a stopped unseeded folder does not give the first-sync situation' {
+        $script:cfg.Pairs[0].Stopped = $true
+        $st = New-GuiState (Get-Ago 1) 'ok' $true
+        $st.Pairs['Alpha'] = @{ Seeded = $false }
+        (Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts).Situation | Should -Be 'ok'
+    }
+    It 'all-stopped when no row is active and one is stopped' {
+        foreach ($p in $script:cfg.Pairs) { $p.Stopped = $true }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $r.Situation | Should -Be 'all-stopped'; $r.Tone | Should -Be 'warn'
+        $r.Title | Should -Be 'No folder is syncing'
+        $r.Detail | Should -Be 'Nothing is synced until you start or resume a folder.'
+        $facts.SyncRunning = $true
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).Situation | Should -Be 'running'
+    }
+    It 'all-stopped also when the rest are paused' {
+        $script:cfg.Pairs[0].Stopped = $true; $script:cfg.Pairs[1].Paused = $true
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).Situation | Should -Be 'all-stopped'
+    }
+    It 'one active folder left is not all-stopped' {
+        $script:cfg.Pairs[0].Stopped = $true
+        (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).Situation | Should -Be 'ok'
+    }
+    It 'all-paused stays when every row is paused and none is stopped' {
+        foreach ($p in $script:cfg.Pairs) { $p.Paused = $true }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $r.Situation | Should -Be 'all-paused'; $r.Title | Should -Be 'All folders are paused'
+    }
+    It 'an active nested row shows Up to date when its parent region is seeded' {
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        (& $row $r 'Inner').Pill | Should -Be 'Up to date'
+        $r.Situation | Should -Be 'ok'
+    }
+}

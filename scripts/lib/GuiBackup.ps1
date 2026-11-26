@@ -390,7 +390,7 @@ function ConvertTo-GuiRestoredEncryptedPairs {
 
 function Get-GuiRestoreEntries {
     # args.entries of private.restore, checked: one hashtable per encrypted folder (Path in canonical spelling, Name,
-    # Id when given and valid, Paused and any other plain per-folder field the backup carried). Anything that is not a
+    # Id when given and valid, Paused / Stopped (dropped unless a bool) and any other plain per-folder field the backup carried). Anything that is not a
     # plain value is dropped. No entries is fine: private.restore then only looks at the paused synced folders.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $rows = @(@(Get-GuiArg $Ctx 'entries' @()) | Where-Object { $null -ne $_ })
@@ -417,6 +417,7 @@ function Get-GuiRestoreEntries {
             elseif (-not (Test-FolderId ([string]$e['Id']))) { throw (New-GuiException 'bad-request' ("The ID of '{0}' is not valid." -f $name)) }
         }
         if ($e.ContainsKey('Paused') -and $e['Paused'] -isnot [bool]) { $e.Remove('Paused') }
+        if ($e.ContainsKey('Stopped') -and $e['Stopped'] -isnot [bool]) { $e.Remove('Stopped') }
         $out.Add($e)
     }
     , $out.ToArray()

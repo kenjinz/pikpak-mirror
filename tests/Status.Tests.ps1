@@ -254,3 +254,75 @@ Describe 'Confirm-PrivatePaths.ps1' {
         $text | Should -Not -Match "'\{0\}:\{1\}/\{2\}/\{3\}'"
     }
 }
+
+Describe 'Get-MirrorStatus: nested and stopped folders' {
+    BeforeEach {
+        $script:root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:root -Force | Out-Null
+        $script:top = Join-Path $script:root 'Top'
+        $script:cfg = @{
+            StateDir = (Join-Path $script:root 'state'); MonthlyBudgetGB = 250; DailyBudgetGB = 8; Layout = 'tree'
+            PrivatePaths = @()
+            Pairs = @(
+                @{ Name = 'Top'; Local = $script:top; Remote = 'D/Top'; Priority = 1 }
+                @{ Name = 'Kept'; Local = (Join-Path $script:top 'Kept'); Remote = 'D/Top/Kept'; Priority = 1 }
+                @{ Name = 'Off'; Local = (Join-Path $script:top 'Off'); Remote = 'D/Top/Off'; Priority = 1; Stopped = $true }
+            )
+        }
+        $script:row = { param($s, $n, $p) @($s.Pairs | Where-Object { $_.Name -eq $n -and [bool]$_.Private -eq [bool]$p })[0] }
+    }
+
+    It 'a nested same-kind row is seeded when its parent region is; Stopped is effective' {
+        $state = New-MirrorState
+        $state.Pairs['Top'] = @{ Seeded = $true }
+        $s = Get-MirrorStatus -Config $script:cfg -State $state -Now $script:Now
+        @($s.Pairs).Count | Should -Be 3
+        (& $script:row $s 'Top' $false).Seeded | Should -BeTrue
+        (& $script:row $s 'Kept' $false).Seeded | Should -BeTrue
+        (& $script:row $s 'Kept' $false).Stopped | Should -BeFalse
+        (& $script:row $s 'Top' $false).Stopped | Should -BeFalse
+        (& $script:row $s 'Off' $false).Stopped | Should -BeTrue
+        (& $script:row $s 'Off' $false).Seeded | Should -BeFalse
+    }
+    It 'a nested row is not seeded while its parent region is not' {
+        $state = New-MirrorState
+        $state.Pairs['Kept'] = @{ Seeded = $true }   # its own key means nothing: the parent syncs it
+        $s = Get-MirrorStatus -Config $script:cfg -State $state -Now $script:Now
+        (& $script:row $s 'Top' $false).Seeded | Should -BeFalse
+        (& $script:row $s 'Kept' $false).Seeded | Should -BeFalse
+    }
+    It 'an entry under a stopped parent is stopped, and a stopped row keeps what its own key says' {
+        $script:cfg.Pairs[0].Stopped = $true
+        $state = New-MirrorState
+        $state.Pairs['Top'] = @{ Seeded = $true; LastExit = 0 }
+        $s = Get-MirrorStatus -Config $script:cfg -State $state -Now $script:Now
+        foreach ($n in 'Top', 'Kept', 'Off') { (& $script:row $s $n $false).Stopped | Should -BeTrue }
+        (& $script:row $s 'Top' $false).Seeded | Should -BeTrue
+        (& $script:row $s 'Kept' $false).Seeded | Should -BeFalse
+    }
+    It 'an encrypted folder inside an encrypted folder takes the outer one''s state key' {
+        $outer = Join-Path $script:root 'Vault'
+        $cfg = @{
+            StateDir = (Join-Path $script:root 'state'); MonthlyBudgetGB = 250; DailyBudgetGB = 8; Layout = 'tree'
+            Pairs = @()
+            PrivatePaths = @(@{ Name = 'Vault'; Path = $outer }, @{ Name = 'Inner'; Path = (Join-Path $outer 'Inner') })
+        }
+        $state = New-MirrorState
+        $state.Pairs['private:Vault'] = @{ Seeded = $true }
+        $s = Get-MirrorStatus -Config $cfg -State $state -Now $script:Now
+        (& $script:row $s 'Inner' $true).Seeded | Should -BeTrue
+    }
+    It 'a pair inside an encrypted folder keeps its own state key' {
+        $outer = Join-Path $script:root 'Vault'
+        $cfg = @{
+            StateDir = (Join-Path $script:root 'state'); MonthlyBudgetGB = 250; DailyBudgetGB = 8; Layout = 'tree'
+            Pairs = @(@{ Name = 'Plain'; Local = (Join-Path $outer 'Plain'); Remote = 'D/Vault/Plain'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'Vault'; Path = $outer })
+        }
+        $state = New-MirrorState
+        $state.Pairs['private:Vault'] = @{ Seeded = $true }
+        (& $script:row (Get-MirrorStatus -Config $cfg -State $state -Now $script:Now) 'Plain' $false).Seeded | Should -BeFalse
+        $state.Pairs['Plain'] = @{ Seeded = $true }
+        (& $script:row (Get-MirrorStatus -Config $cfg -State $state -Now $script:Now) 'Plain' $false).Seeded | Should -BeTrue
+    }
+}
