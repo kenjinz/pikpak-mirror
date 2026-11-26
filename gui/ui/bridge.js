@@ -19,7 +19,7 @@ let previewAll = false;
 // brought up to date in the background (backup.push uploads only when the list changed).
 const PUSH_AFTER = new Set([
   'config.save', 'folders.add', 'folders.convert', 'folders.pause', 'folders.resume', 'folders.stop',
-  'folders.locate', 'folders.adopt', 'folders.newId', 'folders.ensureIds', 'folders.start', 'folders.forget', 'private.add',
+  'folders.locate', 'folders.adopt', 'folders.newId', 'folders.ensureIds', 'folders.start', 'folders.forget',
   'private.restore', 'private.reconnect', 'schedule.set', 'migration.run'
 ]);
 

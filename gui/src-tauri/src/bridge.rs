@@ -125,7 +125,6 @@ pub fn is_write_action(action: &str) -> bool {
         "config.save"
             | "folders.add"
             | "folders.convert"
-            | "private.add"
             | "schedule.set"
             | "setup.signin"
             | "setup.finish"
@@ -497,7 +496,6 @@ mod tests {
             "config.save",
             "folders.add",
             "folders.convert",
-            "private.add",
             "schedule.set",
             "setup.signin",
             "setup.finish",
@@ -547,6 +545,10 @@ mod tests {
             "setup.layoutCheck",
             "backup.push",
             "migration.preview",
+            // retired actions
+            "private.add",
+            "folders.remove",
+            "private.remove",
         ] {
             assert!(!is_write_action(a), "{a} is not a write action");
         }

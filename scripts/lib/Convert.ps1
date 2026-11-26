@@ -92,7 +92,7 @@ function Get-ConversionPathKey {
 }
 
 function New-ConversionPrivateName {
-    # The Name a new encrypted folder at $Path gets, as the app's "Add encrypted folder" (private.add) names it:
+    # The Name a new encrypted folder at $Path gets, as the app's "Add encrypted folder" (folders.add) names it:
     # the folder's leaf (the drive letter for a drive root), made unique against '_holding' and the existing
     # encrypted folders' names with ' (2)', ' (3)'...
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path)

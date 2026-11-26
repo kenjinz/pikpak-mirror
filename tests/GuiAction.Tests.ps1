@@ -396,19 +396,19 @@ Describe 'Invoke-GuiRequest' {
             $r.data.plainCopy.verified | Should -BeTrue
             $r.data.plainCopy.found | Should -BeFalse
         }
-        It 'M3: private.add refuses a folder that is a synced folder and changes nothing' {
+        It 'M3: the encrypted add refuses a folder that is a synced folder and changes nothing' {
             $s = New-TestSetup
             $before = [IO.File]::ReadAllText($s.Path)
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Docs }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Docs; encrypted = $true }) $s.Path
             $r.ok | Should -BeFalse
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -BeExactly ('{0} is synced now. Use Make encrypted on its row on Home, so it is synced one last time first.' -f $s.Docs)
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             (Get-MirrorConfig -Path $s.Path).PrivatePaths.Count | Should -Be 0
         }
-        It 'private.add of a new folder saves it and the confirmation' {
+        It 'the encrypted add of a new folder saves it and the confirmation' {
             $s = New-TestSetup
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path
             $r.ok | Should -BeTrue
             $r.data.saved | Should -BeTrue
             $cfg = Get-MirrorConfig -Path $s.Path
@@ -417,37 +417,37 @@ Describe 'Invoke-GuiRequest' {
             $cfg.PrivatePaths[0].Path | Should -Be $s.Other
             (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
         }
-        It 'private.add refuses while a sync is running and changes nothing' {
+        It 'the encrypted add refuses while a sync is running and changes nothing' {
             $s = New-TestSetup
             Mock Test-SyncRunning { $true }
             $before = [IO.File]::ReadAllText($s.Path)
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path
             $r.error.code | Should -Be 'locked'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'private.add refuses with a plain message when this PC has no private remote, and changes nothing' {
+        It 'the encrypted add refuses with a plain message when this PC has no private remote, and changes nothing' {
             $s = New-TestSetup
             Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
             $before = [IO.File]::ReadAllText($s.Path)
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path
             $r.ok | Should -BeFalse
             $r.error.code | Should -Be 'refused'
             $r.error.message | Should -BeExactly "Encrypted folders need a recovery key, and this PC doesn't have one yet. Set it up with the setup steps in docs\README.md."
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -BeNullOrEmpty
         }
-        It 'private.add: when rclone listremotes fails, an error and nothing changes' {
+        It 'the encrypted add: when rclone listremotes fails, an error and nothing changes' {
             $s = New-TestSetup
             Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 1 -Errors @('config file locked') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
             $before = [IO.File]::ReadAllText($s.Path)
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path
             $r.ok | Should -BeFalse
             $r.error.message | Should -BeExactly "Couldn't read this PC's rclone settings. Try again."
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'private.add refuses a folder that holds a synced folder' {
+        It 'the encrypted add refuses a folder that holds the holding folder' {
             $s = New-TestSetup
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Root }) $s.Path
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Root; encrypted = $true }) $s.Path
             $r.error.code | Should -Be 'refused'
         }
     }
@@ -658,11 +658,11 @@ Describe 'Invoke-GuiRequest' {
             $r.data.canDeleteOldCopy | Should -BeFalse
             $r.data.purgeRefusal | Should -Match 'refusing to'
         }
-        It 'private.add names a new folder with the conversion naming rule (and (2) for a taken name)' {
+        It 'the encrypted add names a new folder with the conversion naming rule (and (2) for a taken name)' {
             $s = New-TestSetup
             $a = Join-Path $s.Root 'x\Pics'; New-Item -ItemType Directory -Path $a -Force | Out-Null
-            $null = Invoke-Req (New-Req 'private.add' @{ path = $s.Pics }) $s.Path
-            $null = Invoke-Req (New-Req 'private.add' @{ path = $a }) $s.Path
+            $null = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; encrypted = $true }) $s.Path
+            $null = Invoke-Req (New-Req 'folders.add' @{ path = $a; encrypted = $true }) $s.Path
             (@((Get-MirrorConfig -Path $s.Path).PrivatePaths) | ForEach-Object { $_.Name }) -join ',' | Should -Be 'Pics,Pics (2)'
         }
     }
@@ -1988,6 +1988,37 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.data.insideProblem.synced | Should -BeExactly $want
             $r.data.insideProblem.encrypted | Should -BeExactly $want
         }
+        It 'an incomplete scan warns in folders.add, the folder is still saved, and identify says insideComplete false' {
+            $s = New-TestSetup -Tree
+            Mock Find-SetUpFolders { @{ Items = @(); Complete = $false } }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.warning | Should -BeExactly 'Not every folder inside this folder could be checked for folders that were set up before.'
+            @(@((Get-RawMirrorConfig -Path $s.Path).Pairs) | Where-Object { $_.Local -eq $s.Pics }).Count | Should -Be 1
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.warning | Should -BeExactly 'Not every folder inside this folder could be checked for folders that were set up before.'
+            @(@((Get-RawMirrorConfig -Path $s.Path).PrivatePaths) | Where-Object { $_.Path -eq $s.Other }).Count | Should -Be 1
+            $r = Invoke-Req (New-Req 'folders.identify' @{ path = (Join-Path $s.Docs 'Sub'); encrypted = $false }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.insideComplete | Should -BeFalse
+            Should -Invoke Find-SetUpFolders -Times 3 -Exactly
+        }
+        It 'folders.identify leaves out of longPaths a folder whose entry cannot be made, and still answers' {
+            $s = New-TestSetup -Tree
+            $parent = Join-Path $s.Root ('Parent' + ('L' * 125)); $lock = Join-Path $parent 'Lock'; $lock2 = Join-Path $parent 'Lock2'
+            New-Item -ItemType Directory -Path $lock, $lock2 -Force | Out-Null
+            Write-DirectoryId -Path $lock -Id (New-FolderId) -Kind 'private' -Set $true | Out-Null
+            Write-DirectoryId -Path $lock2 -Id (New-FolderId) -Kind 'private' -Set $true | Out-Null
+            $script:badRecord = $lock; $script:badChosen = $parent
+            Mock Add-GuiRecordEntries { throw 'no entry' } -ParameterFilter { @($Records)[0].Path -eq $script:badRecord }
+            Mock New-ConversionPrivateName { throw 'no name' } -ParameterFilter { $Path -eq $script:badChosen }
+            $r = Invoke-Req (New-Req 'folders.identify' @{ path = $parent; encrypted = $false }) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.longPaths.synced | ForEach-Object { $_.path }) | Should -Be @($parent, $lock2)
+            @($r.data.longPaths.encrypted).Count | Should -Be 0
+            @($r.data.insideByKind.synced | ForEach-Object { $_.path }) | Should -Be @($lock, $lock2)
+        }
         It 'folders.identify: a plain place without .pikpak-sync.json on the tree is case new, not reconnect' {
             $s = New-TestSetup -Tree
             Mock Invoke-GuiRclone { New-RcloneResult -Output @('a.txt') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
@@ -2318,14 +2349,14 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             Read-FolderMarker -Path $s.Pics | Should -BeNullOrEmpty
         }
-        It 'private.add gives the new encrypted folder an Id: an unused marker id, else a new one' {
+        It 'the encrypted add gives the new encrypted folder an Id: an unused marker id, else a new one' {
             $s = New-TestSetup
             Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:', 'private:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
             $id = New-FolderId
             Write-TestMarker -Path $s.Pics -Id $id -Kind 'private' -Name 'Pics' -RemotePath 'private:Pics'
-            (Invoke-Req (New-Req 'private.add' @{ path = $s.Pics }) $s.Path).ok | Should -BeTrue
+            (Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; encrypted = $true }) $s.Path).ok | Should -BeTrue
             [string](Get-TestPriv $s 'Pics').Id | Should -Be $id
-            (Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path).ok | Should -BeTrue
+            (Invoke-Req (New-Req 'folders.add' @{ path = $s.Other; encrypted = $true }) $s.Path).ok | Should -BeTrue
             $o = [string](Get-TestPriv $s 'Other').Id
             (Test-FolderId $o) | Should -BeTrue
             $o | Should -Not -Be $id
@@ -3280,19 +3311,7 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
         }
     }
 
-    Context 'I2: private.add and the Settings add' {
-        It 'private.add does not take the id of a synced ID file: a new id and the ID file rewritten encrypted' {
-            $s = New-TestSetup
-            $x = New-FolderId
-            Write-TestMarker -Path $s.Pics -Id $x -Name 'Pics'
-            $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Pics }) $s.Path
-            $r.ok | Should -BeTrue
-            $e = Get-TestPriv $s 'Pics'
-            [string]$e.Id | Should -Not -Be $x
-            $m = Read-FolderMarker -Path $s.Pics
-            $m.Id | Should -Be ([string]$e.Id)
-            $m.FileKind | Should -Be 'private'
-        }
+    Context 'I2: the Settings add' {
         It 'folders.add encrypted with reviewed adds a folder inside a synced folder (Settings showed the plain copy)' {
             $s = New-TestSetup
             $sub = Join-Path $s.Docs 'Sub'
@@ -5512,11 +5531,13 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         $e.ContainsKey('Paused') | Should -BeFalse
         $e.Stopped | Should -BeTrue
     }
-    It 'folders.remove and private.remove are unknown actions now (bad-request)' {
+    It 'folders.remove, private.remove and private.add are unknown actions now (bad-request)' {
         $s = New-TestSetup -Private
         $before = [IO.File]::ReadAllText($s.Path)
         (Invoke-Req (New-Req 'folders.remove' @{ name = 'Docs' }) $s.Path).error.code | Should -Be 'bad-request'
         (Invoke-Req (New-Req 'private.remove' @{ path = $s.Photos }) $s.Path).error.code | Should -Be 'bad-request'
+        # private.add is retired too: it skipped the scan for set-up subfolders; folders.add with encrypted adds
+        (Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path).error.code | Should -Be 'bad-request'
         [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
 }

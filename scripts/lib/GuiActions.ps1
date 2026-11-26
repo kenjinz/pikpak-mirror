@@ -410,7 +410,6 @@ function Invoke-GuiRequest {
             'folders.adopt' { $fn = 'Invoke-GuiActionFoldersAdopt' }
             'folders.newId' { $fn = 'Invoke-GuiActionFoldersNewId' }
             'private.review' { $fn = 'Invoke-GuiActionPrivateReview' }
-            'private.add' { $fn = 'Invoke-GuiActionPrivateAdd' }
             'private.remoteList' { $fn = 'Invoke-GuiActionPrivateRemoteList' }
             'private.pikpakNames' { $fn = 'Invoke-GuiActionPrivatePikpakNames' }
             'private.download' { $fn = 'Invoke-GuiActionPrivateDownload' }
@@ -594,8 +593,8 @@ function Get-GuiAddRefusal {
     # Plain-words reason why $Path cannot be added as -Kind ('pair' synced, 'private' encrypted), or $null when it
     # can (first match wins): a drive root; the same as, inside or around LocalHolding, StateDir or -RepoRoot (the
     # app's own folder); the same path as a stopped configured folder, a synced one or an encrypted one
-    # (-SamePrivateOk: an encrypted folder added as encrypted again is no refusal, private.add then only confirms
-    # it again); inside a stopped folder. Every other nesting is allowed. Messages name PC paths: for the app only,
+    # (-SamePrivateOk: an encrypted folder added as encrypted again is no refusal, Invoke-GuiActionPrivateAdd and
+    # private.restore then only confirm it again); inside a stopped folder. Every other nesting is allowed. Messages name PC paths: for the app only,
     # never for a log.
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [string]$RepoRoot, [switch]$SamePrivateOk)
@@ -676,7 +675,7 @@ function Get-GuiAddRecords {
 function Add-GuiRecordEntries {
     # Appends a raw config entry to -Raw for each of -Records (Get-AddTreePlan Record items), named uniquely against
     # what -Raw holds (the folder being added and the records before it): a synced folder as New-MirrorPair makes
-    # it, an encrypted one named as private.add names it; each with the ID from its ID file (a new one when it has
+    # it, an encrypted one named as an encrypted add names it; each with the ID from its ID file (a new one when it has
     # none) and Stopped when it lies inside a stopped folder. Emits the entries unrolled.
     param([Parameter(Mandatory)][hashtable]$Raw, [object[]]$Records)
     foreach ($r in @($Records | Where-Object { $_ })) {
@@ -709,21 +708,30 @@ function Get-GuiRecordPreview {
 function Get-GuiLongPaths {
     # The folders among $Path (added as -Kind) and -Records whose longest bisync listing file name would pass
     # $script:ListingNameLimit: @{ path; length } each, emitted unrolled. Worked out on the config plus those
-    # entries; a folder whose place cannot be had is left out.
+    # entries; a folder whose entry or place cannot be had is left out (never fails the caller).
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [object[]]$Records)
     $probe = @{} + $Config
     $probe['Pairs'] = @(@($Config['Pairs']) | Where-Object { $_ })
     $probe['PrivatePaths'] = @(@($Config['PrivatePaths']) | Where-Object { $_ })
-    if ($Kind -eq 'pair') {
-        $chosen = New-MirrorPair -Path $Path -Config $probe
-        $probe['Pairs'] = @($probe['Pairs']) + @($chosen)
+    # The entries first (each into $probe, so later names stay unique), then their places on the whole probe.
+    $all = New-Object System.Collections.Generic.List[hashtable]
+    try {
+        if ($Kind -eq 'pair') {
+            $chosen = New-MirrorPair -Path $Path -Config $probe
+            $probe['Pairs'] = @($probe['Pairs']) + @($chosen)
+        }
+        else {
+            $chosen = @{ Path = (ConvertTo-MirrorPath $Path); Name = (New-ConversionPrivateName -Config $probe -Path $Path) }
+            $probe['PrivatePaths'] = @($probe['PrivatePaths']) + @($chosen)
+        }
+        $all.Add($chosen)
     }
-    else {
-        $chosen = @{ Path = (ConvertTo-MirrorPath $Path); Name = (New-ConversionPrivateName -Config $probe -Path $Path) }
-        $probe['PrivatePaths'] = @($probe['PrivatePaths']) + @($chosen)
+    catch { }
+    foreach ($r in @($Records | Where-Object { $_ })) {
+        try { foreach ($e in @(Add-GuiRecordEntries -Raw $probe -Records @($r))) { $all.Add($e) } }
+        catch { }
     }
-    $all = @(@($chosen) + @(Add-GuiRecordEntries -Raw $probe -Records $Records))
     foreach ($e in $all) {
         $len = $null
         try {
@@ -755,7 +763,7 @@ function Invoke-GuiActionFoldersAdd {
     $p = Get-GuiPathArg $Ctx
     $enc = Get-GuiArg $Ctx 'encrypted' $false
     if ($enc -is [bool] -and $enc) {
-        # Add as an encrypted folder: every refusal of private.add applies. A folder that is already synced
+        # Add as an encrypted folder: every refusal of Invoke-GuiActionPrivateAdd applies. A folder that is already synced
         # (or already encrypted) is changed with folders.convert, never silently from here.
         $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind 'private' -RepoRoot $Ctx.RepoRoot
         if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
@@ -1368,7 +1376,9 @@ function Save-GuiPrivateConfirmation {
 }
 
 function Invoke-GuiActionPrivateAdd {
-    # -UseName / -UseId: set by folders.add (a reconnect or a new ID); private.add itself names the folder after its leaf.
+    # The encrypted branch of folders.add (private.add is no longer an action of its own: it skipped the scan for
+    # set-up subfolders). -UseName / -UseId: the name and ID folders.add chose; without them the folder is named
+    # after its leaf.
     # -Records: raw config entries folders.add records with the folder (set-up subfolders of the other kind), saved
     # in the same save.
     param([Parameter(Mandatory)][hashtable]$Ctx, [string]$UseName, [string]$UseId, [object[]]$Records)
