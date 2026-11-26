@@ -124,10 +124,8 @@ pub fn is_write_action(action: &str) -> bool {
         action,
         "config.save"
             | "folders.add"
-            | "folders.remove"
             | "folders.convert"
             | "private.add"
-            | "private.remove"
             | "schedule.set"
             | "setup.signin"
             | "setup.finish"
@@ -137,6 +135,9 @@ pub fn is_write_action(action: &str) -> bool {
             | "folders.ensureIds"
             | "folders.pause"
             | "folders.resume"
+            | "folders.stop"
+            | "folders.start"
+            | "folders.forget"
             | "folders.locate"
             | "folders.adopt"
             | "folders.newId"
@@ -495,10 +496,8 @@ mod tests {
         for a in [
             "config.save",
             "folders.add",
-            "folders.remove",
             "folders.convert",
             "private.add",
-            "private.remove",
             "schedule.set",
             "setup.signin",
             "setup.finish",
@@ -508,6 +507,9 @@ mod tests {
             "folders.ensureIds",
             "folders.pause",
             "folders.resume",
+            "folders.stop",
+            "folders.start",
+            "folders.forget",
             "folders.locate",
             "folders.adopt",
             "folders.newId",

@@ -365,15 +365,6 @@ Describe 'Invoke-GuiRequest' {
             @($r.data.preview)[0] | Should -Match 'Pics'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'folders.remove removes the pair by name and unknown names are not-found' {
-            $s = New-TestSetup
-            $null = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics }) $s.Path
-            $r = Invoke-Req (New-Req 'folders.remove' @{ name = 'Docs' }) $s.Path
-            $r.ok | Should -BeTrue
-            @($r.data).Count | Should -Be 1
-            @($r.data)[0].Name | Should -Be 'Pics'
-            (Invoke-Req (New-Req 'folders.remove' @{ name = 'Nope' }) $s.Path).error.code | Should -Be 'not-found'
-        }
     }
 
     Context 'private folders' {
@@ -453,16 +444,6 @@ Describe 'Invoke-GuiRequest' {
             $s = New-TestSetup
             $r = Invoke-Req (New-Req 'private.add' @{ path = $s.Root }) $s.Path
             $r.error.code | Should -Be 'refused'
-        }
-        It 'private.remove removes the entry and re-confirms' {
-            $s = New-TestSetup
-            $null = Invoke-Req (New-Req 'private.add' @{ path = $s.Other }) $s.Path
-            $r = Invoke-Req (New-Req 'private.remove' @{ path = $s.Other }) $s.Path
-            $r.ok | Should -BeTrue
-            $cfg = Get-MirrorConfig -Path $s.Path
-            @($cfg.PrivatePaths).Count | Should -Be 0
-            (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
-            (Invoke-Req (New-Req 'private.remove' @{ path = $s.Other }) $s.Path).error.code | Should -Be 'not-found'
         }
     }
 
@@ -2807,27 +2788,6 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
         Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready'; NextRun = $null } }
     }
 
-    Context 'C1: private.remove inside a synced folder' {
-        It 'deletes the encrypted ID file when a synced folder holds the folder, keeps it for a standalone one' {
-            $s = New-TestSetup -Private
-            $sub = Join-Path $s.Docs 'Sub'
-            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $sub; Name = 'Sub' })) }
-            Write-TestMarker -Path $sub -Id (New-FolderId) -Kind 'private' -Name 'Sub' -RemotePath 'private:Sub'
-            Write-TestMarker -Path $s.Photos -Id (New-FolderId) -Kind 'private' -Name 'Photos' -RemotePath 'private:Photos'
-            # preview: nothing deleted, and it says so
-            $r = Invoke-Req (New-Req 'private.remove' @{ path = $sub } -Preview) $s.Path
-            ($r.data.preview -join ' ') | Should -Match 'ID file'
-            Test-Path -LiteralPath (Join-Path $sub '.pikpak-encrypted.json') | Should -BeTrue
-            $r = Invoke-Req (New-Req 'private.remove' @{ path = $sub }) $s.Path
-            $r.ok | Should -BeTrue
-            @($r.data.backedUpPlainBy) | Should -Be @('Docs')
-            Test-Path -LiteralPath (Join-Path $sub '.pikpak-encrypted.json') | Should -BeFalse
-            $r = Invoke-Req (New-Req 'private.remove' @{ path = $s.Photos }) $s.Path
-            $r.ok | Should -BeTrue
-            Test-Path -LiteralPath (Join-Path $s.Photos '.pikpak-encrypted.json') | Should -BeTrue
-        }
-    }
-
     Context 'I1a: Reconnect takes the PikPak ID' {
         It 'identify rule 3 returns the id of the ID file at the PikPak place, or null' {
             $s = New-TestSetup
@@ -3157,16 +3117,18 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             (Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics }) $s.Path).ok | Should -BeTrue
             Get-TestFlag $s 'Gone' | Should -BeNullOrEmpty
         }
-        It 'folders.remove and private.remove clear the flag of the removed entry only' {
+        It 'folders.forget clears the flag of the removed entry only' {
             $s = New-TestSetup -Private
             $raw = Get-RawMirrorConfig -Path $s.Path
             $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Pics'; Local = $s.Pics; Remote = 'T/Pics'; Priority = 2 }))
+            @($raw.Pairs)[0].Stopped = $true
+            @($raw.PrivatePaths)[0].Stopped = $true
             [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
             Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ AcceptRemoteId = $true }; $st.Pairs['Pics'] = @{ AcceptRemoteId = $true }; $st.Pairs['private:Photos'] = @{ AcceptRemoteId = $true } }
-            (Invoke-Req (New-Req 'folders.remove' @{ name = 'Docs' }) $s.Path).ok | Should -BeTrue
+            (Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
             Get-TestFlag $s 'Docs' | Should -BeNullOrEmpty
             Get-TestFlag $s 'Pics' | Should -BeTrue
-            (Invoke-Req (New-Req 'private.remove' @{ path = $s.Photos }) $s.Path).ok | Should -BeTrue
+            (Invoke-Req (New-Req 'folders.forget' @{ name = 'Photos'; private = $true }) $s.Path).ok | Should -BeTrue
             Get-TestFlag $s 'private:Photos' | Should -BeNullOrEmpty
             Get-TestFlag $s 'Pics' | Should -BeTrue
         }
@@ -4913,5 +4875,292 @@ Describe 'Invoke-GuiRequest: migration' {
             @($r.data.preview).Count | Should -BeGreaterThan 0
             Should -Invoke Invoke-MirrorMigration -Times 0 -Exactly
         }
+    }
+}
+
+Describe 'Invoke-GuiRequest: stop, start, remove from list' {
+    BeforeAll {
+        function Set-TestRaw {
+            param($S, [scriptblock]$Change)
+            $raw = Get-RawMirrorConfig -Path $S.Path
+            & $Change $raw
+            [IO.File]::WriteAllText($S.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        }
+        function Set-TestState { param($S, [scriptblock]$Change) $st = Get-MirrorState -StateDir $S.StateDir; & $Change $st; Save-MirrorState -StateDir $S.StateDir -State $st }
+        function Get-TestEntry {
+            param($S, [string]$Name, [switch]$Private)
+            $key = 'Pairs'; if ($Private) { $key = 'PrivatePaths' }
+            @(@((Get-RawMirrorConfig -Path $S.Path)[$key]) | Where-Object { $_ -and $_.Name -eq $Name }) | Select-Object -First 1
+        }
+        function New-NestedSetup {
+            # Docs (pair) > Docs\Sub (pair) and Docs\Lock (encrypted), each with an Id. -Stopped stops all three.
+            param([switch]$Stopped, [switch]$Private)
+            $s = New-TestSetup -Tree -Private:$Private
+            $sub = Join-Path $s.Docs 'Sub'; $lock = Join-Path $s.Docs 'Lock'
+            New-Item -ItemType Directory -Path $lock -Force | Out-Null
+            $stop = [bool]$Stopped
+            Set-TestRaw $s {
+                param($raw)
+                @($raw.Pairs)[0].Id = (New-FolderId)
+                $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Id = (New-FolderId) }))
+                $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) }))
+                if ($stop) {
+                    foreach ($e in @(@($raw.Pairs) + @($raw.PrivatePaths))) { if ($e -and ([string]$e.Name -ne 'Photos')) { $e.Stopped = $true } }
+                }
+            }
+            $s | Add-Member -NotePropertyName Sub -NotePropertyValue $sub
+            $s | Add-Member -NotePropertyName Lock -NotePropertyValue $lock
+            $s
+        }
+    }
+    BeforeEach {
+        Mock Invoke-GuiRclone { throw 'rclone must not run in unit tests' }
+        Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:', 'private:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+        Mock Invoke-RcloneOutput { throw 'rclone must not run in unit tests' }
+        Mock Invoke-Rclone { throw 'rclone must not run in unit tests' }
+        Mock ConvertTo-EncryptedNames {
+            $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+            foreach ($n in $Names) { $t[$n] = 'enc' + $n }
+            $t
+        }
+        Mock Test-RcloneInstalled { $true }
+        Mock Test-SyncRunning { $false }
+        Mock Start-GuiDetached { throw 'process start in unit test' }
+        Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready'; NextRun = $null } }
+    }
+
+    It 'folders.stop marks the folder and every set-up folder under it, keeps them in the config and deletes nothing' {
+        $s = New-NestedSetup
+        [IO.File]::WriteAllText((Join-Path $s.Docs 'a.txt'), 'a')
+        [IO.File]::WriteAllText((Join-Path $s.Lock 'b.txt'), 'b')
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        @($r.data.stopped | Sort-Object) | Should -Be @('Docs', 'Lock', 'Sub')
+        (Get-TestEntry $s 'Docs').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Lock' -Private).Stopped | Should -BeTrue
+        $raw = Get-RawMirrorConfig -Path $s.Path
+        @($raw.Pairs).Count | Should -Be 2
+        @($raw.PrivatePaths).Count | Should -Be 1
+        Test-Path -LiteralPath (Join-Path $s.Docs 'a.txt') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $s.Lock 'b.txt') | Should -BeTrue
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+        Should -Invoke Invoke-Rclone -Times 0 -Exactly
+    }
+    It 'folders.stop of an encrypted folder inside a synced one writes its missing encrypted ID file' {
+        $s = New-NestedSetup
+        $file = Join-Path $s.Lock '.pikpak-encrypted.json'
+        Test-Path -LiteralPath $file | Should -BeFalse
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Lock'; private = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.stopped) | Should -Be @('Lock')
+        Test-Path -LiteralPath $file | Should -BeTrue
+        (Read-FolderMarker -Path $s.Lock).Id | Should -Be ([string](Get-TestEntry $s 'Lock' -Private).Id)
+        (Get-TestEntry $s 'Docs').ContainsKey('Stopped') | Should -BeFalse
+    }
+    It 'folders.stop refuses a folder that is stopped already, and refuses while a sync runs (locked)' {
+        $s = New-NestedSetup
+        (Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be "'Docs' is stopped already."
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Sub'; private = $false }) $s.Path
+        $r.error.message | Should -Be "'Sub' is stopped already."
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        $t = New-NestedSetup
+        Mock Test-SyncRunning { $true }
+        $before = [IO.File]::ReadAllText($t.Path)
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $t.Path
+        $r.error.code | Should -Be 'locked'
+        [IO.File]::ReadAllText($t.Path) | Should -Be $before
+    }
+    It 'folders.start clears only the folder; with all, every folder under it' {
+        $s = New-NestedSetup -Stopped
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        @($r.data.started) | Should -Be @('Docs')
+        (Get-TestEntry $s 'Docs').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Lock' -Private).Stopped | Should -BeTrue
+        $t = New-NestedSetup -Stopped
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $t.Path
+        $r.ok | Should -BeTrue
+        @($r.data.started | Sort-Object) | Should -Be @('Docs', 'Lock', 'Sub')
+        (Get-TestEntry $t 'Docs').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $t 'Sub').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $t 'Lock' -Private).ContainsKey('Stopped') | Should -BeFalse
+        # all on a running folder starts what is stopped under it
+        (Invoke-Req (New-Req 'folders.stop' @{ name = 'Sub'; private = $false }) $t.Path).ok | Should -BeTrue
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $t.Path
+        @($r.data.started) | Should -Be @('Sub')
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false }) $t.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be "'Docs' is not stopped."
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $t.Path
+        $r.error.message | Should -Be "Nothing in 'Docs' is stopped."
+    }
+    It 'folders.start sets ResyncPending on the started region roots only, before the config is saved' {
+        $s = New-NestedSetup -Stopped
+        Set-TestState $s { param($st) foreach ($k in 'Docs', 'Sub', 'private:Lock') { $st.Pairs[$k] = @{ Seeded = $true } } }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        $st = Get-MirrorState -StateDir $s.StateDir
+        $st.Pairs['Docs'].ResyncPending | Should -BeTrue
+        $st.Pairs['private:Lock'].ResyncPending | Should -BeTrue
+        $st.Pairs['Sub'].ContainsKey('ResyncPending') | Should -BeFalse
+        # the state is written first: when the config cannot be saved, the folder stays stopped (a later resync is harmless)
+        $t = New-NestedSetup -Stopped
+        Set-TestState $t { param($st) $st.Pairs['Docs'] = @{ Seeded = $true } }
+        Mock Save-GuiConfig { throw 'config write failed' }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false }) $t.Path
+        $r.ok | Should -BeFalse
+        (Get-MirrorState -StateDir $t.StateDir).Pairs['Docs'].ResyncPending | Should -BeTrue
+        (Get-TestEntry $t 'Docs').Stopped | Should -BeTrue
+    }
+    It 'folders.start refuses a folder inside a stopped one, naming the folder to start' {
+        $s = New-NestedSetup -Stopped
+        $before = [IO.File]::ReadAllText($s.Path)
+        $docs = ConvertTo-MirrorPath $s.Docs
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Lock'; private = $true }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ("'Lock' is inside {0}, which is stopped. Start {0} first." -f $docs)
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Sub'; private = $false; all = $true }) $s.Path
+        $r.error.message | Should -Be ("'Sub' is inside {0}, which is stopped. Start {0} first." -f $docs)
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'folders.start under a held sync lock is locked and changes neither the state nor the config' {
+        $s = New-NestedSetup -Stopped
+        Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ Seeded = $true } }
+        $before = [IO.File]::ReadAllText($s.Path)
+        $h = Enter-MirrorLock -StateDir $s.StateDir
+        try {
+            $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $s.Path
+        }
+        finally { Exit-MirrorLock -Handle $h }
+        $r.error.code | Should -Be 'locked'
+        $r.error.message | Should -Be 'A sync is running right now. Try again when it has finished.'
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        (Get-MirrorState -StateDir $s.StateDir).Pairs['Docs'].ContainsKey('ResyncPending') | Should -BeFalse
+        # the state cannot be saved: the config is not saved either
+        Mock Save-MirrorState { throw 'state write failed' }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $s.Path
+        $r.ok | Should -BeFalse
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'folders.start keeps Paused: a stopped and paused folder is paused after Start' {
+        $s = New-NestedSetup -Stopped
+        Set-TestRaw $s { param($raw) @($raw.Pairs)[0].Paused = $true }
+        (Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
+        $e = Get-TestEntry $s 'Docs'
+        $e.ContainsKey('Stopped') | Should -BeFalse
+        $e.Paused | Should -BeTrue
+    }
+    It 'folders.forget removes a stopped top-level entry only, re-confirms encrypted folders, keeps markers' {
+        $s = New-NestedSetup -Stopped -Private
+        $docsF = @{ Kind = 'pair'; Name = 'Docs'; Local = $s.Docs; RemotePath = 'pikpak:PC-Mirror/x'; Id = [string](Get-TestEntry $s 'Docs').Id }
+        $null = Write-FolderMarker -Folder $docsF -Now $script:Now
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        $null -eq (Get-TestEntry $s 'Docs') | Should -BeTrue
+        (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Lock' -Private).Stopped | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $s.Docs '.pikpak-sync.json') | Should -BeTrue
+        # an encrypted top-level folder: removed, the encrypted folders confirmed again, its ID file kept
+        $photosF = @{ Kind = 'private'; Name = 'Photos'; Local = $s.Photos; RemotePath = 'private:Photos'; Id = (New-FolderId) }
+        Set-TestRaw $s { param($raw) $p = @(@($raw.PrivatePaths) | Where-Object { $_.Name -eq 'Photos' })[0]; $p.Id = $photosF.Id }
+        $null = Write-FolderMarker -Folder $photosF -Now $script:Now
+        (Invoke-Req (New-Req 'folders.stop' @{ name = 'Photos'; private = $true }) $s.Path).ok | Should -BeTrue
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Photos'; private = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        $null -eq (Get-TestEntry $s 'Photos' -Private) | Should -BeTrue
+        $cfg = Get-MirrorConfig -Path $s.Path
+        (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
+        Test-Path -LiteralPath (Join-Path $s.Photos '.pikpak-encrypted.json') | Should -BeTrue
+    }
+    It 'folders.forget clears AcceptRemoteId of the removed entry only' {
+        $s = New-NestedSetup -Stopped
+        Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ AcceptRemoteId = $true }; $st.Pairs['Sub'] = @{ AcceptRemoteId = $true } }
+        (Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
+        $st = Get-MirrorState -StateDir $s.StateDir
+        $st.Pairs['Docs'].ContainsKey('AcceptRemoteId') | Should -BeFalse
+        $st.Pairs['Sub'].AcceptRemoteId | Should -BeTrue
+    }
+    It 'folders.forget refuses a folder that is not stopped, and a nested stopped one' {
+        $s = New-NestedSetup
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be "Stop 'Docs' first. Remove from list is for stopped folders."
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        $t = New-NestedSetup -Stopped
+        $before = [IO.File]::ReadAllText($t.Path)
+        $docs = ConvertTo-MirrorPath $t.Docs
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Lock'; private = $true }) $t.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ("'Lock' is inside {0}, so it stays on the list; otherwise {0} would sync it again." -f $docs)
+        [IO.File]::ReadAllText($t.Path) | Should -Be $before
+    }
+    It 'preview of stop, start and forget changes neither the config nor the state' {
+        $s = New-NestedSetup
+        Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ Seeded = $true } }
+        $stateFile = Join-Path $s.StateDir 'state.json'
+        $before = [IO.File]::ReadAllText($s.Path)
+        $stateBefore = [IO.File]::ReadAllText($stateFile)
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeFalse
+        @($r.data.preview) | Should -Be @("Would stop syncing 'Docs' and the 2 set-up folder(s) inside it. Nothing is deleted on this PC or in PikPak.")
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Sub'; private = $false } -Preview) $s.Path
+        @($r.data.preview) | Should -Be @("Would stop syncing 'Sub'. Nothing is deleted on this PC or in PikPak.")
+        Test-Path -LiteralPath (Join-Path $s.Lock '.pikpak-encrypted.json') | Should -BeFalse
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        (Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
+        $before = [IO.File]::ReadAllText($s.Path)
+        $stateBefore = [IO.File]::ReadAllText($stateFile)
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeFalse
+        @($r.data.preview).Count | Should -Be 3
+        @($r.data.preview) | Should -Contain "Would start 'Docs'. Its first sync merges both sides and deletes nothing."
+        @($r.data.preview) | Should -Contain "Would start 'Lock'. Its first sync merges both sides and deletes nothing."
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeFalse
+        @($r.data.preview) | Should -Be @("Would remove 'Docs' from the list. Nothing is deleted on this PC or in PikPak.")
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        [IO.File]::ReadAllText($stateFile) | Should -Be $stateBefore
+    }
+    It 'folders.pause, folders.convertReview and sync.repair refuse a stopped folder; folders.resume does not' {
+        $s = New-NestedSetup -Stopped
+        $r = Invoke-Req (New-Req 'folders.pause' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be "'Docs' is stopped. Start sync first."
+        $r = Invoke-Req (New-Req 'folders.pause' @{ name = 'Lock'; private = $true }) $s.Path
+        $r.error.message | Should -Be "'Lock' is stopped. Start sync first."
+        $c = New-TestSetup -Tree
+        Set-TestRaw $c { param($raw) @($raw.Pairs)[0].Stopped = $true }
+        $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $c.Docs; to = 'encrypted' }) $c.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be 'Start Docs first, then change it.'
+        $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be "'Docs' is stopped. Start sync first."
+        Set-TestRaw $s { param($raw) @($raw.Pairs)[0].Paused = $true }
+        $r = Invoke-Req (New-Req 'folders.resume' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $e = Get-TestEntry $s 'Docs'
+        $e.ContainsKey('Paused') | Should -BeFalse
+        $e.Stopped | Should -BeTrue
+    }
+    It 'folders.remove and private.remove are unknown actions now (bad-request)' {
+        $s = New-TestSetup -Private
+        $before = [IO.File]::ReadAllText($s.Path)
+        (Invoke-Req (New-Req 'folders.remove' @{ name = 'Docs' }) $s.Path).error.code | Should -Be 'bad-request'
+        (Invoke-Req (New-Req 'private.remove' @{ path = $s.Photos }) $s.Path).error.code | Should -Be 'bad-request'
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
 }

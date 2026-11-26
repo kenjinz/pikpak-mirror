@@ -18,8 +18,8 @@ let previewAll = false;
 // Actions that change the config: once one has worked (not under preview), the folder list backup in PikPak is
 // brought up to date in the background (backup.push uploads only when the list changed).
 const PUSH_AFTER = new Set([
-  'config.save', 'folders.add', 'folders.remove', 'folders.convert', 'folders.pause', 'folders.resume',
-  'folders.locate', 'folders.adopt', 'folders.newId', 'folders.ensureIds', 'private.add', 'private.remove',
+  'config.save', 'folders.add', 'folders.convert', 'folders.pause', 'folders.resume', 'folders.stop',
+  'folders.locate', 'folders.adopt', 'folders.newId', 'folders.ensureIds', 'folders.start', 'folders.forget', 'private.add',
   'private.restore', 'private.reconnect', 'schedule.set', 'migration.run'
 ]);
 

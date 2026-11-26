@@ -396,11 +396,13 @@ function Invoke-GuiRequest {
             'folders.suggest' { $fn = 'Invoke-GuiActionFoldersSuggest'; $needsConfig = $false }
             'folders.size' { $fn = 'Invoke-GuiActionFoldersSize'; $needsConfig = $false }
             'folders.add' { $fn = 'Invoke-GuiActionFoldersAdd' }
-            'folders.remove' { $fn = 'Invoke-GuiActionFoldersRemove' }
             'folders.convert' { $fn = 'Invoke-GuiActionFoldersConvert' }
             'folders.convertReview' { $fn = 'Invoke-GuiActionFoldersConvertReview' }
             'folders.pause' { $fn = 'Invoke-GuiActionFoldersPause' }
             'folders.resume' { $fn = 'Invoke-GuiActionFoldersResume' }
+            'folders.stop' { $fn = 'Invoke-GuiActionFoldersStop' }
+            'folders.start' { $fn = 'Invoke-GuiActionFoldersStart' }
+            'folders.forget' { $fn = 'Invoke-GuiActionFoldersForget' }
             'folders.ensureIds' { $fn = 'Invoke-GuiActionFoldersEnsureIds' }
             'folders.identify' { $fn = 'Invoke-GuiActionFoldersIdentify' }
             'folders.locateReview' { $fn = 'Invoke-GuiActionFoldersLocateReview' }
@@ -409,7 +411,6 @@ function Invoke-GuiRequest {
             'folders.newId' { $fn = 'Invoke-GuiActionFoldersNewId' }
             'private.review' { $fn = 'Invoke-GuiActionPrivateReview' }
             'private.add' { $fn = 'Invoke-GuiActionPrivateAdd' }
-            'private.remove' { $fn = 'Invoke-GuiActionPrivateRemove' }
             'private.remoteList' { $fn = 'Invoke-GuiActionPrivateRemoteList' }
             'private.pikpakNames' { $fn = 'Invoke-GuiActionPrivatePikpakNames' }
             'private.download' { $fn = 'Invoke-GuiActionPrivateDownload' }
@@ -675,23 +676,6 @@ function Invoke-GuiActionFoldersAdd {
     Get-GuiPairList (Get-RawMirrorConfig -Path $Ctx.ConfigPath)
 }
 
-function Invoke-GuiActionFoldersRemove {
-    param([Parameter(Mandatory)][hashtable]$Ctx)
-    $name = [string](Get-GuiArg $Ctx 'name' '')
-    if ([string]::IsNullOrWhiteSpace($name)) { throw (New-GuiException 'bad-request' 'No folder name was given.') }
-    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    $pairs = @(@($raw['Pairs']) | Where-Object { $_ })
-    $keep = @($pairs | Where-Object { [string]$_.Name -ine $name })
-    if ($keep.Count -eq $pairs.Count) { throw (New-GuiException 'not-found' ("No synced folder is called '{0}'." -f $name)) }
-    $raw['Pairs'] = $keep
-    Save-GuiConfig -Ctx $Ctx -Config $raw
-    if (Test-GuiPreview $Ctx) {
-        return @{ pairs = (Get-GuiPairList $raw); preview = @(("Would stop syncing '{0}'. Nothing is deleted on this PC or in PikPak." -f $name)) }
-    }
-    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys @($pairs | Where-Object { [string]$_.Name -ieq $name } | ForEach-Object { [string]$_.Name })
-    Get-GuiPairList (Get-RawMirrorConfig -Path $Ctx.ConfigPath)
-}
-
 function Set-GuiFolderPaused {
     # folders.pause / folders.resume: name + private pick the entry (as sync.repair does). Pausing sets Paused;
     # resuming removes it (and PausedForKey). The encrypted-folder paths hash covers paths only, so it does not change.
@@ -706,6 +690,12 @@ function Set-GuiFolderPaused {
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     $entry = @(@($raw[$key]) | Where-Object { $_ -and [string]$_.Name -ieq $name }) | Select-Object -First 1
     if ($null -eq $entry) { throw (New-GuiException 'not-found' ("No synced folder is called '{0}'." -f $name)) }
+    if ($Paused) {
+        # A stopped folder (its own flag or an enclosing folder's) is not synced at all: Start it first.
+        $kind = 'pair'; if ($isPrivate) { $kind = 'private' }
+        $t = @(Get-TreeEntries -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Entry['Name'] -ieq $name }) | Select-Object -First 1
+        if ($null -ne $t -and $t.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f [string]$entry.Name)) }
+    }
     # PausedForKey says a restore paused it for the missing key; once the owner pauses or resumes it, that is no longer so.
     $entry.Remove('PausedForKey')
     if ($Paused) { $entry['Paused'] = $true } else { $entry.Remove('Paused') }
@@ -748,6 +738,156 @@ function Invoke-GuiActionFoldersPause {
 function Invoke-GuiActionFoldersResume {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     Set-GuiFolderPaused -Ctx $Ctx -Paused $false
+}
+
+# ----- Stop sync, Start sync, Remove from list ---------------------------------------------------------
+# Stop sets Stopped on the folder and on every configured folder under it: none of them syncs, both sides are left
+# alone, nothing is deleted. Start clears it (on the folder, or with all on everything under it too) and marks each
+# folder that then syncs on its own for a resync (a merge that deletes nothing). Remove from list drops a stopped
+# top-level entry and leaves every file, marker and ID file where it is.
+
+function Get-GuiTreeOf {
+    # The tree entry of the selected folder (Get-GuiFolderSelection) in -Config: @{ Tree; Under (the tree entries
+    # strictly under it); StoppedAncestor (the top-most strict ancestor with its own Stopped, or $null) }.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Sel)
+    $entries = @(Get-TreeEntries -Config $Config)
+    $kind = [string]$Sel.Folder.Kind
+    $tree = @($entries | Where-Object { $_.Kind -eq $kind -and [string]$_.Entry['Name'] -ieq [string]$Sel.Name }) | Select-Object -First 1
+    if ($null -eq $tree) { throw (New-GuiException 'not-found' ("No synced folder is called '{0}'." -f $Sel.Name)) }
+    $under = @($entries | Where-Object { $_.Key.Length -gt $tree.Key.Length -and $_.Key.StartsWith($tree.Key, [StringComparison]::Ordinal) })
+    $anc = $null
+    for ($n = $tree.Parent; $null -ne $n; $n = $n.Parent) { if ([bool]$n.Entry['Stopped']) { $anc = $n } }
+    @{ Tree = $tree; Under = $under; StoppedAncestor = $anc }
+}
+
+function Set-GuiRawStopped {
+    # Sets ($true) or removes the Stopped key of the -Raw config entries of -Trees (tree entries: list by Kind,
+    # entry by Name).
+    param([Parameter(Mandatory)][hashtable]$Raw, [object[]]$Trees, [Parameter(Mandatory)][bool]$Stopped)
+    foreach ($t in @($Trees | Where-Object { $_ })) {
+        $key = 'Pairs'; if ($t.Kind -eq 'private') { $key = 'PrivatePaths' }
+        $e = @(@($Raw[$key]) | Where-Object { $_ -and [string]$_.Name -ieq [string]$t.Entry['Name'] }) | Select-Object -First 1
+        if ($null -eq $e) { continue }
+        if ($Stopped) { $e['Stopped'] = $true } else { $e.Remove('Stopped') }
+    }
+}
+
+function Get-GuiTreeStateKey {
+    # The state key of a tree entry (as New-SyncFolder makes it).
+    param([Parameter(Mandatory)][hashtable]$TreeEntry)
+    if ($TreeEntry.Kind -eq 'private') { return ('private:' + [string]$TreeEntry.Entry['Name']) }
+    [string]$TreeEntry.Entry['Name']
+}
+
+function Invoke-GuiActionFoldersStop {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $sel = Get-GuiFolderSelection $Ctx
+    $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
+    if ($of.Tree.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped already." -f $sel.Name)) }
+    Assert-GuiNotSyncing $Ctx
+    $trees = @(@($of.Tree) + @($of.Under))
+    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+    Set-GuiRawStopped -Raw $raw -Trees $trees -Stopped $true
+    Save-GuiConfig -Ctx $Ctx -Config $raw
+    $names = [string[]]@($trees | ForEach-Object { [string]$_.Entry['Name'] })
+    if (Test-GuiPreview $Ctx) {
+        $inside = ''
+        if ($of.Under.Count -gt 0) { $inside = ' and the {0} set-up folder(s) inside it' -f $of.Under.Count }
+        return @{ saved = $false; preview = [string[]]@(("Would stop syncing '{0}'{1}. Nothing is deleted on this PC or in PikPak." -f $sel.Name, $inside)) }
+    }
+    # A stopped encrypted folder needs its ID file, or a synced folder around it would pick it up readable.
+    $encrypted = @($trees | Where-Object { $_.Kind -eq 'private' })
+    if ($encrypted.Count -gt 0) {
+        $folders = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq 'private' })
+        $state = $null
+        try { $state = Get-MirrorState -StateDir $Ctx.Config.StateDir } catch { }
+        foreach ($t in $encrypted) {
+            $f = @($folders | Where-Object { [string]$_.Name -ieq [string]$t.Entry['Name'] }) | Select-Object -First 1
+            if ($null -eq $f) { continue }
+            try { $null = Write-GuiEncryptedMarkerIfMissing -Folder $f -State $state -Now $Ctx.Now }
+            catch { Write-GuiLog $Ctx.Config ('Writing the ID file of {0} failed: {1}' -f $f.Local, $_.Exception.Message) }
+        }
+    }
+    @{ saved = $true; stopped = $names }
+}
+
+function Invoke-GuiActionFoldersStart {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $sel = Get-GuiFolderSelection $Ctx
+    $all = $false
+    $av = Get-GuiArg $Ctx 'all' $false
+    if ($av -is [bool] -and $av) { $all = $true }
+    $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
+    if ($null -ne $of.StoppedAncestor) {
+        throw (New-GuiException 'refused' ("'{0}' is inside {1}, which is stopped. Start {1} first." -f $sel.Name, $of.StoppedAncestor.Local))
+    }
+    $targets = @(@($of.Tree) | Where-Object { [bool]$_.Entry['Stopped'] })
+    if ($all) { $targets += @($of.Under | Where-Object { [bool]$_.Entry['Stopped'] }) }
+    if ($targets.Count -eq 0) {
+        if ($all) { throw (New-GuiException 'refused' ("Nothing in '{0}' is stopped." -f $sel.Name)) }
+        throw (New-GuiException 'refused' ("'{0}' is not stopped." -f $sel.Name))
+    }
+    $names = [string[]]@($targets | ForEach-Object { [string]$_.Entry['Name'] })
+
+    # The config after Start (expanded, entries cloned): every folder that was stopped and then syncs on its own (a
+    # region root) gets ResyncPending, so its first sync is a merge. A same-kind folder inside a syncing one needs
+    # none: its parent's filter changes, so the parent resyncs.
+    $newCfg = @{} + $Ctx.Config
+    foreach ($k in 'Pairs', 'PrivatePaths') {
+        $newCfg[$k] = @(@($Ctx.Config[$k]) | Where-Object { $_ } | ForEach-Object { @{} + $_ })
+    }
+    Set-GuiRawStopped -Raw $newCfg -Trees $targets -Stopped $false
+    $wasStopped = @{}
+    foreach ($t in @(Get-TreeEntries -Config $Ctx.Config)) { if ($t.Stopped) { $wasStopped[$t.Kind + '|' + $t.Key] = $true } }
+    $resync = @()
+    foreach ($t in @(Get-TreeEntries -Config $newCfg)) {
+        if ($wasStopped.ContainsKey($t.Kind + '|' + $t.Key) -and (Test-TreeRegionRoot -TreeEntry $t)) { $resync += (Get-GuiTreeStateKey -TreeEntry $t) }
+    }
+
+    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+    Set-GuiRawStopped -Raw $raw -Trees $targets -Stopped $false
+    if (Test-GuiPreview $Ctx) {
+        Save-GuiConfig -Ctx $Ctx -Config $raw
+        $lines = [string[]]@($names | ForEach-Object { "Would start '{0}'. Its first sync merges both sides and deletes nothing." -f $_ })
+        return @{ saved = $false; preview = $lines }
+    }
+    # The state first, then the config, both under the sync lock: when either fails the folder stays stopped, and a
+    # run never sees the folder started without its resync mark.
+    $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
+    try {
+        $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
+        $changed = $false
+        foreach ($k in $resync) {
+            $ps = $state.Pairs[$k]
+            if ($null -ne $ps) { $ps['ResyncPending'] = $true; $changed = $true }
+        }
+        if ($changed) { Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state }
+        Save-GuiConfig -Ctx $Ctx -Config $raw
+    }
+    finally { Exit-MirrorLock -Handle $lock }
+    @{ saved = $true; started = $names }
+}
+
+function Invoke-GuiActionFoldersForget {
+    # Remove from list: only a stopped top-level entry. The entries inside it stay (now top-level, still stopped).
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $sel = Get-GuiFolderSelection $Ctx
+    $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
+    if (-not $of.Tree.Stopped) { throw (New-GuiException 'refused' ("Stop '{0}' first. Remove from list is for stopped folders." -f $sel.Name)) }
+    if ($null -ne $of.Tree.Parent) {
+        throw (New-GuiException 'refused' ("'{0}' is inside {1}, so it stays on the list; otherwise {1} would sync it again." -f $sel.Name, $of.Tree.Parent.Local))
+    }
+    Assert-GuiNotSyncing $Ctx
+    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+    $raw[$sel.Key] = @(@($raw[$sel.Key]) | Where-Object { $_ -and [string]$_.Name -ine $sel.Name })
+    Save-GuiConfig -Ctx $Ctx -Config $raw
+    if (Test-GuiPreview $Ctx) {
+        return @{ saved = $false; preview = [string[]]@(("Would remove '{0}' from the list. Nothing is deleted on this PC or in PikPak." -f $sel.Name)) }
+    }
+    if ($sel.Key -eq 'PrivatePaths') { Save-GuiPrivateConfirmation $Ctx }
+    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys @([string]$sel.Folder.StateKey)
+    @{ saved = $true }
 }
 
 function Invoke-GuiActionFoldersEnsureIds {
@@ -1116,37 +1256,6 @@ function Invoke-GuiActionPrivateAdd {
     @{ saved = $true; privatePaths = @(@((Get-RawMirrorConfig -Path $Ctx.ConfigPath)['PrivatePaths']) | Where-Object { $_ }) }
 }
 
-function Invoke-GuiActionPrivateRemove {
-    param([Parameter(Mandatory)][hashtable]$Ctx)
-    $p = Get-GuiPathArg $Ctx
-    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    $privs = @(@($raw['PrivatePaths']) | Where-Object { $_ })
-    $keep = @($privs | Where-Object { (Get-GuiFolderRelation $p ([string]$_.Path)) -ne 'same' })
-    if ($keep.Count -eq $privs.Count) { throw (New-GuiException 'not-found' ('{0} is not one of your encrypted folders.' -f $p)) }
-    Assert-GuiNotSyncing $Ctx
-    # Pairs that hold this folder back it up unlocked from now on; the app may warn about that.
-    $plainBy = @(@($Ctx.Config['Pairs']) | Where-Object { $_ } | Where-Object { (Get-GuiFolderRelation $p ([string]$_.Local)) -eq 'inside' } | ForEach-Object { [string]$_.Name })
-    $raw['PrivatePaths'] = $keep
-    Save-GuiConfig -Ctx $Ctx -Config $raw
-    if (Test-GuiPreview $Ctx) {
-        $lines = @(('Would stop treating {0} as encrypted.' -f $p), 'Would record that you confirmed the encrypted folders.')
-        if ($plainBy.Count -gt 0) { $lines += ('Would delete its encrypted ID file, so {0} syncs it again.' -f ($plainBy -join ', ')) }
-        return @{ saved = $false; backedUpPlainBy = $plainBy; preview = $lines }
-    }
-    Save-GuiPrivateConfirmation $Ctx
-    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys @($privs | Where-Object { (Get-GuiFolderRelation $p ([string]$_.Path)) -eq 'same' } | ForEach-Object { 'private:' + [string]$_.Name })
-    # A synced folder leaves out every folder with an encrypted ID file (--exclude-if-present): inside one, the
-    # file goes now, or this folder would never be synced again. A standalone folder keeps it.
-    if ($plainBy.Count -gt 0) {
-        try { $null = Remove-FolderMarkerFile -Path $p -Kind 'private' }
-        catch {
-            Write-GuiLog $Ctx.Config ('Deleting the encrypted ID file in {0} failed: {1}' -f $p, $_.Exception.Message)
-            throw (New-GuiException 'internal' ("{0} is no longer encrypted, but its file {1} couldn't be deleted, so {2} leaves it out. Delete that file yourself." -f $p, (Get-FolderMarkerName -Kind 'private'), ($plainBy -join ', ')))
-        }
-    }
-    @{ saved = $true; backedUpPlainBy = $plainBy; privatePaths = $keep }
-}
-
 # ===== Actions: choose and change a folder's kind ===================================================
 
 function Get-GuiConvertPlan {
@@ -1155,7 +1264,8 @@ function Get-GuiConvertPlan {
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     try { $plan = Get-FolderConversionPlan -Config $raw -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy }
     catch { throw (New-GuiException 'refused' $_.Exception.Message) }
-    # The job syncs the folder one last time first; a paused folder is not synced, so it can't be changed.
+    # The job syncs the folder one last time first; a stopped or paused folder is not synced, so it can't be changed.
+    if ([bool]$plan.From.Stopped) { throw (New-GuiException 'refused' ('Start {0} first, then change it.' -f $plan.From.Name)) }
     if ([bool]$plan.From.Paused) { throw (New-GuiException 'refused' ('Resume {0} first, then change it.' -f $plan.From.Name)) }
     $plan
 }
@@ -1944,6 +2054,7 @@ function Invoke-GuiActionSyncRepair {
     if ($priv -is [bool] -and $priv) { $kind = 'private' }
     $folder = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Name -ieq $name }) | Select-Object -First 1
     if ($null -eq $folder) { throw (New-GuiException 'not-found' ("No synced folder is called '{0}'." -f $name)) }
+    if ([bool]$folder.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name)) }
     Assert-GuiNotSyncing $Ctx
     Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'repair'
     $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
