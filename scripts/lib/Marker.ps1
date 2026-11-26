@@ -209,7 +209,14 @@ function Find-SetUpFolders {
         $name = $null
         if ($null -ne $marker) { $name = $marker.Name }
         $idFile = $null
-        if ($hasId) { $idFile = Read-DirectoryId -Path $dir.FullName }
+        if ($hasId) {
+            # An ID file that exists but cannot be read might say set:false or the other kind: never guess from the
+            # top marker, leave the folder out and report the scan incomplete. One that reads but is invalid falls back.
+            $idText = $null
+            try { $idText = [IO.File]::ReadAllText((Join-Path $dir.FullName $idName), (New-Object Text.UTF8Encoding $false)) }
+            catch { $complete = $false; continue }
+            $idFile = ConvertFrom-DirectoryIdText -Text $idText
+        }
         if ($null -ne $idFile -and $null -ne $idFile.Kind) {
             if ($idFile.Set) { $items.Add(@{ Path = $dir.FullName; Kind = [string]$idFile.Kind; Id = [string]$idFile.Id; Name = $name }) }
             continue

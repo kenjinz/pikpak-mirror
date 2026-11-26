@@ -308,6 +308,45 @@ Describe 'Marker: Find-SetUpFolders' {
         @($r.Items).Count | Should -Be 0
         (Find-SetUpFolders -Path $top -MaxSeconds 0).Complete | Should -BeFalse
     }
+
+    It 'leaves out a folder whose ID file cannot be read, never guessing from its top marker, and reports incomplete' {
+        $top = Join-Path $TestDrive 'setup5'
+        $busy = Join-Path $top 'Busy'; $ok = Join-Path $top 'Ok'
+        foreach ($d in @($busy, $ok)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        Write-DirectoryId -Path $busy -Id (New-FolderId) -Kind 'pair' -Set $false | Out-Null
+        Write-FolderMarker -Folder (New-TestFolder -Kind 'private' -Local $busy) -Now $script:now | Out-Null
+        $mo = New-TestFolder -Local $ok
+        Write-FolderMarker -Folder $mo -Now $script:now | Out-Null
+        $file = Join-Path $busy '.pikpak-id'
+        $h = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try { $r = Find-SetUpFolders -Path $top }
+        finally { $h.Dispose() }
+        $r.Complete | Should -BeFalse
+        @($r.Items).Count | Should -Be 1
+        $r.Items[0].Path | Should -Be $ok
+        $r.Items[0].Id | Should -Be $mo.Id
+    }
+
+    It 'reports incomplete when a directory could not be listed' {
+        $top = Join-Path $TestDrive 'setup6'
+        $locked = Join-Path $top 'locked'
+        New-Item -ItemType Directory -Path $locked -Force | Out-Null
+        $acl = Get-Acl -LiteralPath $locked
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'ListDirectory', 'Deny')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $locked -AclObject $acl
+        try {
+            $r = Find-SetUpFolders -Path $top
+            $r.Complete | Should -BeFalse
+            @($r.Items).Count | Should -Be 0
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $locked
+            $null = $acl.RemoveAccessRule($rule)
+            Set-Acl -LiteralPath $locked -AclObject $acl
+        }
+    }
 }
 
 Describe 'Get-RemoteMarker' {
