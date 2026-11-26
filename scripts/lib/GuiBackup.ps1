@@ -452,7 +452,7 @@ function Invoke-GuiActionPrivateRestore {
         }
         if ($dup) { $skipped.Add([string]$e.Name); continue }
         $probe['PrivatePaths'] = $probePrivs.ToArray()
-        $why = Get-GuiPrivateOverlapMessage -Config $probe -Path ([string]$e.Path)
+        $why = Get-GuiAddRefusal -Config $probe -Path ([string]$e.Path) -Kind 'private' -RepoRoot $Ctx.RepoRoot -SamePrivateOk
         if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
         if ($e.ContainsKey('Id')) {
             $idKey = ([string]$e['Id']).ToLowerInvariant()

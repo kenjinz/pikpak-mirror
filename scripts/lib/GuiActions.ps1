@@ -590,25 +590,164 @@ function Invoke-GuiActionFoldersSize {
     Measure-GuiFolder -Path $p -MaxSeconds $max
 }
 
-function Get-GuiPairOverlapMessage {
-    # Plain-words reason why $Path cannot become a synced folder, or $null when it can.
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path)
-    foreach ($pair in @(@($Config['Pairs']) | Where-Object { $_ })) {
-        $rel = Get-GuiFolderRelation $Path ([string]$pair.Local)
-        if ($rel -eq 'same') { return ("{0} is already synced (as '{1}')." -f $Path, $pair.Name) }
-        if ($rel -eq 'inside') { return ("{0} is inside {1}, which is already synced (as '{2}')." -f $Path, $pair.Local, $pair.Name) }
-        if ($rel -eq 'contains') { return ("{0} contains {1}, which is already synced (as '{2}'). Remove that folder from syncing first, or choose another folder." -f $Path, $pair.Local, $pair.Name) }
-    }
-    foreach ($priv in @(@($Config['PrivatePaths']) | Where-Object { $_ })) {
-        $rel = Get-GuiFolderRelation $Path ([string]$priv.Path)
-        if ($rel -eq 'same') { return ('{0} is an encrypted folder; it is synced locked with your recovery key, so it cannot also be synced unencrypted.' -f $Path) }
-        if ($rel -eq 'inside') { return ('{0} is inside the encrypted folder {1}; it cannot also be synced unencrypted.' -f $Path, $priv.Path) }
-    }
+function Get-GuiAddRefusal {
+    # Plain-words reason why $Path cannot be added as -Kind ('pair' synced, 'private' encrypted), or $null when it
+    # can (first match wins): a drive root; the same as, inside or around LocalHolding, StateDir or -RepoRoot (the
+    # app's own folder); the same path as a stopped configured folder, a synced one or an encrypted one
+    # (-SamePrivateOk: an encrypted folder added as encrypted again is no refusal, private.add then only confirms
+    # it again); inside a stopped folder. Every other nesting is allowed. Messages name PC paths: for the app only,
+    # never for a log.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [string]$RepoRoot, [switch]$SamePrivateOk)
+    $canon = $Path
+    try { $canon = ConvertTo-MirrorPath $Path } catch { }
+    if ($canon -match '^[A-Za-z]:\\?$') { return ('{0} is a whole drive. Choose a folder on it.' -f $Path) }
     $lh = [string]$Config['LocalHolding']
     if ($lh -and $null -ne (Get-GuiFolderRelation $Path $lh)) {
-        return ("{0} overlaps {1}, where PikPak Sync keeps deleted files. Choose another folder." -f $Path, $lh)
+        return ('{0} overlaps {1}, where PikPak Sync keeps deleted files. Choose another folder.' -f $Path, $lh)
     }
+    foreach ($own in @([string]$Config['StateDir'], $RepoRoot)) {
+        if ([string]::IsNullOrWhiteSpace($own)) { continue }
+        if ($null -ne (Get-GuiFolderRelation $Path $own)) {
+            return ('{0} overlaps {1}, where PikPak Sync keeps its own files. Choose another folder.' -f $Path, $own)
+        }
+    }
+    $key = Get-GuiPrefixKey $Path
+    $entries = @(Get-TreeEntries -Config $Config)
+    $same = @($entries | Where-Object { $_.Key -eq $key })
+    foreach ($t in $same) {
+        if ($t.Stopped) { return ("{0} is set up already (as '{1}') and stopped. Use Start sync on its row on Home." -f $Path, [string]$t.Entry['Name']) }
+    }
+    foreach ($t in @($same | Where-Object { $_.Kind -eq 'pair' })) {
+        if ($Kind -eq 'pair') { return ("{0} is already synced (as '{1}')." -f $Path, [string]$t.Entry['Name']) }
+        return ('{0} is synced now. Use Make encrypted on its row on Home, so it is synced one last time first.' -f $Path)
+    }
+    foreach ($t in @($same | Where-Object { $_.Kind -eq 'private' })) {
+        if ($Kind -eq 'pair') { return ('{0} is an encrypted folder; it is synced locked with your recovery key, so it cannot also be synced unencrypted.' -f $Path) }
+        if (-not $SamePrivateOk) { return ('{0} is already an encrypted folder.' -f $Path) }
+    }
+    # Inside a stopped folder: named by the top-most enclosing folder that is stopped itself.
+    $top = $null
+    foreach ($t in $entries) {
+        if (-not [bool]$t.Entry['Stopped']) { continue }
+        if ($t.Key.Length -ge $key.Length -or -not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
+        if ($null -eq $top -or $t.Key.Length -lt $top.Key.Length) { $top = $t }
+    }
+    if ($null -ne $top) { return ('{0} is inside {1}, which is stopped. Use Start sync on {1} first.' -f $Path, $top.Local) }
     $null
+}
+
+# ----- folders.add: set-up subfolders recorded with the folder ---------------------------------------
+# A folder below the one being added whose ID file says it was set up as the other kind is recorded as a folder of
+# its own kind, in the same save, so adding a parent never changes a folder's kind.
+
+function Get-GuiAddRecordPlan {
+    # What adding $Path as -Kind records: @{ Record (Get-AddTreePlan items); Inside; Problem (why the add is refused,
+    # or $null: Record is then empty) }. -Scan: a Find-SetUpFolders result. -OwnIds: the IDs of the folder itself (a
+    # found folder with one of them is a copy of it). Problem names PC paths: for the app only, never for a log.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [Parameter(Mandatory)][hashtable]$Scan, [string[]]$OwnIds)
+    $own = @{}
+    foreach ($i in @($OwnIds)) { if (-not [string]::IsNullOrWhiteSpace($i)) { $own[$i.ToLowerInvariant()] = $true } }
+    foreach ($f in @($Scan.Items)) {
+        if ($null -eq $f -or [string]::IsNullOrEmpty([string]$f.Id)) { continue }
+        if ($own.ContainsKey(([string]$f.Id).ToLowerInvariant())) {
+            return @{ Record = @(); Inside = @(); Problem = ('{0} has the same ID as {1}. Add {0} on its own first to choose what to do.' -f [string]$f.Path, $Path) }
+        }
+    }
+    $plan = Get-AddTreePlan -Config $Config -Path $Path -Kind $Kind -Found @($Scan.Items)
+    @{ Record = @($plan.Record); Inside = @($plan.Inside); Problem = $plan.Problem }
+}
+
+function Get-GuiAddRecords {
+    # folders.add: scans $Path and returns the records to save with it (refused when the plan has a Problem). Warns
+    # (Ctx.Warning) when not every folder could be checked; only what was found is recorded. Emitted unrolled.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Kind, [string]$Id)
+    $scan = Find-SetUpFolders -Path $Path
+    $ids = @($Id)
+    $m = Read-GuiValidMarker -Path $Path
+    if ($null -ne $m) { $ids += [string]$m.Id }
+    $plan = Get-GuiAddRecordPlan -Config $Ctx.Config -Path $Path -Kind $Kind -Scan $scan -OwnIds $ids
+    if ($null -ne $plan.Problem) { throw (New-GuiException 'refused' $plan.Problem) }
+    if (-not $scan.Complete) { $Ctx.Warning = 'Not every folder inside this folder could be checked for folders that were set up before.' }
+    @($plan.Record)
+}
+
+function Add-GuiRecordEntries {
+    # Appends a raw config entry to -Raw for each of -Records (Get-AddTreePlan Record items), named uniquely against
+    # what -Raw holds (the folder being added and the records before it): a synced folder as New-MirrorPair makes
+    # it, an encrypted one named as private.add names it; each with the ID from its ID file (a new one when it has
+    # none) and Stopped when it lies inside a stopped folder. Emits the entries unrolled.
+    param([Parameter(Mandatory)][hashtable]$Raw, [object[]]$Records)
+    foreach ($r in @($Records | Where-Object { $_ })) {
+        $id = [string]$r.Id
+        if ([string]::IsNullOrWhiteSpace($id)) { $id = New-FolderId }
+        if ([string]$r.Kind -eq 'private') {
+            $e = @{ Path = [string]$r.Path; Name = (New-ConversionPrivateName -Config $Raw -Path ([string]$r.Path)); Id = $id }
+            if ($r.Stopped) { $e['Stopped'] = $true }
+            $Raw['PrivatePaths'] = @(@($Raw['PrivatePaths']) | Where-Object { $_ }) + @($e)
+        }
+        else {
+            $e = New-MirrorPair -Path ([string]$r.Path) -Config $Raw
+            $e['Id'] = $id
+            if ($r.Stopped) { $e['Stopped'] = $true }
+            $Raw['Pairs'] = @(@($Raw['Pairs']) | Where-Object { $_ }) + @($e)
+        }
+        $e
+    }
+}
+
+function Get-GuiRecordPreview {
+    # The preview line of each recorded entry (raw entries: a synced one has Local). Emitted unrolled.
+    param([object[]]$Entries)
+    foreach ($e in @($Entries | Where-Object { $_ })) {
+        if ($e.ContainsKey('Local')) { 'Would also set up {0} as a synced folder: its ID file says it was set up that way.' -f [string]$e['Local'] }
+        else { 'Would also set up {0} as an encrypted folder: its ID file says it was set up that way.' -f [string]$e['Path'] }
+    }
+}
+
+function Get-GuiLongPaths {
+    # The folders among $Path (added as -Kind) and -Records whose longest bisync listing file name would pass
+    # $script:ListingNameLimit: @{ path; length } each, emitted unrolled. Worked out on the config plus those
+    # entries; a folder whose place cannot be had is left out.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [object[]]$Records)
+    $probe = @{} + $Config
+    $probe['Pairs'] = @(@($Config['Pairs']) | Where-Object { $_ })
+    $probe['PrivatePaths'] = @(@($Config['PrivatePaths']) | Where-Object { $_ })
+    if ($Kind -eq 'pair') {
+        $chosen = New-MirrorPair -Path $Path -Config $probe
+        $probe['Pairs'] = @($probe['Pairs']) + @($chosen)
+    }
+    else {
+        $chosen = @{ Path = (ConvertTo-MirrorPath $Path); Name = (New-ConversionPrivateName -Config $probe -Path $Path) }
+        $probe['PrivatePaths'] = @($probe['PrivatePaths']) + @($chosen)
+    }
+    $all = @(@($chosen) + @(Add-GuiRecordEntries -Raw $probe -Records $Records))
+    foreach ($e in $all) {
+        $len = $null
+        try {
+            if ($e.ContainsKey('Local')) { $f = New-SyncFolder -Config $probe -Pair $e; $where = [string]$e['Local'] }
+            else { $f = New-SyncFolder -Config $probe -Private $e; $where = [string]$e['Path'] }
+            $len = Get-FolderListingNameLength -Config $probe -Folder $f
+        }
+        catch { $len = $null }
+        if ($null -ne $len -and $len -gt $script:ListingNameLimit) { @{ path = $where; length = [int]$len } }
+    }
+}
+
+function Write-GuiRecordLog {
+    # One log line per recorded entry. Only a synced folder outside every encrypted folder (in -Raw, the saved
+    # config) is named by its PC path; an encrypted folder and a folder inside one never are.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][hashtable]$Raw, [object[]]$Entries)
+    $privKeys = @(@($Raw['PrivatePaths']) | Where-Object { $_ } | ForEach-Object { Get-GuiPrefixKey ([string]$_['Path']) })
+    foreach ($e in @($Entries | Where-Object { $_ })) {
+        if (-not $e.ContainsKey('Local')) { Write-GuiLog $Ctx.Config 'Recorded an encrypted folder found inside the added folder.'; continue }
+        $k = Get-GuiPrefixKey ([string]$e['Local'])
+        $inEnc = @($privKeys | Where-Object { $k.Length -gt $_.Length -and $k.StartsWith($_, [StringComparison]::Ordinal) }).Count -gt 0
+        if ($inEnc) { Write-GuiLog $Ctx.Config 'Recorded a synced folder found inside an encrypted folder.' }
+        else { Write-GuiLog $Ctx.Config ('Recorded {0} as a synced folder found inside the added folder.' -f [string]$e['Local']) }
+    }
 }
 
 function Invoke-GuiActionFoldersAdd {
@@ -618,16 +757,8 @@ function Invoke-GuiActionFoldersAdd {
     if ($enc -is [bool] -and $enc) {
         # Add as an encrypted folder: every refusal of private.add applies. A folder that is already synced
         # (or already encrypted) is changed with folders.convert, never silently from here.
-        foreach ($pair in @(@($Ctx.Config['Pairs']) | Where-Object { $_ })) {
-            if ((Get-GuiFolderRelation $p ([string]$pair.Local)) -eq 'same') {
-                throw (New-GuiException 'refused' ("{0} is already synced (as '{1}'). Use 'Make encrypted' on its row to change it." -f $p, $pair.Name))
-            }
-        }
-        foreach ($priv in @(@($Ctx.Config['PrivatePaths']) | Where-Object { $_ })) {
-            if ((Get-GuiFolderRelation $p ([string]$priv.Path)) -eq 'same') {
-                throw (New-GuiException 'refused' ('{0} is already an encrypted folder.' -f $p))
-            }
-        }
+        $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind 'private' -RepoRoot $Ctx.RepoRoot
+        if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
         # Inside a synced folder the files are already in PikPak, readable: the add from Settings (reviewed) has
         # shown that copy in its box first; from Home it is refused.
         $rv = Get-GuiArg $Ctx 'reviewed' $false
@@ -638,9 +769,15 @@ function Invoke-GuiActionFoldersAdd {
                 }
             }
         }
+        if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
         $ident = Resolve-GuiAddIdentity -Ctx $Ctx -Path $p -Encrypted $true
-        $name = Resolve-GuiAddPrivateName -Ctx $Ctx -Raw (Get-RawMirrorConfig -Path $Ctx.ConfigPath) -Path $p -NewId $ident.NewId
-        $r = Invoke-GuiActionPrivateAdd -Ctx $Ctx -UseName $name -UseId $ident.Id
+        $raw0 = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+        $name = Resolve-GuiAddPrivateName -Ctx $Ctx -Raw $raw0 -Path $p -NewId $ident.NewId
+        $records = @(Get-GuiAddRecords -Ctx $Ctx -Path $p -Kind 'private' -Id $ident.Id)
+        $probe = @{} + $raw0
+        $probe['PrivatePaths'] = @(@($raw0['PrivatePaths']) | Where-Object { $_ }) + @(@{ Path = $p; Name = $name })
+        $entries = @(Add-GuiRecordEntries -Raw $probe -Records $records)
+        $r = Invoke-GuiActionPrivateAdd -Ctx $Ctx -UseName $name -UseId $ident.Id -Records $entries
         $now = Get-RawMirrorConfig -Path $Ctx.ConfigPath
         $out = @{ pairs = (Get-GuiPairList $now); encrypted = $true; saved = [bool]$r.saved }
         if ($r.ContainsKey('preview')) { $out['preview'] = $r.preview }
@@ -655,24 +792,33 @@ function Invoke-GuiActionFoldersAdd {
         }
         return $out
     }
-    $why = Get-GuiPairOverlapMessage -Config $Ctx.Config -Path $p
+    $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind 'pair' -RepoRoot $Ctx.RepoRoot
     if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
     if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
     $ident = Resolve-GuiAddIdentity -Ctx $Ctx -Path $p -Encrypted $false
-    if ($ident.NewId -or $ident.Rewrite) { Assert-GuiNotSyncing $Ctx }
+    $records = @(Get-GuiAddRecords -Ctx $Ctx -Path $p -Kind 'pair' -Id $ident.Id)
+    if ($ident.NewId -or $ident.Rewrite -or $records.Count -gt 0) { Assert-GuiNotSyncing $Ctx }
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     $pair = New-MirrorPair -Path $p -Config $raw
     $pair['Remote'] = Resolve-GuiAddRemote -Ctx $Ctx -Raw $raw -Path $p -NewId $ident.NewId
     $pair['Id'] = $ident.Id
     $raw['Pairs'] = @(@($raw['Pairs']) | Where-Object { $_ }) + @($pair)
+    $entries = @(Add-GuiRecordEntries -Raw $raw -Records $records)
+    # An encrypted folder recorded here needs the recovery key, and its confirmation after the save.
+    $withPrivate = @($entries | Where-Object { -not $_.ContainsKey('Local') }).Count -gt 0
+    if ($withPrivate) { Assert-GuiPrivateRemote $Ctx }
     Save-GuiConfig -Ctx $Ctx -Config $raw
     if (Test-GuiPreview $Ctx) {
         $lines = @(("Would sync {0} as '{1}' (PikPak folder {2}/{3})." -f $pair.Local, $pair.Name, $raw['MirrorRoot'], $pair.Remote))
         if ($ident.NewId) { $lines += ('Would give {0} a new ID and rewrite its ID file.' -f $p); $lines += 'Would check PikPak first that this new place is free; if it is taken there, the next free name is used.' }
         elseif ($ident.Rewrite) { $lines += ('Would replace the ID in the ID file of {0} with the one in PikPak.' -f $p) }
+        $lines += @(Get-GuiRecordPreview -Entries $entries)
+        if ($withPrivate) { $lines += 'Would record that you confirmed the encrypted folders.' }
         return @{ pairs = (Get-GuiPairList $raw); preview = $lines }
     }
     if ($ident.NewId -or $ident.Rewrite) { Write-GuiEntryMarker -Ctx $Ctx -Kind 'pair' -Name $pair.Name -Local $p -Remote $pair.Remote -Id $ident.Id }
+    Write-GuiRecordLog -Ctx $Ctx -Raw $raw -Entries $entries
+    if ($withPrivate) { Save-GuiPrivateConfirmation $Ctx }
     Get-GuiPairList (Get-RawMirrorConfig -Path $Ctx.ConfigPath)
 }
 
@@ -1221,34 +1367,16 @@ function Save-GuiPrivateConfirmation {
     }
 }
 
-function Get-GuiPrivateOverlapMessage {
-    # Plain-words reason why $Path cannot become an encrypted folder (the private.add rules), or $null. The same
-    # path as an existing encrypted folder is not refused here: private.add then only confirms it again.
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path)
-    foreach ($priv in @(@($Config['PrivatePaths']) | Where-Object { $_ })) {
-        $rel = Get-GuiFolderRelation $Path ([string]$priv.Path)
-        if ($rel -eq 'inside') { return ('{0} is already inside the encrypted folder {1}.' -f $Path, $priv.Path) }
-        if ($rel -eq 'contains') { return ('{0} contains the encrypted folder {1}. Remove that one from the encrypted folders first.' -f $Path, $priv.Path) }
-    }
-    foreach ($pair in @(@($Config['Pairs']) | Where-Object { $_ })) {
-        $rel = Get-GuiFolderRelation $Path ([string]$pair.Local)
-        # A synced folder is changed with folders.convert (synced one last time first), never switched here.
-        if ($rel -eq 'same') { return ('{0} is synced now. Use Make encrypted on its row on Home, so it is synced one last time first.' -f $Path) }
-        if ($rel -eq 'contains') { return ("{0} contains {1}, which is synced unencrypted (as '{2}'). Remove that folder from syncing first." -f $Path, $pair.Local, $pair.Name) }
-    }
-    $lh = [string]$Config['LocalHolding']
-    if ($lh -and $null -ne (Get-GuiFolderRelation $Path $lh)) { return ('{0} overlaps {1}, where PikPak Sync keeps deleted files.' -f $Path, $lh) }
-    $null
-}
-
 function Invoke-GuiActionPrivateAdd {
     # -UseName / -UseId: set by folders.add (a reconnect or a new ID); private.add itself names the folder after its leaf.
-    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$UseName, [string]$UseId)
+    # -Records: raw config entries folders.add records with the folder (set-up subfolders of the other kind), saved
+    # in the same save.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$UseName, [string]$UseId, [object[]]$Records)
     $cfg = $Ctx.Config
     $p = Get-GuiPathArg $Ctx
     if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
     Assert-GuiNotSyncing $Ctx
-    $why = Get-GuiPrivateOverlapMessage -Config $cfg -Path $p
+    $why = Get-GuiAddRefusal -Config $cfg -Path $p -Kind 'private' -RepoRoot $Ctx.RepoRoot -SamePrivateOk
     if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
     $already = (@(@($cfg['PrivatePaths']) | Where-Object { $_ -and (Get-GuiFolderRelation $p ([string]$_.Path)) -eq 'same' }).Count -gt 0)
     Assert-GuiPrivateRemote $Ctx
@@ -1279,11 +1407,18 @@ function Invoke-GuiActionPrivateAdd {
         $entry['Id'] = $newEntryId
         $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + @($entry)
         $preview += ("Would make {0} an encrypted folder (locked with your recovery key) as '{1}'." -f $p, $name)
+        $recs = @($Records | Where-Object { $_ })
+        foreach ($e in $recs) {
+            if ($e.ContainsKey('Local')) { $raw['Pairs'] = @(@($raw['Pairs']) | Where-Object { $_ }) + @($e) }
+            else { $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + @($e) }
+        }
+        $preview += @(Get-GuiRecordPreview -Entries $recs)
     }
     $preview += 'Would record that you confirmed the encrypted folders.'
     Save-GuiConfig -Ctx $Ctx -Config $raw
     if (Test-GuiPreview $Ctx) { return @{ saved = $false; preview = $preview } }
     if ($rewriteMarker) { Write-GuiEntryMarker -Ctx $Ctx -Kind 'private' -Name $name -Local $p -Id $newEntryId }
+    if (-not $already) { Write-GuiRecordLog -Ctx $Ctx -Raw $raw -Entries @($Records | Where-Object { $_ }) }
     Save-GuiPrivateConfirmation $Ctx
     @{ saved = $true; privatePaths = @(@((Get-RawMirrorConfig -Path $Ctx.ConfigPath)['PrivatePaths']) | Where-Object { $_ }) }
 }
@@ -1392,11 +1527,11 @@ function Find-GuiFolderById {
 }
 
 function ConvertTo-GuiConfiguredInfo {
-    # @{ name; private; path; exists } of a configured folder, or $null.
+    # @{ name; private; path; exists; stopped } of a configured folder (a Get-SyncFolders item), or $null.
     param($Folder)
     if ($null -eq $Folder) { return $null }
     $p = [string]$Folder.Local
-    @{ name = [string]$Folder.Name; private = ($Folder.Kind -eq 'private'); path = $p; exists = (Test-Path -LiteralPath $p -PathType Container) }
+    @{ name = [string]$Folder.Name; private = ($Folder.Kind -eq 'private'); path = $p; exists = (Test-Path -LiteralPath $p -PathType Container); stopped = [bool]$Folder.Stopped }
 }
 
 function Read-GuiValidMarker {
@@ -1439,13 +1574,16 @@ function Get-GuiNestedFolders {
 
 function Get-GuiPairRemoteUser {
     # The pair whose Remote is the same as, inside or around $Remote, or $null. $Except: a pair Name to skip.
+    # On the tree layout (folders nest, each place follows its path) only the same place counts.
     param([Parameter(Mandatory)][hashtable]$Config, [string]$Remote, [string]$Except)
     $k = (ConvertTo-RemoteKey $Remote) + '/'
     if ($k -eq '/') { return $null }
+    $tree = ([string]$Config['Layout'] -ceq 'tree')
     foreach ($pair in @(@($Config['Pairs']) | Where-Object { $_ })) {
         if ($Except -and [string]$pair.Name -ieq $Except) { continue }
         $o = (ConvertTo-RemoteKey ([string]$pair.Remote)) + '/'
         if ($o -eq '/') { continue }
+        if ($tree) { if ($k -eq $o) { return $pair } else { continue } }
         if ($k.StartsWith($o, [StringComparison]::Ordinal) -or $o.StartsWith($k, [StringComparison]::Ordinal)) { return $pair }
     }
     $null
@@ -1615,6 +1753,11 @@ function Get-GuiEarlierCopy {
         if ($x.Found -and -not $x.Marker.ContainsKey('Invalid')) { return @{ Failed = $false; Id = [string]$x.Marker.Id } }
         @{ Failed = $false; Id = $null }
     }
+    # On the tree layout an encrypted folder's place follows its path and reconcile moves encrypted folders by their
+    # IDs, so <PrivateRemote>: is not listed; a plain place counts only with an ID file there (without one the first
+    # sync merges it).
+    $tree = ([string]$cfg['Layout'] -ceq 'tree')
+    if ($Kind -eq 'encrypted' -and $tree) { return $none }
     if ($Kind -eq 'encrypted') {
         $leaf = New-ConversionPrivateName -Config @{ PrivatePaths = @() } -Path $Path
         if (@(@($cfg['PrivatePaths']) | Where-Object { $_ -and ([string]$_.Name).Trim() -ieq $leaf }).Count -gt 0) { return $none }
@@ -1630,6 +1773,14 @@ function Get-GuiEarlierCopy {
     $remote = (New-MirrorPair -Path $Path -Config $cfg).Remote
     if ($null -ne (Get-GuiPairRemoteUser -Config $cfg -Remote $remote)) { return $none }
     $place = Join-RemotePath ([string]$cfg.Remote) @([string]$cfg.MirrorRoot, $remote)
+    if ($tree) {
+        $x = ConvertTo-RemoteMarkerResult -Result (Invoke-GuiRclone -RcloneArgs @('cat', ($place.TrimEnd('/') + '/' + (Get-FolderMarkerName -Kind $fileKind))))
+        if ($x.Failed) { return $failed }
+        if (-not $x.Found) { return $none }
+        $tid = $null
+        if (-not $x.Marker.ContainsKey('Invalid')) { $tid = [string]$x.Marker.Id }
+        return @{ Pikpak = @{ remote = $place; name = $remote; matches = $false; id = $tid }; Failed = $false }
+    }
     $r = Invoke-GuiRclone -RcloneArgs @('lsf', $place, '--max-depth', '1')
     if ($r.ExitCode -eq 3) { return $none }
     if ($r.ExitCode -ne 0) { return $failed }
@@ -1657,6 +1808,22 @@ function Invoke-GuiActionFoldersIdentify {
     $out = @{
         path = $p; marker = $markerOut; case = 'new'; configured = $null; pikpak = $null
         kind = $kind; kindNote = $note; nested = $nested.Items; nestedComplete = $nested.Complete
+    }
+    # What is inside the folder for either kind it may be added as: one scan, two plans.
+    $scan = Find-SetUpFolders -Path $p
+    $own = @(); if ($null -ne $m) { $own = @([string]$m.Id) }
+    $out.insideByKind = @{}; $out.insideProblem = @{}; $out.longPaths = @{}
+    $out.insideComplete = [bool]$scan.Complete
+    foreach ($k in @(@{ Out = 'synced'; Kind = 'pair' }, @{ Out = 'encrypted'; Kind = 'private' })) {
+        $plan = Get-GuiAddRecordPlan -Config $Ctx.Config -Path $p -Kind $k.Kind -Scan $scan -OwnIds $own
+        $out.insideByKind[$k.Out] = @(foreach ($i in @($plan.Inside)) {
+                $rowKind = 'synced'; if ($i.Kind -eq 'private') { $rowKind = 'encrypted' }
+                $rowName = [string]$i.Name
+                if ([string]::IsNullOrEmpty($rowName)) { $rowName = Split-Path -Path ([string]$i.Path) -Leaf }
+                @{ path = [string]$i.Path; kind = $rowKind; name = $rowName; state = [string]$i.State }
+            })
+        $out.insideProblem[$k.Out] = $plan.Problem
+        $out.longPaths[$k.Out] = @(Get-GuiLongPaths -Config $Ctx.Config -Path $p -Kind $k.Kind -Records @($plan.Record))
     }
     # 1. Its ID is a configured folder's: moved (that path is gone) or a copy (it is still there).
     $owner = $null
@@ -1763,16 +1930,10 @@ function Get-GuiLocateRemote {
 function Assert-GuiLocatePath {
     # The add rules for a folder's new path, checked against the config without that folder.
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][hashtable]$Sel, [Parameter(Mandatory)][string]$Path)
-    if ($Path -match '^[A-Za-z]:\\?$') { throw (New-GuiException 'refused' ('{0} is a whole drive. Choose a folder on it.' -f $Path)) }
     $probe = @{} + $Ctx.Config
     $probe[$Sel.Key] = @(@($Ctx.Config[$Sel.Key]) | Where-Object { $_ -and [string]$_.Name -ine $Sel.Name })
-    if ($Sel.Key -eq 'Pairs') { $why = Get-GuiPairOverlapMessage -Config $probe -Path $Path }
-    else {
-        $why = Get-GuiPrivateOverlapMessage -Config $probe -Path $Path
-        foreach ($priv in @(@($probe['PrivatePaths']) | Where-Object { $_ })) {
-            if ($null -eq $why -and (Get-GuiFolderRelation $Path ([string]$priv.Path)) -eq 'same') { $why = '{0} is already an encrypted folder.' -f $Path }
-        }
-    }
+    $kind = 'pair'; if ($Sel.Key -ne 'Pairs') { $kind = 'private' }
+    $why = Get-GuiAddRefusal -Config $probe -Path $Path -Kind $kind -RepoRoot $Ctx.RepoRoot
     if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
 }
 
