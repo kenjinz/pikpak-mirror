@@ -38,7 +38,7 @@ async function locked(fn) {
 const p = text => h('p', { text });
 
 /** folders.add, marked reviewed when Settings' Add encrypted folder runs the flow. */
-const addCall = args => call('folders.add', fromSettings ? { ...args, reviewed: true } : args);
+const addCall = args => callFull('folders.add', fromSettings ? { ...args, reviewed: true } : args);
 const samePath = (a, b) => String(a || '').replace(/[\\/]+$/, '').toLowerCase() === String(b || '').replace(/[\\/]+$/, '').toLowerCase();
 
 /** A done line, or in preview mode what would have happened. */
@@ -62,18 +62,44 @@ async function measure(path) {
 
 const sizeWords = m => (m && m.text) || 'size not known';
 
-/** The folders with an ID file inside the chosen one, one line each. */
-function nestedList(nested) {
-  const items = asList(nested).map(n => {
+/**
+ * The set-up folders inside the chosen one (folders.identify insideByKind[kind]), one line each, then the notes
+ * under the list. Returns an array of nodes (empty when there is nothing to say).
+ */
+function insideList(rows, complete, problem) {
+  const items = asList(rows).map(n => {
     const kind = n.kind === 'encrypted' ? 'encrypted' : 'synced';
-    const name = (n.configured && n.configured.name) || n.name || baseName(n.path);
-    let tail = 'was synced before';
-    if (n.configured) tail = 'synced separately';
-    else if (n.kind === 'encrypted') tail = 'not synced; it is left out until you reconnect it';
-    return h('li', { text: 'Inside it: ' + name + ' (' + kind + ') ' + DASH + ' ' + tail });
+    const name = n.name || baseName(n.path);
+    let tail = '';
+    if (n.state === 'syncing') tail = 'set up on its own';
+    else if (n.state === 'paused') tail = 'paused';
+    else if (n.state === 'stopped') tail = 'stopped; it stays stopped';
+    else if (n.state === 'added') tail = 'its ID file says it was set up ' + kind + '; it is added ' + kind + ' too';
+    else if (n.state === 'added-stopped') tail = 'added ' + kind + ', and stopped like the folder it is in';
+    return h('li', { text: 'Inside it: ' + name + ' (' + kind + ')' + (tail ? ' ' + DASH + ' ' + tail : '') });
   });
-  return items.length ? h('ul', {}, items) : null;
+  return [
+    items.length ? h('ul', {}, items) : null,
+    complete === false ? h('p', { class: 'small', text: 'Not every folder inside could be checked.' }) : null,
+    problem ? h('p', { class: 'msg problem', text: String(problem) }) : null
+  ].filter(Boolean);
 }
+
+/** One problem line per folder whose sync list name would be too long (folders.identify longPaths[kind]). */
+function longPathLines(paths) {
+  return asList(paths).map(x => h('p', { class: 'msg problem',
+    text: 'The path ' + x.path + ' is too long to sync: its sync list name would be ' + x.length
+      + ' characters, and Windows allows 255. Choose a folder with a shorter path, or shorten the names above it.' }));
+}
+
+/** Everything the add box says about what lies inside the chosen folder when it is added as kind ('synced' | 'encrypted'). */
+function insideNotes(id, kind) {
+  const by = k => (id[k] && id[k][kind]) || null;
+  return [...insideList(by('insideByKind'), id.insideComplete, by('insideProblem')), ...longPathLines(by('longPaths'))];
+}
+
+/** The kind an add box adds the folder as (before the tick can change it). */
+const addKind = id => (fromSettings || id.kind === 'encrypted' ? 'encrypted' : 'synced');
 
 /** The status row (or configured folder) a box acts on: {name, private, path, insidePair}. */
 const fromRow = f => ({ name: f.Name, private: !!f.Private, path: f.Local || '', insidePair: !!f.InsidePair });
@@ -104,6 +130,77 @@ export function pauseFolder(f, pause) {
       await hooks.refresh();
     } catch (e) {
       say(MSG, messageOf(e, pause ? "That folder couldn't be paused. Try again." : "That folder couldn't be resumed. Try again."), 'problem');
+    }
+  });
+}
+
+// ===== Stop sync / Start sync / Remove from list ======================================================
+
+const normPath = s => String(s || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+/** The rows under folder f (their paths lie inside f's). */
+const rowsUnder = f => hooks.rows().filter(x => x !== f && normPath(x.Local).startsWith(normPath(f.Local) + '\\'));
+
+/** Stop sync: a box first; nothing is deleted and Start sync undoes it. */
+export function stopFolder(f) {
+  return locked(async () => {
+    say(MSG, '');
+    const n = rowsUnder(f).filter(x => !x.Stopped).length;
+    const body = [
+      p('Nothing is deleted: the folder stays on this PC, and its copy stays in PikPak.'),
+      p('New and changed files in it are no longer synced. It stays on Home, marked Stopped, so you can start it again.')
+    ];
+    if (n > 0) body.push(p('The ' + n + (n === 1 ? ' set-up folder inside it stops too.' : ' set-up folders inside it stop too.')));
+    const ok = await hooks.confirmBox({ title: 'Stop syncing ' + f.Name + '?', body, ok: 'Stop sync', danger: true });
+    if (!ok) return;
+    say(MSG, 'Stopping ' + f.Name + ELLIPSIS, 'busy');
+    try {
+      const r = await callFull('folders.stop', { name: f.Name, private: !!f.Private });
+      doneWithWarning(r, f.Name + ' is stopped. Nothing was deleted.');
+      await hooks.refresh();
+    } catch (e) {
+      say(MSG, messageOf(e, "That folder couldn't be stopped. Try again."), 'problem');
+    }
+  });
+}
+
+/** A done line (or the preview), followed by the call's warning when it has one (then it stays until replaced). */
+function doneWithWarning(r, doneText) {
+  if (sayResult(r.data, doneText) || !r.warning) return;
+  say(MSG, doneText + ' ' + r.warning, 'problem');
+}
+
+/** Start sync (all: also every stopped folder inside it). No box: the first sync merges both sides and deletes nothing. */
+export function startFolder(f, all) {
+  return locked(async () => {
+    say(MSG, 'Starting ' + f.Name + ELLIPSIS, 'busy');
+    try {
+      const r = await callFull('folders.start', { name: f.Name, private: !!f.Private, all: all === true });
+      const tail = ' The first sync merges both sides and deletes nothing.';
+      doneWithWarning(r, all === true ? f.Name + ' and the folders inside it are started.' + tail : f.Name + ' is started.' + tail);
+      await hooks.refresh();
+    } catch (e) {
+      say(MSG, messageOf(e, "That folder couldn't be started. Try again."), 'problem');
+    }
+  });
+}
+
+/** Remove from list (a stopped top-level folder): a box first; every file and ID file stays where it is. */
+export function forgetFolder(f) {
+  return locked(async () => {
+    say(MSG, '');
+    const ok = await hooks.confirmBox({
+      title: 'Remove ' + f.Name + ' from the list?',
+      body: [p('Nothing is deleted: the folder stays on this PC and its copy stays in PikPak. If you add it again, it keeps its kind.')],
+      ok: 'Remove from list'
+    });
+    if (!ok) return;
+    say(MSG, 'Removing ' + f.Name + ' from the list' + ELLIPSIS, 'busy');
+    try {
+      const r = await callFull('folders.forget', { name: f.Name, private: !!f.Private });
+      doneWithWarning(r, f.Name + ' is removed from the list. Nothing was deleted.');
+      await hooks.refresh();
+    } catch (e) {
+      say(MSG, messageOf(e, "That folder couldn't be removed from the list. Try again."), 'problem');
     }
   });
 }
@@ -254,10 +351,7 @@ async function sameIdBox({ a, b, fromIssue, encrypted = a.private, notes = [] })
   say(MSG, '');
   const line = (path, m) => h('li', {}, h('b', { text: path }), h('br'),
     h('span', { class: 'small', text: sizeWords(m) + (m.changed ? ', last changed ' + fmtDay(m.changed) : '') }));
-  // From the issue, "Keep A only" removes B's entry and "Switch to B" removes A's. An encrypted folder inside a
-  // synced folder can't stop syncing on its own (its files would be uploaded readable with that folder).
-  const blockedA = fromIssue && a.private && a.insidePair;
-  const blockedB = fromIssue && b.private && b.insidePair;
+  // From the issue, "Keep A only" stops B and "Switch to B" stops A (they stay on Home, marked Stopped).
   const choice = await hooks.chooseBox({
     title: 'Two folders have the same ID',
     body: [
@@ -266,12 +360,11 @@ async function sameIdBox({ a, b, fromIssue, encrypted = a.private, notes = [] })
         : "The folder you chose has the same ID as '" + a.name + "', which is synced from here:"),
       h('ul', {}, line(a.path, ma), line(b.path, mb)),
       fromIssue ? p('Switch to ' + b.path + ' stops syncing the other one; nothing is deleted.') : null,
-      ...notes,
-      blockedA || blockedB ? h('p', { class: 'small', text: 'An encrypted folder inside a synced folder keeps syncing; use Remove encryption on its row instead.' }) : null
+      ...notes
     ],
     choices: [
-      { key: 'keep', text: 'Keep ' + a.path + ' only', disabled: blockedB },
-      { key: 'switch', text: 'Switch to ' + b.path, disabled: blockedA },
+      { key: 'keep', text: 'Keep ' + a.path + ' only' },
+      { key: 'switch', text: 'Switch to ' + b.path },
       { key: 'both', text: 'Keep both' }
     ]
   });
@@ -286,15 +379,15 @@ async function sameIdBox({ a, b, fromIssue, encrypted = a.private, notes = [] })
   }
 }
 
-/** Stops syncing one configured folder of a same-ID pair (the existing remove actions). Nothing is deleted. */
+/** Stops one configured folder of a same-ID pair (folders.stop). Nothing is deleted. */
 async function stopEntry(e) {
-  say(MSG, 'Removing ' + e.name + ' from syncing' + ELLIPSIS, 'busy');
+  say(MSG, 'Stopping ' + e.name + ELLIPSIS, 'busy');
   try {
-    const r = await (e.private ? call('private.remove', { path: e.path }) : call('folders.remove', { name: e.name }));
-    sayResult(r, e.path + ' is no longer synced. Nothing was deleted.');
+    const r = await callFull('folders.stop', { name: e.name, private: !!e.private });
+    doneWithWarning(r, e.path + ' is stopped. Nothing was deleted.');
     await hooks.refresh();
   } catch (err) {
-    say(MSG, messageOf(err, "That folder couldn't be removed. Try again."), 'problem');
+    say(MSG, messageOf(err, "That folder couldn't be stopped. Try again."), 'problem');
   }
 }
 
@@ -334,7 +427,7 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
       sayResult(r, fresh.path + ' has a new ID. It is uploaded as a new folder from the next sync on.');
     } else if (keeper === 'a') {
       const r = await addCall({ path: b.path, encrypted, newId: true });
-      sayResult(r, b.path + ' is added with a new ID. It is uploaded as a new folder from the next sync on.');
+      doneWithWarning(r, b.path + ' is added with a new ID. It is uploaded as a new folder from the next sync on.');
     } else {
       // b takes over a's ID and place (a Locate that keeps the PikPak place), then a is added as a new folder.
       const r = await call('folders.locate', { name: a.name, private: a.private, path: b.path, movePikpak: false, force: false, alsoLocate: [] });
@@ -344,7 +437,7 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
         // The locate is done; a failed add must say plainly that a's old folder is not synced now.
         try {
           const r2 = await addCall({ path: a.path, encrypted, newId: true });
-          sayResult(r2, a.name + ' now uses ' + b.path + ', and ' + a.path + ' is added with a new ID. Both are synced from the next sync on.');
+          doneWithWarning(r2, a.name + ' now uses ' + b.path + ', and ' + a.path + ' is added with a new ID. Both are synced from the next sync on.');
         } catch (e2) {
           let why = messageOf(e2, 'it could not be added.');
           if (!/[.!?]$/.test(why)) why += '.';
@@ -433,6 +526,10 @@ async function identify(path, encrypted) {
 
 async function addByCase(id, size) {
   const c = id.configured;
+  if (id.case === 'copy' && c && samePath(c.path, id.path) && c.stopped) {
+    say(MSG, id.path + ' is set up already and stopped. Use Start sync on its row.', 'problem');
+    return;
+  }
   if (id.case === 'copy' && c && samePath(c.path, id.path)) {
     say(MSG, id.path + " is already synced (as '" + c.name + "').", 'problem');
     return;
@@ -448,11 +545,11 @@ async function addByCase(id, size) {
   return addNew(id, size);
 }
 
-/** Lines every add box shows under the question: the kind note, a PikPak check that failed, the nested folders. */
+/** Lines every add box shows under the question: the kind note, a PikPak check that failed, the folders inside. */
 const addNotes = id => [
   id.kindNote ? p(String(id.kindNote)) : null,
   id.warning ? h('p', { class: 'small', text: String(id.warning) }) : null,
-  nestedList(id.nested),
+  ...insideNotes(id, addKind(id)),
   ...asList(id.extraNotes)
 ];
 
@@ -462,12 +559,20 @@ async function addNew(id, size) {
   if (fromSettings) return addNewEncrypted(id, size);
   // The kind in the folder's ID file wins over the tick: then the tick shows it and can't be changed.
   const box = h('input', { type: 'checkbox', id: 'addEncrypted', checked: id.kind === 'encrypted', disabled: !!id.marker });
+  // What lies inside depends on the kind: it is listed again when the tick changes.
+  const inside = h('div', { id: 'addInside' });
+  const fillInside = () => inside.replaceChildren(...insideNotes(id, box.checked ? 'encrypted' : 'synced'));
+  fillInside();
+  box.addEventListener('change', fillInside);
   const ok = await hooks.confirmBox({
     title: 'Add this folder?',
     body: [
       h('p', {}, h('b', { text: id.path })),
       p('Size: ' + (size.text || 'not known') + '.'),
-      ...addNotes(id),
+      id.kindNote ? p(String(id.kindNote)) : null,
+      id.warning ? h('p', { class: 'small', text: String(id.warning) }) : null,
+      inside,
+      ...asList(id.extraNotes),
       h('label', { class: 'check' }, box,
         h('span', {}, h('b', { text: 'Encrypt this folder' }), h('br'),
           h('span', { class: 'small', text: "PikPak can't read it. Another app needs your recovery key to open the files." })))
@@ -507,7 +612,7 @@ async function addNewEncrypted(id, size) {
         ? p("This folder has the ID of the synced folder '" + c.name + "'. It will be added as a new encrypted folder with its own ID.")
         : wasSynced ? p('This folder was synced normally before. Encrypted, it gets a new ID; its old copy in PikPak stays where it is.') : null,
       id.warning ? h('p', { class: 'small', text: String(id.warning) }) : null,
-      nestedList(id.nested),
+      ...insideNotes(id, 'encrypted'),
       ...asList(id.extraNotes)
     ],
     ok: 'Make encrypted'
@@ -576,7 +681,7 @@ async function addWith(args, doneText) {
   say(MSG, 'Adding ' + args.path + ELLIPSIS, 'busy');
   try {
     const r = await addCall(args);
-    sayResult(r, doneText || (args.path + (args.encrypted ? ' is added as an encrypted folder.' : ' is added.') + ' It is synced from the next sync on.'));
+    doneWithWarning(r, doneText || (args.path + (args.encrypted ? ' is added as an encrypted folder.' : ' is added.') + ' It is synced from the next sync on.'));
     await hooks.refresh();
   } catch (e) {
     say(MSG, messageOf(e, "That folder couldn't be added. Try again."), 'problem');

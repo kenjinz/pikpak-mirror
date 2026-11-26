@@ -5,7 +5,7 @@
 
 import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPreviewAll } from './bridge.js';
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
-import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
+import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, startFolder, forgetFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
 import { pikpakTip, copyPikpakName } from './pikpak-name.js';
@@ -306,7 +306,13 @@ function rowButtons(f) {
     class: 'btn', text, disabled: off, title: off ? 'A sync is running. Try again when it has finished.' : null, onclick: fn
   });
   const out = [];
-  if (f.Paused) {
+  if (f.Stopped) {
+    // A folder inside a stopped one starts with it: no button (the row says which folder it is inside).
+    if (f.StoppedBy === null || f.StoppedBy === undefined) {
+      out.push(btn('Start sync', () => startFolder(f, false)));
+      if (f.StoppedInside > 0) out.push(btn('Start sync for all subfolders', () => startFolder(f, true)));
+    }
+  } else if (f.Paused) {
     out.push(btn('Resume', () => pauseFolder(f, false)));
   } else if (f.IssueKind === 'folder-duplicate-id') {
     out.push(btn('Choose' + ELLIPSIS, () => chooseSameId(f)));
@@ -340,11 +346,13 @@ function renderFolders() {
       class: 'btn btn-quiet more', text: '\u22EF', title: 'More', 'aria-label': 'Options for ' + f.Name,
       'aria-haspopup': 'menu', 'aria-expanded': 'false'
     });
-    const row = h('div', { class: f.Paused ? 'hrow paused' : 'hrow' },
+    const insideStopped = f.Stopped && f.StoppedBy !== null && f.StoppedBy !== undefined;
+    const row = h('div', { class: f.Paused || f.Stopped ? 'hrow paused' : 'hrow' },
       h('div', {},
         h('div', { class: 'fname' }, f.Name, f.Private ? [' ', pikpakTip(h('span', { class: 'pill wait', text: 'Encrypted' }), f.Name)] : null),
         h('div', { class: 'fpath', text: f.Local || '', title: f.Local || '' }),
-        f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
+        insideStopped ? h('div', { class: 'fissue warn', text: 'Inside ' + f.StoppedBy + ', which is stopped.' }) : null,
+        !insideStopped && f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
         rowButtons(f)),
       h('span', { class: pillClass(f.PillTone), text: f.Pill }),
       more);
@@ -361,23 +369,28 @@ function openFolderMenu(row, button, f) {
   // While a sync or a change runs, a second change or Repair would be refused anyway: show them off.
   const running = isRunning();
   const items = [['Open folder', () => openFolder(f.Local)]];
-  if (f.Private) items.push(['Copy PikPak folder name', () => copyPikpakFolder(f)]);
-  if (canRepair(f)) items.push(['Repair', () => repairFolder(f), null, running]);
-  // A paused folder can't be changed (the change syncs it one last time first): Resume it first.
-  if (!f.Paused) {
-    items.push(f.Private
-      ? ['Remove encryption', () => changeKind(f.Local, 'plain'), null, running]
-      : ['Make encrypted', () => changeKind(f.Local, 'encrypted'), null, running]);
-  }
-  items.push(['Give a new ID', () => giveNewId(f), null, running]);
-  items.push(f.Paused
-    ? ['Resume', () => pauseFolder(f, false), null, running]
-    : ['Pause syncing', () => pauseFolder(f, true), null, running]);
-  if (f.Private) {
-    // Inside a synced folder, "Stop syncing" would upload the files readable with that folder: only the job is offered.
-    if (!f.InsidePair) items.push(['Stop syncing', () => removeEncrypted(f), 'danger']);
+  if (f.Stopped) {
+    // A stopped folder offers only Start sync (not inside another stopped folder) and, at the top level, Remove from list.
+    if (f.StoppedBy === null || f.StoppedBy === undefined) {
+      items.push(['Start sync', () => startFolder(f, false), null, running]);
+      if (f.StoppedInside > 0) items.push(['Start sync for all subfolders', () => startFolder(f, true), null, running]);
+    }
+    if (f.TopLevel) items.push(['Remove from list', () => forgetFolder(f), null, running]);
   } else {
-    items.push(['Stop syncing', () => removeFolder(f), 'danger']);
+    if (f.Private) items.push(['Copy PikPak folder name', () => copyPikpakFolder(f)]);
+    if (canRepair(f)) items.push(['Repair', () => repairFolder(f), null, running]);
+    // A paused folder can't be changed (the change syncs it one last time first): Resume it first.
+    if (!f.Paused) {
+      items.push(f.Private
+        ? ['Remove encryption', () => changeKind(f.Local, 'plain'), null, running]
+        : ['Make encrypted', () => changeKind(f.Local, 'encrypted'), null, running]);
+    }
+    items.push(['Give a new ID', () => giveNewId(f), null, running]);
+    items.push(f.Paused
+      ? ['Resume', () => pauseFolder(f, false), null, running]
+      : ['Pause syncing', () => pauseFolder(f, true), null, running]);
+    if (f.StoppedInside > 0) items.push(['Start sync for all subfolders', () => startFolder(f, true), null, running]);
+    items.push(['Stop sync', () => stopFolder(f), 'danger', running]);
   }
   const menu = h('div', { class: 'menu', role: 'menu' }, items.map(([text, fn, cls, off]) =>
     h('button', {
@@ -416,39 +429,6 @@ async function openFolder(path) {
   }
 }
 
-async function removeFolder(f) {
-  if (home.configBusy) return;
-  const all = asList(home.status && home.status.Folders);
-  const pairs = all.filter(x => !x.Private);
-  // The last synced folder may go when an encrypted folder remains; only the very last folder is kept.
-  if (pairs.length <= 1 && all.length <= 1) {
-    say('foldersMsg', 'Keep at least one folder, or pause syncing instead.', 'problem');
-    return;
-  }
-  const ok = await confirmBox({
-    title: 'Stop syncing ' + f.Name + '?',
-    body: [
-      h('p', { text: 'Nothing is deleted: the folder stays on this PC, and its copy stays in PikPak.' }),
-      h('p', { text: 'New and changed files in it are no longer synced.' }),
-      h('p', { text: 'To stop for a while instead, use Pause syncing.' })
-    ],
-    ok: 'Stop syncing',
-    danger: true
-  });
-  if (!ok) return;
-  home.configBusy = true;
-  say('foldersMsg', 'Removing ' + f.Name + ' from syncing' + ELLIPSIS, 'busy');
-  try {
-    await call('folders.remove', { name: f.Name });
-    say('foldersMsg', f.Name + ' is no longer synced. Nothing was deleted.', 'done');
-    await pollStatus();
-  } catch (e) {
-    say('foldersMsg', messageOf(e, "That folder couldn't be removed. Try again."), 'problem');
-  } finally {
-    home.configBusy = false;
-  }
-}
-
 /**
  * Add an encrypted folder: also a folder inside a synced folder, which Add a folder can't take. A folder that is
  * synced already is changed instead (the Make encrypted box).
@@ -468,39 +448,6 @@ async function addEncrypted(btn) {
     else await addEncryptedFolder(path, 'foldersMsg');
   } finally {
     btn.disabled = false;
-  }
-}
-
-/** Stop syncing an encrypted folder (private.remove). Only for a folder that is not inside a synced folder (the menu hides it there). */
-async function removeEncrypted(f) {
-  if (home.configBusy) return;
-  const all = asList(home.status && home.status.Folders);
-  if (all.length <= 1) {
-    say('foldersMsg', 'Keep at least one folder, or pause syncing instead.', 'problem');
-    return;
-  }
-  const ok = await confirmBox({
-    title: 'Stop syncing ' + f.Name + '?',
-    body: [
-      h('p', { text: 'Nothing is deleted: the folder stays on this PC.' }),
-      h('p', { text: 'New and changed files in it are no longer synced.' }),
-      h('p', { text: 'Its encrypted copy stays in PikPak. You can reconnect it or delete it in Settings, under Encryption.' }),
-      h('p', { text: 'To stop for a while instead, use Pause syncing.' })
-    ],
-    ok: 'Stop syncing',
-    danger: true
-  });
-  if (!ok) return;
-  home.configBusy = true;
-  say('foldersMsg', 'Removing ' + f.Name + ' from syncing' + ELLIPSIS, 'busy');
-  try {
-    await call('private.remove', { path: f.Local });
-    say('foldersMsg', f.Name + ' is no longer synced separately. Nothing was deleted.', 'done');
-    await pollStatus();
-  } catch (e) {
-    say('foldersMsg', messageOf(e, "That folder couldn't be removed. Try again."), 'problem');
-  } finally {
-    home.configBusy = false;
   }
 }
 
