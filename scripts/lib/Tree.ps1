@@ -421,6 +421,116 @@ function Get-TreeRegionRoot {
     $null
 }
 
+function Get-AddTreePlan {
+    # What adding -Path as -Kind records so no set-up folder below it changes kind (pure: no rclone, no disk).
+    # -Found: Find-SetUpFolders items. Returns @{ Inside; Record; Problem }:
+    #   Record: @(@{ Path; Kind; Id; Stopped }) per found folder (parent first: segment count, then ordinal ignoring
+    #     case) whose kind differs from the kind it would get from the config plus the chosen folder plus the records
+    #     so far; Stopped when it lies inside a (effectively) stopped entry. A found folder at a configured path is
+    #     skipped.
+    #   Inside: @(@{ Path; Kind; Name; State; Configured }) for every configured entry strictly under -Path (State
+    #     'stopped' / 'paused' / 'syncing' from the effective flags, Name its config Name) and every record (State
+    #     'added' or 'added-stopped', Name $null), sorted by Path (ordinal, ignoring case).
+    #   Problem: $null, or why the add is refused (Record then empty): a found ID that a configured folder at another
+    #     path has, or two found folders with one ID.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind,
+        [AllowEmptyCollection()][object[]]$Found = @()
+    )
+    $chosen = ConvertTo-MirrorPath $Path
+    $chosenKey = ConvertTo-PrefixKey $chosen
+    $entries = @(Get-TreeEntries -Config $Config)
+    $under = { param($k) $k.Length -gt $chosenKey.Length -and $k.StartsWith($chosenKey, [StringComparison]::Ordinal) }
+
+    # found folders strictly below the chosen one, parent first
+    $cands = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($f in @($Found)) {
+        if ($null -eq $f -or [string]::IsNullOrWhiteSpace([string]$f.Path)) { continue }
+        $local = ConvertTo-MirrorPath ([string]$f.Path)
+        $key = ConvertTo-PrefixKey $local
+        if (-not (& $under $key)) { continue }
+        $id = $null
+        if (-not [string]::IsNullOrEmpty([string]$f.Id)) { $id = ([string]$f.Id).ToLowerInvariant() }
+        $cands.Add(@{ Path = $local; Key = $key; Kind = [string]$f.Kind; Id = $id; Segs = @($local.Split('\') | Where-Object { $_.Length -gt 0 }).Count })
+    }
+    $count = $cands.Count
+    $sortKeys = New-Object 'string[]' $count
+    $order = New-Object 'int[]' $count
+    for ($n = 0; $n -lt $count; $n++) { $sortKeys[$n] = ('{0:D5}|{1}' -f $cands[$n].Segs, $cands[$n].Path); $order[$n] = $n }
+    [Array]::Sort($sortKeys, $order, [StringComparer]::OrdinalIgnoreCase)
+    $sorted = @(foreach ($n in $order) { $cands[$n] })
+
+    $records = New-Object System.Collections.Generic.List[hashtable]
+    $problem = $null
+    $seen = @{}
+    foreach ($c in $sorted) {
+        if ($null -eq $c.Id) { continue }
+        foreach ($t in $entries) {
+            $eid = [string]$t.Entry['Id']
+            if ([string]::IsNullOrEmpty($eid) -or $eid.ToLowerInvariant() -ne $c.Id -or $t.Key -eq $c.Key) { continue }
+            $problem = "{0} has the same ID as '{1}'. Add {0} on its own first to choose what to do." -f $c.Path, [string]$t.Entry['Name']
+            break
+        }
+        if ($null -ne $problem) { break }
+        if ($seen.ContainsKey($c.Id)) {
+            $problem = '{0} and {1} have the same ID. Add each on its own first to choose what to do.' -f $seen[$c.Id], $c.Path
+            break
+        }
+        $seen[$c.Id] = $c.Path
+    }
+
+    if ($null -eq $problem) {
+        $configuredKeys = @{}
+        foreach ($t in $entries) { $configuredKeys[$t.Key] = $true }
+        foreach ($c in $sorted) {
+            if ($configuredKeys.ContainsKey($c.Key)) { continue }
+            # the tree as it would be: the config, the chosen folder and the records so far
+            $pairs = New-Object System.Collections.Generic.List[object]
+            $privs = New-Object System.Collections.Generic.List[object]
+            foreach ($e in @($Config['Pairs'])) { if ($null -ne $e) { $pairs.Add($e) } }
+            foreach ($e in @($Config['PrivatePaths'])) { if ($null -ne $e) { $privs.Add($e) } }
+            foreach ($r in (@(@{ Path = $chosen; Kind = $Kind; Stopped = $false }) + $records.ToArray())) {
+                if ($r.Kind -eq 'private') { $privs.Add(@{ Path = $r.Path; Stopped = $r.Stopped }) }
+                else { $pairs.Add(@{ Local = $r.Path; Stopped = $r.Stopped }) }
+            }
+            $tree = @(Get-TreeEntries -Config @{ Pairs = $pairs.ToArray(); PrivatePaths = $privs.ToArray() })
+            if ((Get-TreeKindOf -Entries $tree -Key $c.Key) -eq $c.Kind) { continue }
+            $stopped = $false
+            foreach ($t in $tree) {
+                if ($t.Stopped -and $c.Key.StartsWith($t.Key, [StringComparison]::Ordinal)) { $stopped = $true; break }
+            }
+            $records.Add(@{ Path = $c.Path; Kind = $c.Kind; Id = $c.Id; Stopped = $stopped })
+        }
+    }
+
+    $inside = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($t in $entries) {
+        if (-not (& $under $t.Key)) { continue }
+        $state = 'syncing'
+        if ($t.Stopped) { $state = 'stopped' } elseif ($t.Paused) { $state = 'paused' }
+        $inside.Add(@{ Path = $t.Local; Kind = $t.Kind; Name = [string]$t.Entry['Name']; State = $state; Configured = $true })
+    }
+    foreach ($r in $records) {
+        $state = 'added'
+        if ($r.Stopped) { $state = 'added-stopped' }
+        $inside.Add(@{ Path = $r.Path; Kind = $r.Kind; Name = $null; State = $state; Configured = $false })
+    }
+    $iCount = $inside.Count
+    $iKeys = New-Object 'string[]' $iCount
+    $iOrder = New-Object 'int[]' $iCount
+    for ($n = 0; $n -lt $iCount; $n++) { $iKeys[$n] = [string]$inside[$n].Path; $iOrder[$n] = $n }
+    [Array]::Sort($iKeys, $iOrder, [StringComparer]::OrdinalIgnoreCase)
+
+    @{
+        Inside  = @(foreach ($n in $iOrder) { $inside[$n] })
+        Record  = $records.ToArray()
+        Problem = $problem
+    }
+}
+
 function Get-SyncRegions {
     # The Get-SyncFolders items (same order) that are region roots (Test-TreeRegionRoot). Each gets Excludes: one
     # @{ PcRel; EncLeaf; Encrypted } per entry strictly inside it that is a region root of the other kind or is

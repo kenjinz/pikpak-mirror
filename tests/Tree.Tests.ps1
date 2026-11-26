@@ -563,3 +563,106 @@ Describe 'Tree: region of an entry' {
         Get-TreeRegionRoot -TreeEntry (@($t | Where-Object { $_.Entry.Name -eq 'Q' })[0]) | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Tree: Get-AddTreePlan' {
+    BeforeAll {
+        $script:empty = @{ Pairs = @(); PrivatePaths = @() }
+    }
+    It 'records a set-up subfolder of the other kind, not one of the same kind' {
+        $idL = New-FolderId; $idS = New-FolderId
+        $found = @(@{ Path = 'D:\Parent\Lock'; Kind = 'private'; Id = $idL; Name = $null },
+                   @{ Path = 'D:\Parent\Same'; Kind = 'pair'; Id = $idS; Name = $null })
+        $p = Get-AddTreePlan -Config @{ Pairs = @(); PrivatePaths = @() } -Path 'D:\Parent' -Kind 'pair' -Found $found
+        @($p.Record).Count | Should -Be 1; $p.Record[0].Path | Should -Be 'D:\Parent\Lock'; $p.Record[0].Kind | Should -Be 'private'
+        $p.Record[0].Id | Should -Be $idL; $p.Record[0].Stopped | Should -BeFalse
+        @($p.Inside | ForEach-Object { $_.State }) | Should -Be @('added')
+        $p.Inside[0].Path | Should -Be 'D:\Parent\Lock'
+        $p.Inside[0].Kind | Should -Be 'private'
+        $p.Inside[0].Name | Should -BeNullOrEmpty
+        $p.Inside[0].Configured | Should -BeFalse
+        $p.Problem | Should -BeNullOrEmpty
+    }
+    It 'a plain folder set up inside a recorded encrypted one is recorded too (parent first)' {
+        $found = @(@{ Path = 'D:\Parent\Lock\Open'; Kind = 'pair'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Parent\Lock'; Kind = 'private'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Parent\Lock\Deep'; Kind = 'private'; Id = (New-FolderId); Name = $null })
+        $p = Get-AddTreePlan -Config $empty -Path 'D:\Parent' -Kind 'pair' -Found $found
+        @($p.Record | ForEach-Object { $_.Path }) | Should -Be @('D:\Parent\Lock', 'D:\Parent\Lock\Open')
+        @($p.Record | ForEach-Object { $_.Kind }) | Should -Be @('private', 'pair')
+        @($p.Inside | ForEach-Object { $_.Path }) | Should -Be @('D:\Parent\Lock', 'D:\Parent\Lock\Open')
+        # without the encrypted parent recorded, the plain folder is the kind it would get anyway
+        $p2 = Get-AddTreePlan -Config $empty -Path 'D:\Parent' -Kind 'pair' -Found @($found[0])
+        @($p2.Record).Count | Should -Be 0
+        @($p2.Inside).Count | Should -Be 0
+    }
+    It 'lists configured entries under the folder with their state, and skips found items that are configured' {
+        $idLock = New-FolderId
+        $cfg = @{
+            Pairs        = @(@{ Name = 'Q'; Local = 'D:\Parent\Q'; Remote = 'D/Parent/Q'; Priority = 1; Stopped = $true; Paused = $true },
+                             @{ Name = 'Out'; Local = 'D:\Other'; Remote = 'D/Other'; Priority = 1 },
+                             @{ Name = 'Top'; Local = 'D:\'; Remote = 'D'; Priority = 1 })
+            PrivatePaths = @(@{ Name = 'Lock'; Path = 'd:\parent\lock'; Paused = $true; Id = $idLock },
+                             @{ Name = 'K'; Path = 'D:\Parent\K' })
+        }
+        $found = @(@{ Path = 'D:\Parent\Lock'; Kind = 'private'; Id = $idLock; Name = $null },
+                   @{ Path = 'D:\Parent\K'; Kind = 'pair'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Parent\Lock\Open'; Kind = 'pair'; Id = (New-FolderId); Name = $null })
+        $p = Get-AddTreePlan -Config $cfg -Path 'D:\Parent' -Kind 'pair' -Found $found
+        $p.Problem | Should -BeNullOrEmpty
+        @($p.Record | ForEach-Object { $_.Path }) | Should -Be @('D:\Parent\Lock\Open')
+        $p.Record[0].Stopped | Should -BeFalse
+        @($p.Inside | ForEach-Object { $_.State }) | Should -Be @('syncing', 'paused', 'added', 'stopped')
+        @($p.Inside | ForEach-Object { $_.Name }) | Should -Be @('K', 'Lock', $null, 'Q')
+        @($p.Inside | ForEach-Object { $_.Configured }) | Should -Be @($true, $true, $false, $true)
+        @($p.Inside | ForEach-Object { $_.Kind }) | Should -Be @('private', 'private', 'pair', 'pair')
+    }
+    It 'a folder recorded inside a stopped entry is recorded stopped (added-stopped)' {
+        $cfg = @{ Pairs = @(); PrivatePaths = @(@{ Name = 'Lock'; Path = 'D:\Parent\Lock'; Stopped = $true }) }
+        $found = @(@{ Path = 'D:\Parent\Lock\Open'; Kind = 'pair'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Parent\Lock\Open\Safe'; Kind = 'private'; Id = (New-FolderId); Name = $null })
+        $p = Get-AddTreePlan -Config $cfg -Path 'D:\Parent' -Kind 'pair' -Found $found
+        @($p.Record | ForEach-Object { $_.Stopped }) | Should -Be @($true, $true)
+        @($p.Inside | ForEach-Object { $_.State }) | Should -Be @('stopped', 'added-stopped', 'added-stopped')
+    }
+    It 'a found ID used by a configured folder elsewhere, or two found with one ID, gives a Problem and no records' {
+        $idX = New-FolderId
+        $cfg = @{ Pairs = @(); PrivatePaths = @(@{ Name = 'Lock'; Path = 'D:\Elsewhere\Lock'; Id = $idX.ToUpperInvariant() }) }
+        $found = @(@{ Path = 'D:\Parent\Other'; Kind = 'private'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Parent\Copy'; Kind = 'private'; Id = $idX; Name = $null })
+        $p = Get-AddTreePlan -Config $cfg -Path 'D:\Parent' -Kind 'pair' -Found $found
+        $p.Problem | Should -BeExactly "D:\Parent\Copy has the same ID as 'Lock'. Add D:\Parent\Copy on its own first to choose what to do."
+        @($p.Record).Count | Should -Be 0
+        @($p.Inside | Where-Object { -not $_.Configured }).Count | Should -Be 0
+
+        $idY = New-FolderId
+        $found2 = @(@{ Path = 'D:\Parent\B'; Kind = 'private'; Id = $idY; Name = $null },
+                    @{ Path = 'D:\Parent\A'; Kind = 'pair'; Id = $idY; Name = $null })
+        $p2 = Get-AddTreePlan -Config $empty -Path 'D:\Parent' -Kind 'pair' -Found $found2
+        $p2.Problem | Should -BeExactly 'D:\Parent\A and D:\Parent\B have the same ID. Add each on its own first to choose what to do.'
+        @($p2.Record).Count | Should -Be 0
+
+        # the configured folder itself, found at its own path, is no problem
+        $cfg3 = @{ Pairs = @(); PrivatePaths = @(@{ Name = 'Lock'; Path = 'D:\Parent\Lock'; Id = $idX }) }
+        $p3 = Get-AddTreePlan -Config $cfg3 -Path 'D:\Parent' -Kind 'pair' -Found @(@{ Path = 'D:\Parent\Lock'; Kind = 'private'; Id = $idX; Name = $null })
+        $p3.Problem | Should -BeNullOrEmpty
+        @($p3.Record).Count | Should -Be 0
+    }
+    It 'adding an encrypted folder records a plain set-up subfolder' {
+        $name = 'Nh' + [char]0x1EA1 + 'c'
+        $found = @(@{ Path = ('D:\Safe\' + $name); Kind = 'pair'; Id = (New-FolderId); Name = $null },
+                   @{ Path = 'D:\Safe\Deep'; Kind = 'private'; Id = (New-FolderId); Name = $null })
+        $p = Get-AddTreePlan -Config $empty -Path 'D:\Safe' -Kind 'private' -Found $found
+        @($p.Record).Count | Should -Be 1
+        $p.Record[0].Path | Should -BeExactly ('D:\Safe\' + $name)
+        $p.Record[0].Kind | Should -Be 'pair'
+        @($p.Inside | ForEach-Object { $_.State }) | Should -Be @('added')
+    }
+    It 'works without -Found and leaves out entries that are not strictly under the folder' {
+        $cfg = @{ Pairs = @(@{ Name = 'P'; Local = 'D:\Parent'; Remote = 'D/Parent'; Priority = 1 },
+                            @{ Name = 'Pa'; Local = 'D:\ParentX\A'; Remote = 'D/ParentX/A'; Priority = 1 }); PrivatePaths = @() }
+        $p = Get-AddTreePlan -Config $cfg -Path 'D:\Parent\' -Kind 'private'
+        @($p.Inside).Count | Should -Be 0
+        @($p.Record).Count | Should -Be 0
+        $p.Problem | Should -BeNullOrEmpty
+    }
+}

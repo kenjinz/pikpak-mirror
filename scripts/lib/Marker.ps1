@@ -170,6 +170,61 @@ function Find-NestedMarkers {
     @{ Items = $items.ToArray(); Complete = $complete }
 }
 
+function Find-SetUpFolders {
+    # Every folder set up below $Path (not $Path itself): @{ Items = @(@{ Path (full); Kind 'pair'|'private';
+    # Id (lower-case, or $null); Name (the top marker's name, or $null) }); Complete }. A directory's .pikpak-id
+    # decides when it is readable and has a kind: set:true is set up as that kind, set:false is not set up (even
+    # with a top marker). Without one, a valid top marker decides (its kind field, else its file name). Never
+    # follows reparse points; gives up after $MaxSeconds. Complete is $false when it gave up or a directory could
+    # not be read.
+    param([Parameter(Mandatory)][string]$Path, [int]$MaxSeconds = 20)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $limit = [long]$MaxSeconds * 1000
+    $items = New-Object System.Collections.Generic.List[object]
+    $flag = [IO.FileAttributes]::ReparsePoint
+    $idName = Get-DirectoryIdFileName
+    $top = New-Object IO.DirectoryInfo $Path
+    $stack = New-Object System.Collections.Generic.Stack[IO.DirectoryInfo]
+    $stack.Push($top)
+    $complete = $true
+    while ($stack.Count -gt 0) {
+        if ($sw.ElapsedMilliseconds -ge $limit) { return @{ Items = $items.ToArray(); Complete = $false } }
+        $dir = $stack.Pop()
+        try { $entries = $dir.GetFileSystemInfos() } catch { $complete = $false; continue }
+        $hasId = $false
+        $hasMarker = $false
+        foreach ($i in $entries) {
+            if ($i -is [IO.FileInfo]) {
+                if ($i.Name -ieq $idName) { $hasId = $true }
+                elseif ($i.Name -ieq $script:MarkerSyncedName -or $i.Name -ieq $script:MarkerEncryptedName) { $hasMarker = $true }
+            }
+            elseif (($i.Attributes -band $flag) -eq 0) { $stack.Push($i) }
+        }
+        if ($dir.FullName -eq $top.FullName -or -not ($hasId -or $hasMarker)) { continue }
+        $marker = $null
+        if ($hasMarker) {
+            $marker = Read-FolderMarker -Path $dir.FullName
+            if ($null -ne $marker -and $marker.ContainsKey('Invalid')) { $marker = $null }
+        }
+        $name = $null
+        if ($null -ne $marker) { $name = $marker.Name }
+        $idFile = $null
+        if ($hasId) { $idFile = Read-DirectoryId -Path $dir.FullName }
+        if ($null -ne $idFile -and $null -ne $idFile.Kind) {
+            if ($idFile.Set) { $items.Add(@{ Path = $dir.FullName; Kind = [string]$idFile.Kind; Id = [string]$idFile.Id; Name = $name }) }
+            continue
+        }
+        if ($null -eq $marker) { continue }
+        $kind = 'pair'
+        $mk = [string]$marker.Kind
+        if ($mk -eq 'encrypted' -or ($mk -ne 'synced' -and $marker.FileKind -eq 'private')) { $kind = 'private' }
+        $id = $null
+        if (-not [string]::IsNullOrEmpty([string]$marker.Id)) { $id = ([string]$marker.Id).ToLowerInvariant() }
+        $items.Add(@{ Path = $dir.FullName; Kind = $kind; Id = $id; Name = $name })
+    }
+    @{ Items = $items.ToArray(); Complete = $complete }
+}
+
 function Get-RemoteMarker {
     # @{ Found; Marker; Failed } from 'rclone cat <RemotePath>/<marker name>': exit 0 found, 3 or 4 not found, else failed.
     param(

@@ -231,6 +231,85 @@ Describe 'Find-NestedMarkers' {
     }
 }
 
+Describe 'Marker: Find-SetUpFolders' {
+    It 'an ID file with set true decides the kind, one with set false is not set up even with a top marker' {
+        $top = Join-Path $TestDrive 'setup1'
+        $a = Join-Path $top 'A'; $b = Join-Path $top 'B'; $c = Join-Path $top 'C'
+        foreach ($d in @($a, $b, $c)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        Write-FolderMarker -Folder (New-TestFolder -Local $top) -Now $script:now | Out-Null
+        Write-DirectoryId -Path $top -Id (New-FolderId) -Kind 'pair' -Set $true | Out-Null
+        $idA = (New-FolderId).ToUpperInvariant()
+        Write-DirectoryId -Path $a -Id $idA -Kind 'private' -Set $true | Out-Null
+        # a stale synced marker in A does not change what its ID file says
+        Write-FolderMarker -Folder (New-TestFolder -Local $a) -Now $script:now | Out-Null
+        Write-DirectoryId -Path $b -Id (New-FolderId) -Kind 'pair' -Set $false | Out-Null
+        Write-FolderMarker -Folder (New-TestFolder -Local $b) -Now $script:now | Out-Null
+        $mc = New-TestFolder -Kind 'private' -Local $c -Id ((New-FolderId).ToUpperInvariant())
+        Write-FolderMarker -Folder $mc -Now $script:now | Out-Null
+
+        $r = Find-SetUpFolders -Path $top
+        $r.Complete | Should -BeTrue
+        $items = @($r.Items | Sort-Object { $_.Path })
+        $items.Count | Should -Be 2
+        $items[0].Path | Should -Be $a
+        $items[0].Kind | Should -Be 'private'
+        $items[0].Id | Should -BeExactly $idA.ToLowerInvariant()
+        $items[0].Name | Should -Be ('Nh' + [char]0x1EA1 + 'c')
+        $items[1].Path | Should -Be $c
+        $items[1].Kind | Should -Be 'private'
+        $items[1].Id | Should -BeExactly $mc.Id.ToLowerInvariant()
+    }
+
+    It 'reads a synced top marker as pair, ignores an invalid one and an ID file without a kind falls back to the marker' {
+        $top = Join-Path $TestDrive 'setup2'
+        $p = Join-Path $top 'P'; $bad = Join-Path $top 'Bad'; $nk = Join-Path $top 'NoKind'
+        foreach ($d in @($p, $bad, $nk)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+        $mp = New-TestFolder -Local $p
+        Write-FolderMarker -Folder $mp -Now $script:now | Out-Null
+        [IO.File]::WriteAllText((Join-Path $bad '.pikpak-sync.json'), 'not json')
+        [IO.File]::WriteAllText((Join-Path $nk '.pikpak-id'), ('{"id":"' + (New-FolderId) + '","kind":"other","set":true}'))
+        $mn = New-TestFolder -Kind 'private' -Local $nk
+        Write-FolderMarker -Folder $mn -Now $script:now | Out-Null
+        $r = Find-SetUpFolders -Path $top
+        $items = @($r.Items | Sort-Object { $_.Path })
+        $items.Count | Should -Be 2
+        $items[0].Path | Should -Be $nk
+        $items[0].Kind | Should -Be 'private'
+        $items[0].Id | Should -Be $mn.Id
+        $items[1].Path | Should -Be $p
+        $items[1].Kind | Should -Be 'pair'
+        $items[1].Id | Should -Be $mp.Id
+    }
+
+    It 'finds non-ASCII folder names intact' {
+        $top = Join-Path $TestDrive 'setup3'
+        $name = 'Nh' + [char]0x1EA1 + 'c'
+        $d = Join-Path $top ('x\' + $name)
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        $id = New-FolderId
+        Write-DirectoryId -Path $d -Id $id -Kind 'pair' -Set $true | Out-Null
+        $r = Find-SetUpFolders -Path $top
+        @($r.Items).Count | Should -Be 1
+        $r.Items[0].Path | Should -BeExactly $d
+        $r.Items[0].Kind | Should -Be 'pair'
+        $r.Items[0].Id | Should -Be $id
+        $r.Items[0].Name | Should -BeNullOrEmpty
+    }
+
+    It 'does not follow a junction and reports Complete false after MaxSeconds' {
+        $top = Join-Path $TestDrive 'setup4'
+        $out = Join-Path $TestDrive 'setup4-outside\Lock'
+        New-Item -ItemType Directory -Path $top -Force | Out-Null
+        New-Item -ItemType Directory -Path $out -Force | Out-Null
+        Write-DirectoryId -Path $out -Id (New-FolderId) -Kind 'private' -Set $true | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $top 'J') -Target (Split-Path $out) | Out-Null
+        $r = Find-SetUpFolders -Path $top
+        $r.Complete | Should -BeTrue
+        @($r.Items).Count | Should -Be 0
+        (Find-SetUpFolders -Path $top -MaxSeconds 0).Complete | Should -BeFalse
+    }
+}
+
 Describe 'Get-RemoteMarker' {
     It 'maps exit <Code> to Found=<Found> Failed=<Failed>' -TestCases @(
         @{ Code = 0; Found = $true; Failed = $false }
