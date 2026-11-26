@@ -625,11 +625,11 @@ export function active() {
  * setup.finish's args.restore: the backup's settings, the ticked folders as they came with their place on
  * this PC, the backup's filter rules, when the backup was saved and whether the key was skipped. No UI keys go along.
  */
-export function restoreArg() {
-  const b = rs.discover && rs.discover.backup;
+export function buildRestoreArg(s) {
+  const b = s.discover && s.discover.backup;
   const pairs = [];
   const privatePaths = [];
-  for (const r of ticked()) {
+  for (const r of s.rows.filter(r => r.on)) {
     if (!r.path) continue;
     if (r.kind === 'pair') {
       const p = { ...r.src, Local: r.path };
@@ -647,14 +647,18 @@ export function restoreArg() {
     }
   }
   // Synced folders inside the encrypted folders (only in the encrypted backup); the app keeps those under ticked folders.
-  const encryptedPairs = rs.encrypted && !rs.keySkipped ? asList(rs.encrypted.pairs) : [];
-  const arg = { pairs, privatePaths, encryptedPairs, globalFilters: (b && !rs.fromScan && typeof b.GlobalFilters === 'string') ? b.GlobalFilters : '', keySkipped: rs.keySkipped };
-  if (b && !rs.fromScan && b.Config) arg.settings = b.Config;
+  const encryptedPairs = s.encrypted && !s.keySkipped ? asList(s.encrypted.pairs) : [];
+  const arg = { pairs, privatePaths, encryptedPairs, globalFilters: (b && !s.fromScan && typeof b.GlobalFilters === 'string') ? b.GlobalFilters : '', keySkipped: s.keySkipped };
+  if (b && !s.fromScan && b.Config) arg.settings = b.Config;
   // A scan restore on an account already in the tree layout is saved as a tree config (else Home would try to
   // reorganise folders that are already in place).
-  else if (rs.fromScan && rs.scanLayout === 'tree') arg.settings = { Layout: 'tree' };
-  if (b && !rs.fromScan) arg.saved = String(b.Saved || '');
+  else if (s.fromScan && s.scanLayout === 'tree') arg.settings = { Layout: 'tree' };
+  if (b && !s.fromScan) arg.saved = String(b.Saved || '');
   return arg;
+}
+
+export function restoreArg() {
+  return buildRestoreArg(rs);
 }
 
 /** What discover / scan / usekey would have done, for the preview list on the Done screen. */
