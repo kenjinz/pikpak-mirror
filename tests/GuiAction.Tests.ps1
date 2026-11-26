@@ -5081,13 +5081,61 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
         Test-Path -LiteralPath (Join-Path $s.Photos '.pikpak-encrypted.json') | Should -BeTrue
     }
-    It 'folders.forget clears AcceptRemoteId of the removed entry only' {
-        $s = New-NestedSetup -Stopped
-        Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ AcceptRemoteId = $true }; $st.Pairs['Sub'] = @{ AcceptRemoteId = $true } }
+    It 'folders.forget removes the state record and the bisync listings of the removed entry only' {
+        $s = New-NestedSetup -Stopped -Private
+        Set-TestRaw $s { param($raw) @($raw.PrivatePaths | Where-Object { $_.Name -eq 'Photos' })[0].Stopped = $true }
+        Set-TestState $s { param($st) foreach ($k in 'Docs', 'Sub', 'private:Photos') { $st.Pairs[$k] = @{ Seeded = $true; AcceptRemoteId = $true } } }
+        $folders = @(Get-SyncFolders -Config (Get-MirrorConfig -Path $s.Path))
+        $work = Join-Path $s.StateDir 'bisync'
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        $files = @{}
+        foreach ($n in 'Docs', 'Sub', 'Photos') {
+            $f = @($folders | Where-Object { $_.Name -eq $n })[0]
+            $files[$n] = Join-Path $work ((Get-FolderSessionName -Config (Get-MirrorConfig -Path $s.Path) -Folder $f) + '.path1.lst')
+            [IO.File]::WriteAllText($files[$n], 'x')
+        }
         (Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path).ok | Should -BeTrue
         $st = Get-MirrorState -StateDir $s.StateDir
-        $st.Pairs['Docs'].ContainsKey('AcceptRemoteId') | Should -BeFalse
+        $st.Pairs.ContainsKey('Docs') | Should -BeFalse
+        $st.Pairs['Sub'].Seeded | Should -BeTrue
         $st.Pairs['Sub'].AcceptRemoteId | Should -BeTrue
+        Test-Path -LiteralPath $files['Docs'] | Should -BeFalse
+        Test-Path -LiteralPath $files['Sub'] | Should -BeTrue
+        Test-Path -LiteralPath $files['Photos'] | Should -BeTrue
+        (Invoke-Req (New-Req 'folders.forget' @{ name = 'Photos'; private = $true }) $s.Path).ok | Should -BeTrue
+        (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('private:Photos') | Should -BeFalse
+        Test-Path -LiteralPath $files['Photos'] | Should -BeFalse
+        Test-Path -LiteralPath $files['Sub'] | Should -BeTrue
+    }
+    It 'folders.forget under a held sync lock, or when the state cannot be saved, saves no config' {
+        $s = New-NestedSetup -Stopped
+        Set-TestState $s { param($st) $st.Pairs['Docs'] = @{ Seeded = $true } }
+        $before = [IO.File]::ReadAllText($s.Path)
+        $h = Enter-MirrorLock -StateDir $s.StateDir
+        try { $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path }
+        finally { Exit-MirrorLock -Handle $h }
+        $r.error.code | Should -Be 'locked'
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Docs') | Should -BeTrue
+        Mock Save-MirrorState { throw 'state write failed' }
+        $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeFalse
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'folders.stop logs a failed encrypted ID file by the folder Id only and warns' {
+        $s = New-NestedSetup
+        $script:stopLogs = @()
+        Mock Write-GuiLog { $script:stopLogs += [string]$Message }
+        Mock Write-FolderMarker { throw ("Access to the path '{0}' is denied." -f (Join-Path $Folder.Local '.pikpak-encrypted.json')) }
+        $id = [string](Get-TestEntry $s 'Lock' -Private).Id
+        $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.warning | Should -Be "'Lock' was stopped, but its ID file couldn't be written; it stays out of syncs."
+        (Get-TestEntry $s 'Lock' -Private).Stopped | Should -BeTrue
+        @($script:stopLogs).Count | Should -Be 1
+        $script:stopLogs[0] | Should -Match ([regex]::Escape($id))
+        $script:stopLogs[0] | Should -Not -Match 'Lock'
+        $script:stopLogs[0] | Should -Not -Match ([regex]::Escape($s.Docs))
     }
     It 'folders.forget refuses a folder that is not stopped, and a nested stopped one' {
         $s = New-NestedSetup

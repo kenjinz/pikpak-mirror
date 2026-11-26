@@ -796,6 +796,7 @@ function Invoke-GuiActionFoldersStop {
         return @{ saved = $false; preview = [string[]]@(("Would stop syncing '{0}'{1}. Nothing is deleted on this PC or in PikPak." -f $sel.Name, $inside)) }
     }
     # A stopped encrypted folder needs its ID file, or a synced folder around it would pick it up readable.
+    $warnings = @()
     $encrypted = @($trees | Where-Object { $_.Kind -eq 'private' })
     if ($encrypted.Count -gt 0) {
         $folders = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq 'private' })
@@ -805,9 +806,14 @@ function Invoke-GuiActionFoldersStop {
             $f = @($folders | Where-Object { [string]$_.Name -ieq [string]$t.Entry['Name'] }) | Select-Object -First 1
             if ($null -eq $f) { continue }
             try { $null = Write-GuiEncryptedMarkerIfMissing -Folder $f -State $state -Now $Ctx.Now }
-            catch { Write-GuiLog $Ctx.Config ('Writing the ID file of {0} failed: {1}' -f $f.Local, $_.Exception.Message) }
+            catch {
+                # Logged by the folder's config Id and the error's type only: the message may hold its PC path.
+                Write-GuiLog $Ctx.Config ('Writing the ID file of the encrypted folder with Id {0} failed ({1})' -f [string]$f.Id, $_.Exception.GetType().Name)
+                $warnings += ("'{0}' was stopped, but its ID file couldn't be written; it stays out of syncs." -f [string]$f.Name)
+            }
         }
     }
+    if ($warnings.Count -gt 0) { $Ctx.Warning = ($warnings -join ' ') }
     @{ saved = $true; stopped = $names }
 }
 
@@ -871,6 +877,8 @@ function Invoke-GuiActionFoldersStart {
 
 function Invoke-GuiActionFoldersForget {
     # Remove from list: only a stopped top-level entry. The entries inside it stay (now top-level, still stopped).
+    # Its state record and bisync listings go too (under the sync lock, before the config is saved), so a later add
+    # of the folder starts with a seed resync and never runs a normal bisync on stale listings.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $sel = Get-GuiFolderSelection $Ctx
     $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
@@ -881,12 +889,36 @@ function Invoke-GuiActionFoldersForget {
     Assert-GuiNotSyncing $Ctx
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     $raw[$sel.Key] = @(@($raw[$sel.Key]) | Where-Object { $_ -and [string]$_.Name -ine $sel.Name })
-    Save-GuiConfig -Ctx $Ctx -Config $raw
     if (Test-GuiPreview $Ctx) {
+        Save-GuiConfig -Ctx $Ctx -Config $raw
         return @{ saved = $false; preview = [string[]]@(("Would remove '{0}' from the list. Nothing is deleted on this PC or in PikPak." -f $sel.Name)) }
     }
+    $f = $sel.Folder
+    $stateKey = [string]$f.StateKey
+    # Its listings, unless another configured folder has the same session name (then they are that folder's too).
+    $session = $null
+    try { $session = Get-FolderSessionName -Config $Ctx.Config -Folder $f } catch { $session = $null }
+    if ($null -ne $session) {
+        foreach ($o in @(Get-SyncFolders -Config $Ctx.Config)) {
+            if ($o.Kind -eq $f.Kind -and [string]$o.Name -ieq [string]$f.Name) { continue }
+            $os = $null
+            try { $os = Get-FolderSessionName -Config $Ctx.Config -Folder $o } catch { $os = $null }
+            if ($null -ne $os -and $os -ieq $session) { $session = $null; break }
+        }
+    }
+    $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
+    try {
+        $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
+        if ($state.Pairs.ContainsKey($stateKey)) {
+            $state.Pairs.Remove($stateKey)
+            Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state
+        }
+        if ($null -ne $session) { $null = Remove-BisyncListings -WorkDir (Join-Path $Ctx.Config.StateDir 'bisync') -Session $session }
+        Save-GuiConfig -Ctx $Ctx -Config $raw
+    }
+    finally { Exit-MirrorLock -Handle $lock }
     if ($sel.Key -eq 'PrivatePaths') { Save-GuiPrivateConfirmation $Ctx }
-    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys @([string]$sel.Folder.StateKey)
     @{ saved = $true }
 }
 
