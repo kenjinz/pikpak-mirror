@@ -507,8 +507,8 @@ function renderRemote() {
   const list = settings.remote;
   box.hidden = !list;
   if (!list) { box.replaceChildren(); return; }
-  // Connected folders are on Home with their own menu; only the ones not on this PC are listed here.
-  const away = list.filter(f => !f.connectedTo);
+  // Syncing folders are on Home with their own menu; only the ones not on this PC, and the stopped ones, are listed here.
+  const away = list.filter(f => !f.connectedTo || f.stopped);
   if (!away.length) {
     box.replaceChildren(h('div', { class: 'srow empty', text: list.length
       ? 'Every encrypted folder in PikPak is on this PC. You find them on Home.'
@@ -519,11 +519,14 @@ function renderRemote() {
     const size = f.bytes === null || f.bytes === undefined ? 'size not known' : fmtSize(f.bytes);
     const tip = 'In PikPak: ' + f.pikpak;
     const nameEl = h('span', { class: 'tip', text: String(f.name), tabindex: '0', 'data-tip': tip, 'aria-label': tip });
+    // A stopped folder is still connected to its PC folder; Start sync on Home brings it back, so there is no Reconnect.
+    const stoppedOn = f.stopped && f.connectedTo
+      ? h('span', { class: 'small path', text: 'Stopped on this PC: ' + f.connectedTo }) : null;
     return h('div', { class: 'srow' },
-      h('span', {}, nameEl, h('span', { class: 'small path', text: f.place + ' \u00b7 ' + size })),
+      h('span', {}, nameEl, h('span', { class: 'small path', text: f.place + ' \u00b7 ' + size }), stoppedOn),
       h('span', { class: 'row-actions' },
         h('button', { class: 'btn btn-quiet', text: 'Copy PikPak path', onclick: () => copyRemotePath(f) }),
-        h('button', { class: 'btn', text: 'Reconnect' + ELLIPSIS, onclick: ev => reconnectRemote(f, ev.currentTarget) }),
+        f.stopped ? null : h('button', { class: 'btn', text: 'Reconnect' + ELLIPSIS, onclick: ev => reconnectRemote(f, ev.currentTarget) }),
         h('button', { class: 'btn', text: 'Download a copy' + ELLIPSIS, onclick: ev => downloadRemote(f, ev.currentTarget) }),
         h('button', { class: 'btn danger', text: 'Delete from PikPak', onclick: ev => deleteRemote(f, ev.currentTarget) })));
   }));
@@ -628,7 +631,8 @@ function deleteRemote(f, btn) {
     const size = f.bytes === null || f.bytes === undefined ? 'size not known' : fmtSize(f.bytes);
     const ok = await settings.hooks.confirmBox({
       title: 'Delete from PikPak?',
-      body: [h('p', { text: "Delete '" + f.name + "' (" + size + ') in ' + f.place + " from PikPak? It goes to PikPak's trash. Your recovery key can't bring it back after the trash is emptied." })],
+      body: [h('p', { text: "Delete '" + f.name + "' (" + size + ') in ' + f.place + " from PikPak? It goes to PikPak's trash. Your recovery key can't bring it back after the trash is emptied." }),
+        f.stopped ? h('p', { text: 'It is stopped on this PC. If you start it again, it is uploaded again.' }) : null],
       ok: 'Delete from PikPak', danger: true
     });
     if (!ok) return;

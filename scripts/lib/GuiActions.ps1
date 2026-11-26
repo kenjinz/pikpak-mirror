@@ -2317,13 +2317,14 @@ function Get-GuiConfiguredRawPlaces {
     # @(@{ Folder = <Get-SyncFolders item>; Raw = <Get-RawTreePath> }), emitted unrolled (wrap in @()). The encrypted
     # names are fetched in one call first. A failed lookup is remote-failed and the log never holds a decrypted name
     # (a crypt-names-failed message names the folder, so only a message without a name is kept).
-    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$Log, [switch]$AllKinds,
+    # -SkipStopped leaves out every (effectively) stopped folder (only a purge of a stopped folder passes it).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$Log, [switch]$AllKinds, [switch]$SkipStopped,
         [string]$FailedMessage = "Your encrypted folders in PikPak couldn't be listed. Try again.")
     $cfg = $Ctx.Config
     $places = New-Object System.Collections.Generic.List[object]
     try {
         $entries = @(Get-TreeEntries -Config $cfg)
-        $configured = @(Get-SyncFolders -Config $cfg | Where-Object { $AllKinds -or $_.Kind -eq 'private' })
+        $configured = @(Get-SyncFolders -Config $cfg | Where-Object { ($AllKinds -or $_.Kind -eq 'private') -and -not ($SkipStopped -and $_.Stopped) })
         $need = New-Object System.Collections.Generic.List[string]
         foreach ($f in $configured) {
             foreach ($seg in @(Get-TreePlaceSegments -Entries $entries -Path ([string]$f.Local))) { if ($seg.Encrypted) { $need.Add([string]$seg.Name) } }
@@ -2387,8 +2388,8 @@ function Get-GuiRemoteEncryptedRow {
 }
 
 function Invoke-GuiActionPrivateRemoteList {
-    # The encrypted folders in PikPak, at their places in the tree, and the configured folder each is connected to.
-    # Changes nothing. The decrypted names go to the app only.
+    # The encrypted folders in PikPak, at their places in the tree, and the configured folder each is connected to
+    # (stopped: that folder is stopped, on its own or through a folder above it). Changes nothing. The decrypted names go to the app only.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     Assert-GuiPrivateRemote -Ctx $Ctx
     Assert-GuiTreeLayout -Ctx $Ctx
@@ -2402,8 +2403,8 @@ function Invoke-GuiActionPrivateRemoteList {
         if ($sz.ExitCode -eq 0) {
             try { $bytes = [long]((@($sz.Output) -join "`n" | ConvertFrom-Json -ErrorAction Stop).bytes) } catch { $bytes = $null }
         }
-        $conn = $null; $paused = $false
-        if ($null -ne $row.Connected) { $conn = [string]$row.Connected.Local; $paused = [bool]$row.Connected.Paused }
+        $conn = $null; $paused = $false; $stopped = $false
+        if ($null -ne $row.Connected) { $conn = [string]$row.Connected.Local; $paused = [bool]$row.Connected.Paused; $stopped = [bool]$row.Connected.Stopped }
         $label = [string]$f.Leaf
         if (-not [string]::IsNullOrEmpty([string]$f.Label)) { $label = [string]$f.Label }
         $folders.Add(@{
@@ -2416,6 +2417,7 @@ function Invoke-GuiActionPrivateRemoteList {
                 id          = $f.Id
                 connectedTo = $conn
                 paused      = $paused
+                stopped     = $stopped
                 unconnected = [bool]$f.Unconnected
             })
     }
@@ -2455,8 +2457,10 @@ function Assert-GuiNothingSyncedInside {
     # synced yet). A listing or a read that fails refuses too: "nothing inside" must never be a guess.
     # The message names the label of the folder being deleted only; logs name raw places only.
     # -LogLabel: the label of the rclone log file of the check (a reconnect checks the same way before its move).
+    # -AllowStopped: a stopped configured folder (own flag or a folder above it) neither matches a place nor an Id, so
+    # a purge of a stopped folder is not held up by stopped folders inside it; a folder that is not stopped still counts.
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$RawPath, [Parameter(Mandatory)][string]$Label,
-        [string]$LogLabel = 'delete-encrypted-check')
+        [string]$LogLabel = 'delete-encrypted-check', [switch]$AllowStopped)
     $cfg = $Ctx.Config
     $remote = [string]$cfg['Remote']
     $mirrorRoot = [string]$cfg['MirrorRoot']
@@ -2467,7 +2471,7 @@ function Assert-GuiNothingSyncedInside {
     $plainName = Get-FolderMarkerName -Kind 'pair'
     $encName = Get-FolderMarkerName -Kind 'private'
 
-    $places = @(Get-GuiConfiguredRawPlaces -Ctx $Ctx -Log $log -AllKinds)
+    $places = @(Get-GuiConfiguredRawPlaces -Ctx $Ctx -Log $log -AllKinds -SkipStopped:$AllowStopped)
     foreach ($p in $places) {
         if (([string]$p.Raw).StartsWith($RawPath + '/', [StringComparison]::OrdinalIgnoreCase)) { throw (New-GuiException 'refused' $refused) }
     }
@@ -2511,8 +2515,9 @@ function Assert-GuiNothingSyncedInside {
             Write-GuiLog $cfg ('Reading a marker at {0} in PikPak failed (exit {1})' -f (Join-RemotePath $remote @($mirrorRoot, $m.Raw)), $r.ExitCode)
             throw (New-GuiException 'remote-failed' $unchecked)
         }
-        if ($res.Found -and -not $res.Marker.ContainsKey('Invalid') -and $null -ne (Find-GuiFolderById -Config $cfg -Id ([string]$res.Marker.Id))) {
-            throw (New-GuiException 'refused' $refused)
+        if ($res.Found -and -not $res.Marker.ContainsKey('Invalid')) {
+            $owner = Find-GuiFolderById -Config $cfg -Id ([string]$res.Marker.Id)
+            if ($null -ne $owner -and -not ($AllowStopped -and $owner.Stopped)) { throw (New-GuiException 'refused' $refused) }
         }
     }
 }
@@ -2547,7 +2552,8 @@ function Invoke-GuiActionPrivateDownload {
 
 function Invoke-GuiActionPrivateDeleteRemote {
     # Deletes the scrambled folder of one encrypted folder in PikPak (found by its raw path; it goes to PikPak's
-    # trash) through the plain remote, for a folder no configured folder uses.
+    # trash) through the plain remote, for a folder no syncing folder uses: a folder connected to a stopped entry may be
+    # deleted (stopped folders inside it too); one that is not stopped, and any not-stopped folder inside, may not.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $raw = [string](Get-GuiArg $Ctx 'rawPath' '')
     if (-not (Test-RemoteRawPath -RawPath $raw)) { throw (New-GuiException 'bad-request' "That isn't an encrypted folder in PikPak.") }
@@ -2557,14 +2563,14 @@ function Invoke-GuiActionPrivateDeleteRemote {
     $row = Get-GuiRemoteEncryptedRow -Ctx $Ctx -RawPath $raw
     $label = [string]$row.Found.Leaf
     if (-not [string]::IsNullOrEmpty([string]$row.Found.Label)) { $label = [string]$row.Found.Label }
-    if ($null -ne $row.Connected) {
-        throw (New-GuiException 'refused' ("'{0}' is connected to {1}. Stop syncing it first." -f $label, $row.Connected.Local))
+    if ($null -ne $row.Connected -and -not [bool]$row.Connected.Stopped) {
+        throw (New-GuiException 'refused' ("'{0}' is synced from {1}. Use Stop sync on its row on Home first." -f $label, $row.Connected.Local))
     }
     $target = Join-RemotePath ([string]$Ctx.Config['Remote']) @([string]$Ctx.Config['MirrorRoot'], $raw)
     if (Test-GuiPreview $Ctx) {
         return @{ deleted = $false; preview = @(("Would delete the encrypted folder at {0} in PikPak. It goes to PikPak's trash." -f $target)) }
     }
-    Assert-GuiNothingSyncedInside -Ctx $Ctx -RawPath $raw -Label $label
+    Assert-GuiNothingSyncedInside -Ctx $Ctx -RawPath $raw -Label $label -AllowStopped
     $log = New-RunLogFile -Context @{ StateDir = $Ctx.Config.StateDir; Now = $Ctx.Now; LogCounter = 0 } -Label 'delete-encrypted'
     $purge = [string[]](New-PurgeArgs -Target $target -LogFile $log)
     Write-GuiLog $Ctx.Config ('Deleting {0} in PikPak (rclone purge, log {1})' -f $target, $log)

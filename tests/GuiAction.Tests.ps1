@@ -2671,7 +2671,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Mock Invoke-Rclone { throw 'purge must not run' }
             $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = ($parentPlace + '/enc-Photos') }) $s.Path
             $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Be ("'Photos' is connected to {0}. Stop syncing it first." -f $s.Photos)
+            $r.error.message | Should -Be ("'Photos' is synced from {0}. Use Stop sync on its row on Home first." -f $s.Photos)
             $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/gone' }) $s.Path
             $r.error.code | Should -Be 'not-found'
             foreach ($bad in @('', '../x', 'a\b', '/x', 'x//y', ' x', '..', '.')) {
@@ -2680,6 +2680,118 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Invoke-Rclone -Times 0
             Mock Test-SyncRunning { $true }
             (Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = '_unconnected/zq9k2' }) $s.Path).error.code | Should -Be 'locked'
+            Should -Invoke Invoke-Rclone -Times 0
+        }
+        It 'remoteList marks a folder connected to a stopped entry as stopped, with its PC path' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $photos = $s.Photos
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Stopped = $true }) }
+            $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos'), (New-EncFound -Leaf 'Kept' -Raw 'zq9k2' -Unconnected))
+            $f = @((Invoke-Req (New-Req 'private.remoteList') $s.Path).data.folders)
+            $f[0].stopped | Should -BeTrue
+            $f[0].connectedTo | Should -Be $s.Photos
+            $f[1].stopped | Should -BeFalse
+            $f[1].connectedTo | Should -BeNullOrEmpty
+            # a syncing connected folder is not stopped
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos' }) }
+            @((Invoke-Req (New-Req 'private.remoteList') $s.Path).data.folders)[0].stopped | Should -BeFalse
+            # a folder connected by its ID to a stopped entry is stopped
+            $id = New-FolderId
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Id = $id; Stopped = $true }) }
+            $script:found = @((New-EncFound -Leaf 'Moved' -Raw 'mv3x9' -Unconnected -Id $id))
+            $m = @((Invoke-Req (New-Req 'private.remoteList') $s.Path).data.folders)[0]
+            $m.stopped | Should -BeTrue
+            $m.connectedTo | Should -Be $s.Photos
+        }
+        It 'remoteList marks a folder inside a stopped one as stopped (it is stopped through the folder above)' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $inner = Join-Path $s.Docs 'Vault'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            Set-TestRaw $s { param($raw)
+                @($raw.Pairs)[0]['Stopped'] = $true
+                $raw.PrivatePaths = @(@{ Path = $inner; Name = 'Vault' })
+            }
+            $script:found = @((New-EncFound -Place ($parentPlace + '/Docs') -Leaf 'Vault'))
+            $f = @((Invoke-Req (New-Req 'private.remoteList') $s.Path).data.folders)
+            $f[0].connectedTo | Should -Be $inner
+            $f[0].stopped | Should -BeTrue
+        }
+        It 'private.deleteRemote deletes a stopped folder, also with a stopped set-up folder inside it' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $raw = $parentPlace + '/enc-Photos'
+            $photos = $s.Photos
+            $inner = Join-Path $photos 'Inner'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            $photosId = New-FolderId; $innerId = New-FolderId
+            Set-TestRaw $s { param($r)
+                $r.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Id = $photosId; Stopped = $true })
+                $r.Pairs = @($r.Pairs) + @(@{ Name = 'Inner'; Local = $inner; Remote = ($parentPlace + '/enc-Photos/Inner'); Priority = 2; Id = $innerId; Stopped = $true })
+            }
+            $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos' -Id $photosId))
+            # the folder's own top marker and the set-up folder's plain ID file both belong to stopped entries
+            $script:lsfOut = @('enc-.pikpak-encrypted.json', 'Inner/.pikpak-sync.json')
+            $script:cats["private,remote='pikpak:PC-Mirror/$raw':.pikpak-encrypted.json"] = (New-MarkerJson $photosId 'encrypted')
+            $script:cats["pikpak:PC-Mirror/$raw/Inner/.pikpak-sync.json"] = (New-MarkerJson $innerId 'synced')
+            Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 0; Bytes = 0; LogFile = $null; BudgetHit = $false } }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $raw }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.deleted | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq "pikpak:PC-Mirror/$raw" }
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match '(?<!enc-)Photos|Inner' }
+        }
+        It 'private.deleteRemote deletes a folder that is stopped through the folder above it' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $inner = Join-Path $s.Docs 'Vault'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            Set-TestRaw $s { param($r)
+                @($r.Pairs)[0]['Stopped'] = $true
+                $r.PrivatePaths = @(@{ Path = $inner; Name = 'Vault' })
+            }
+            $raw = $parentPlace + '/Docs/enc-Vault'
+            $script:found = @((New-EncFound -Place ($parentPlace + '/Docs') -Leaf 'Vault'))
+            Mock Invoke-Rclone { [pscustomobject]@{ ExitCode = 0; Bytes = 0; LogFile = $null; BudgetHit = $false } }
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $raw }) $s.Path
+            $r.data.deleted | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq "pikpak:PC-Mirror/$raw" }
+        }
+        It 'private.deleteRemote still refuses a syncing connected folder, and one holding a syncing folder' {
+            $s = New-TestSetup -Private -Tree
+            $parentPlace = Get-PlainPlace -Path $s.Root
+            $raw = $parentPlace + '/enc-Photos'
+            $photos = $s.Photos
+            $docsId = New-FolderId
+            $script:found = @((New-EncFound -Place $parentPlace -Leaf 'Photos'))
+            Mock Invoke-Rclone { throw 'purge must not run' }
+            # a syncing connected folder: refused before anything is read in PikPak
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $raw }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be ("'Photos' is synced from {0}. Use Stop sync on its row on Home first." -f $s.Photos)
+            Should -Invoke Invoke-GuiRclone -Times 0 -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -or $RcloneArgs[0] -eq 'cat' }
+            # stopped, but a syncing folder (Docs, elsewhere on this PC) has its ID file inside it
+            Set-TestRaw $s { param($r)
+                $r.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Stopped = $true })
+                @($r.Pairs)[0]['Id'] = $docsId
+            }
+            $script:lsfOut = @('sub/.pikpak-sync.json')
+            $script:cats["pikpak:PC-Mirror/$raw/sub/.pikpak-sync.json"] = (New-MarkerJson $docsId 'synced')
+            $r = Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $raw }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be "'Photos' holds a folder that is still synced on this PC; stop that folder first."
+            Should -Invoke Invoke-Rclone -Times 0
+            # a stopped folder inside does not hide the syncing one next to it
+            $inner = Join-Path $photos 'Inner'
+            New-Item -ItemType Directory -Path $inner -Force | Out-Null
+            $innerId = New-FolderId
+            Set-TestRaw $s { param($r)
+                $r.Pairs = @($r.Pairs) + @(@{ Name = 'Inner'; Local = $inner; Remote = ($parentPlace + '/enc-Photos/Inner'); Priority = 2; Id = $innerId; Stopped = $true })
+            }
+            $script:lsfOut = @('Inner/.pikpak-sync.json', 'sub/.pikpak-sync.json')
+            $script:cats["pikpak:PC-Mirror/$raw/Inner/.pikpak-sync.json"] = (New-MarkerJson $innerId 'synced')
+            (Invoke-Req (New-Req 'private.deleteRemote' @{ rawPath = $raw }) $s.Path).error.code | Should -Be 'refused'
             Should -Invoke Invoke-Rclone -Times 0
         }
         It 'deleteRemote on the old layout is refused and purges nothing' {
@@ -2891,6 +3003,17 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e.Name | Should -Be 'KeptLabel'
             # what lives inside was checked before the move
             Should -Invoke Invoke-GuiRclone -Times 1 -Exactly -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[-1] -eq 'pikpak:PC-Mirror/_unconnected/enc-Kept' }
+        }
+        It 'private.reconnect still refuses a folder connected to a stopped entry' {
+            $photos = $s.Photos
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@{ Path = $photos; Name = 'Photos'; Stopped = $true }) }
+            $photosRaw = (Get-PlainPlace -Path $s.Root) + '/enc-Photos'
+            $script:found = @((New-EncFound -Place (Get-PlainPlace -Path $s.Root) -Leaf 'Photos'))
+            $r = Invoke-Req (New-Req 'private.reconnect' @{ rawPath = $photosRaw; path = $target }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be ("'Photos' is already connected to {0}." -f $s.Photos)
+            Should -Invoke Invoke-RcloneOutput -Times 0 -ParameterFilter { $Arguments[0] -eq 'moveto' }
+            Get-TestEntryAt $s $target | Should -BeNullOrEmpty
         }
         It 'refuses to move a folder that holds a folder configured on this PC: nothing moved, nothing saved' {
             $docsId = New-FolderId
