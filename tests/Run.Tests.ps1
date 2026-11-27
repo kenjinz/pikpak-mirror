@@ -1440,6 +1440,51 @@ Describe 'Invoke-MirrorRun' {
         $after.LastSuccess | Should -Be $before.LastSuccess
     }
 
+    It 'a partial run deletes a verified pending old copy; a failure in that step never fails the run' {
+        $root = New-TestRoot
+        $idA = [guid]::NewGuid().ToString()
+        $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'A'; Priority = 1; Id = $idA }, @{ Name = 'C'; Priority = 2 })
+        # A was an encrypted folder: its old copy sits beside it with a scrambled name
+        $old = (Get-PlainPlace -Path (Join-Path $root 'watch')) + '/enc-A'
+        Set-Confirmed $cfg { param($s) Add-PendingOldCopy -State $s -Raw $old -Id $idA -Name 'A' -Kind 'private' -Now $script:Now }
+        # both sides of A measure the same; the old place lists nothing below it
+        $script:catResponder = {
+            param($a)
+            if ($a[0] -eq 'size') { return @{ ExitCode = 0; Output = [string[]]@('{"count":3,"bytes":42}') } }
+            if ($a[0] -eq 'lsf') { return @{ ExitCode = 0; Output = [string[]]@() } }
+        }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('A')
+        @($r.Ran) | Should -Be @('A')
+        $p = @($script:calls | Where-Object { $_[0] -eq 'purge' })
+        $p.Count | Should -Be 1
+        $p[0][1] | Should -BeExactly ('pikpak:PC-Mirror/' + $old)
+        # measured with A's filter file
+        $sz = @($script:catCalls | Where-Object { $_[0] -eq 'size' })
+        $sz.Count | Should -Be 2
+        (Get-ArgValue $sz[0] '--filter-from') | Should -Not -BeNullOrEmpty
+        $after = Get-MirrorState -StateDir $cfg.StateDir
+        $after.PendingOldCopies.Count | Should -Be 0
+        ($script:toasts -join "`n") | Should -Match 'The old copy of A was deleted from PikPak'
+        $after.LastRunInfo.Result | Should -Be 'ok'
+
+        # a failure in the step: logged by its type, the run is not failed, the record stays
+        Set-Confirmed $cfg { param($s) Add-PendingOldCopy -State $s -Raw $old -Id $idA -Name 'A' -Kind 'private' -Now $script:Now }
+        Mock Invoke-PendingOldCopyDeletes { throw 'boom' }
+        $script:mlogs = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:mlogs.Add($Message) }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('A')
+        @($r.Ran) | Should -Be @('A')
+        @($r.Errors).Count | Should -Be 0
+        $after = Get-MirrorState -StateDir $cfg.StateDir
+        $after.LastRunInfo.Result | Should -Be 'ok'
+        $after.PendingOldCopies.Count | Should -Be 1
+        @($script:mlogs) | Should -Contain 'deleting old copies failed (RuntimeException); tried again at the next sync'
+        # no pending record: the step is not run at all
+        Set-Confirmed $cfg { param($s) $s.PendingOldCopies.Clear() }
+        $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(2) -OnlyFolders @('A')
+        Should -Invoke Invoke-PendingOldCopyDeletes -Times 1 -Exactly
+    }
+
     It 'an -OnlyFolders run keeps the other folders'' problems on Home' {
         $root = New-TestRoot
         $secret = Join-Path $root 'secret'

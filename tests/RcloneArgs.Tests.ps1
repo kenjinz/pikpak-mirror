@@ -102,6 +102,20 @@ Describe 'New-BisyncArgs' {
         $e = @(New-BisyncArgs -Config $script:cfg -Folder $f -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
         $e | Should -Not -Contain 'encmarker123'
     }
+
+    It 'New-BisyncArgs still adds the same --exclude-if-present flags' {
+        # Get-RegionExcludeIfPresentArgs is what New-BisyncArgs adds (the old-copy check measures with the same flags).
+        $pick = { param([string[]]$A) $o = @(); for ($i = 0; $i -lt $A.Count - 1; $i++) { if ($A[$i] -ceq '--exclude-if-present') { $o += @($A[$i], $A[$i + 1]) } }; ,$o }
+        $g = @{} + $script:folder; $g.EncryptedMarker = 'encmarker123'
+        $f = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq 'private' })[0]
+        @(Get-RegionExcludeIfPresentArgs -Folder $script:folder) | Should -Be @('--exclude-if-present', '.pikpak-encrypted.json')
+        @(Get-RegionExcludeIfPresentArgs -Folder $g) | Should -Be @('--exclude-if-present', '.pikpak-encrypted.json', '--exclude-if-present', 'encmarker123')
+        @(Get-RegionExcludeIfPresentArgs -Folder $f) | Should -Be @('--exclude-if-present', '.pikpak-sync.json')
+        foreach ($x in @($script:folder, $g, $f)) {
+            $a = @(New-BisyncArgs -Config $script:cfg -Folder $x -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+            (& $pick $a) | Should -Be @(Get-RegionExcludeIfPresentArgs -Folder $x)
+        }
+    }
 }
 
 Describe 'New-BisyncArgs for an encrypted folder' {
@@ -220,6 +234,27 @@ Describe 'New-PurgeArgs' {
         foreach ($t in $bad) {
             { New-PurgeArgs -Target $t -LogFile $script:log } | Should -Throw '*refusing to purge*' -Because "target '$t'"
         }
+    }
+
+    It 'purge and prune refuse an override remote and keep refusing roots' {
+        $over = "private,remote='pikpak:PC-Mirror/D':X"
+        { New-PurgeArgs -Target $over -LogFile $script:log } | Should -Throw ('refusing to purge through a remote override: ' + $over)
+        { New-PruneArgs -Target $over -Now $script:date -Days 30 -LogFile $script:log } | Should -Throw ('refusing to prune through a remote override: ' + $over)
+        # a quote or a comma in the remote part is an override too
+        { New-PurgeArgs -Target "pik'pak:PC-Mirror/D" -LogFile $script:log } | Should -Throw '*through a remote override*'
+        { New-PurgeArgs -Target 'pikpak,x=1:PC-Mirror/D' -LogFile $script:log } | Should -Throw '*through a remote override*'
+        { New-PruneArgs -Target 'pikpak,x=1:PC-Holding' -Now $script:date -Days 30 -LogFile $script:log } | Should -Throw '*through a remote override*'
+        # an override whose path is empty is a root as well
+        { New-PurgeArgs -Target "private,remote='pikpak:PC-Mirror/D':" -LogFile $script:log } | Should -Throw '*refusing to purge*'
+        foreach ($t in @('pikpak:', 'private:', 'D:', 'D:\Docs', 'Docs', ':Docs', 'pikpak:/')) {
+            { New-PurgeArgs -Target $t -LogFile $script:log } | Should -Throw '*refusing to purge*' -Because "target '$t'"
+        }
+        foreach ($t in @('pikpak:', 'private:', 'D:', 'D:')) {
+            { New-PruneArgs -Target $t -Now $script:date -Days 30 -LogFile $script:log } | Should -Throw '*prune*' -Because "target '$t'"
+        }
+        # still fine: the plain remote, a local holding folder
+        @(New-PurgeArgs -Target 'pikpak:PC-Mirror/D/Docs' -LogFile $script:log)[1] | Should -BeExactly 'pikpak:PC-Mirror/D/Docs'
+        @(New-PruneArgs -Target 'D:\.pikpak-holding' -Now $script:date -Days 30 -LogFile $script:log)[1] | Should -BeExactly 'D:\.pikpak-holding'
     }
 
     It 'accepts a folder with spaces and dots in its name and a remote name with a space' {

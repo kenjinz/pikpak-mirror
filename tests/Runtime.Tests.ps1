@@ -215,6 +215,17 @@ Describe 'Send-MirrorToast' {
         (Get-Content -LiteralPath $file -Raw) | Should -Match 'Notify: Folder missing, skipped: X'
         Should -Invoke Show-MirrorToastNative -Times 1
     }
+    It 'Send-MirrorToast logs -LogMessage instead of -Message when given' {
+        Mock Show-MirrorToastNative { }
+        $dir = Join-Path $TestDrive 'notifylog-logmessage'
+        Send-MirrorToast -Title 't' -Message 'The old copy of Lock was deleted' -LogMessage 'The old copy of folder Id abc was deleted' -Config @{ StateDir = $dir }
+        $file = [IO.Path]::Combine($dir, 'logs', ((Get-Date).ToString('yyyy-MM-dd') + '.log'))
+        $text = Get-Content -LiteralPath $file -Raw
+        $text | Should -Match 'Notify: The old copy of folder Id abc was deleted'
+        $text | Should -Not -Match 'Lock'
+        # the toast itself names the folder
+        Should -Invoke Show-MirrorToastNative -Times 1 -Exactly -ParameterFilter { $Message -eq 'The old copy of Lock was deleted' }
+    }
     It 'still shows the toast when logging fails' {
         Mock Show-MirrorToastNative { }
         Mock Write-MirrorLog { throw 'disk full' }

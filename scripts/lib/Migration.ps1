@@ -239,10 +239,11 @@ function Get-PlaceSize {
     # $null when the place does not exist (rclone exit code 3). Any other failure (or output that is not
     # {"count":N,"bytes":M}) throws 'migration-measure-failed: <place>'. The place is one rclone argument, untouched,
     # so an encrypted place spelled as a crypt override (private,remote='...':<leaf>) works as it does for a sync.
+    # -Extra: more rclone arguments, added after --json (a region's --filter-from and --exclude-if-present flags).
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Place, [string]$LogFile)
+    param([Parameter(Mandatory)][string]$Place, [string]$LogFile, [string[]]$Extra = @())
 
-    $r = Invoke-RcloneOutput -Arguments (@('size', $Place, '--json') + @(Get-MigrationLogArgs $LogFile))
+    $r = Invoke-RcloneOutput -Arguments (@('size', $Place, '--json') + @($Extra | Where-Object { $null -ne $_ }) + @(Get-MigrationLogArgs $LogFile))
     if ($r.ExitCode -eq 3) {
         Write-MigrationPlanLog -LogFile $LogFile -Tag 'migration-size' -Message ('{0}: not found' -f $Place)
         return $null

@@ -39,6 +39,40 @@ function Join-RemoteChild {
     Join-RemotePath $s.Remote (@($s.Path) + @($Parts))
 }
 
+function Get-RegionExcludeIfPresentArgs {
+    # The --exclude-if-present pairs a sync folder (a Get-SyncFolders / Get-SyncRegions item) is synced with, emitted
+    # unrolled: New-BisyncArgs adds them, and the old-copy check (Test-RegionCopyComplete) measures with the same ones.
+    # A synced folder never uploads an encrypted folder moved into it (one carries .pikpak-encrypted.json);
+    # the path excludes in its filters file only cover the encrypted folders where the config says they are.
+    # On PikPak that file is stored under its encrypted name (EncryptedMarker, Set-RegionEncryptedMarker): a stale
+    # encrypted copy left in the synced folder's place (its config entry removed) is never downloaded as gibberish.
+    # The mirror image: an encrypted folder never uploads (encrypted) a set-up synced folder moved into it (one
+    # carries .pikpak-sync.json). Through the crypt remote the PikPak side sees the plain name as well.
+    param([Parameter(Mandatory)][hashtable]$Folder)
+    if ($Folder.Kind -eq 'pair') {
+        '--exclude-if-present'; '.pikpak-encrypted.json'
+        if (-not [string]::IsNullOrEmpty([string]$Folder['EncryptedMarker'])) { '--exclude-if-present'; [string]$Folder['EncryptedMarker'] }
+    }
+    else {
+        '--exclude-if-present'; '.pikpak-sync.json'
+    }
+}
+
+function Test-RemoteOverrideSpec {
+    # Internal: $true when the remote part of -Target carries a connection-string override (a ',' or a quote), split
+    # like rclone does (Split-RemoteSpec); a target that does not split is judged by the text before its first ':'
+    # (an unbalanced quote there keeps rclone from splitting it at all).
+    param([Parameter(Mandatory)][string]$Target)
+    $remote = $null
+    try { $remote = [string](Split-RemoteSpec -Path $Target).Remote }
+    catch {
+        $i = $Target.IndexOf(':')
+        if ($i -ge 1) { $remote = $Target.Substring(0, $i) }
+        elseif ($Target.IndexOf("'") -ge 0) { $remote = $Target }
+    }
+    ($null -ne $remote) -and $remote.IndexOfAny([char[]]@(',', "'")) -ge 0
+}
+
 function New-BisyncArgs {
     # One sync folder (a Get-SyncFolders item): a synced folder or an encrypted folder, same flags for both.
     [CmdletBinding()]
@@ -89,21 +123,8 @@ function New-BisyncArgs {
         '--log-level', 'INFO',
         '--log-file', $LogFile
     ))
-    # A synced folder never uploads an encrypted folder moved into it (one carries .pikpak-encrypted.json);
-    # the path excludes in its filters file only cover the encrypted folders where the config says they are.
-    # On PikPak that file is stored under its encrypted name (EncryptedMarker, Set-RegionEncryptedMarker): a stale
-    # encrypted copy left in the synced folder's place (its config entry removed) is never downloaded as gibberish.
-    if ($Folder.Kind -eq 'pair') {
-        $a.AddRange([string[]]@('--exclude-if-present', '.pikpak-encrypted.json'))
-        if (-not [string]::IsNullOrEmpty([string]$Folder['EncryptedMarker'])) {
-            $a.AddRange([string[]]@('--exclude-if-present', [string]$Folder['EncryptedMarker']))
-        }
-    }
-    else {
-        # The mirror image: an encrypted folder never uploads (encrypted) a set-up synced folder moved into it (one
-        # carries .pikpak-sync.json). Through the crypt remote the PikPak side sees the plain name as well.
-        $a.AddRange([string[]]@('--exclude-if-present', '.pikpak-sync.json'))
-    }
+    # Moved-in folders of the other kind are never uploaded (Get-RegionExcludeIfPresentArgs says how).
+    $a.AddRange([string[]]@(Get-RegionExcludeIfPresentArgs -Folder $Folder))
     if ($Resync) { $a.Add('--resync') }
     if ($Force) { $a.Add('--force') }
     $a.ToArray()
@@ -121,6 +142,10 @@ function New-PruneArgs {
         [Parameter(Mandatory)][string]$LogFile
     )
     if ([string]::IsNullOrWhiteSpace($Target)) { throw 'prune target is empty' }
+    # A remote target is split like rclone does (Split-RemoteSpec, quotes kept); a remote part with an override
+    # (',' or a quote: private,remote='pikpak:...':X) is refused. A local holding folder (D:\.pikpak-holding) splits at
+    # its drive colon and passes this check.
+    if (Test-RemoteOverrideSpec -Target $Target) { throw ('refusing to prune through a remote override: ' + $Target) }
     if ($Target -match '^[^:]+:$') { throw ('refusing to prune a bare remote root: ' + $Target) }
     if ($Target -match '^[A-Za-z]:\\?$') { throw ('refusing to prune a drive root: ' + $Target) }
     if ($Days -lt 1) { throw ('prune Days must be at least 1 (got {0})' -f $Days) }
@@ -133,24 +158,28 @@ function New-PruneArgs {
 }
 
 function New-PurgeArgs {
-    # Deletes one remote folder and everything in it (PikPak moves it to its trash). Only for the old copy of a
-    # folder whose kind was changed; the caller checks that the target is exactly that folder (see
-    # Assert-ConversionPurgeTarget). Refused here, whatever the caller: an empty target, anything that is not
-    # <remote>:<path> (a local path, a drive letter), a bare remote root, and a path with an empty, '.' or '..'
-    # segment or a segment with leading or trailing spaces.
+    # Deletes one remote folder and everything in it (PikPak moves it to its trash): the old copy of a folder whose
+    # kind was changed (Invoke-PendingOldCopyDeletes, after its guards) or an encrypted folder deleted from the app
+    # (Invoke-GuiActionPrivateDeleteRemote, after Assert-GuiNothingSyncedInside); the caller checks that the target is
+    # exactly that folder, through the plain remote. Refused here, whatever the caller: an empty target, anything that
+    # is not <remote>:<path> (a local path, a drive letter), a remote with an override (a ',' or a quote in the remote
+    # part, split like rclone does with Split-RemoteSpec: never purge through a crypt override), a bare remote root,
+    # and a path with an empty, '.' or '..' segment or a segment with leading or trailing spaces.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string]$Target,
         [Parameter(Mandatory)][string]$LogFile
     )
     if ([string]::IsNullOrWhiteSpace($Target)) { throw 'refusing to purge: the target is empty' }
-    $i = $Target.IndexOf(':')
-    if ($i -lt 1) { throw ('refusing to purge: not a remote path: ' + $Target) }
-    $remote = $Target.Substring(0, $i)
+    if (Test-RemoteOverrideSpec -Target $Target) { throw ('refusing to purge through a remote override: ' + $Target) }
+    $spec = $null
+    try { $spec = Split-RemoteSpec -Path $Target } catch { $spec = $null }
+    if ($null -eq $spec) { throw ('refusing to purge: not a remote path: ' + $Target) }
+    $remote = [string]$spec.Remote
     if ($remote -match '^[A-Za-z]$' -or $remote.Trim() -ne $remote -or $remote -match '[\/]') {
         throw ('refusing to purge: not a remote path: ' + $Target)
     }
-    $path = $Target.Substring($i + 1)
+    $path = [string]$spec.Path
     if ($path.Trim().Trim('/').Trim() -eq '') { throw ('refusing to purge a bare remote root: ' + $Target) }
     if ($path.Contains('\')) { throw ('refusing to purge: a remote path uses /: ' + $Target) }
     foreach ($seg in $path.Split('/')) {

@@ -123,11 +123,15 @@ function Send-MirrorToast {
     param(
         [Parameter(Mandatory)][string]$Title,
         [Parameter(Mandatory)][string]$Message,
-        $Config
+        $Config,
+        [string]$LogMessage
     )
-    # Every notification is also kept in the daily log; logging problems never block the toast.
+    # Every notification is also kept in the daily log; logging problems never block the toast. -LogMessage: the text
+    # the log keeps instead of -Message (a toast may name a folder the log must not: an encrypted folder's Name).
     if ($null -ne $Config) {
-        try { Write-MirrorLog -Config $Config -Message ('Notify: ' + $Message) } catch { }
+        $logText = $Message
+        if (-not [string]::IsNullOrEmpty($LogMessage)) { $logText = $LogMessage }
+        try { Write-MirrorLog -Config $Config -Message ('Notify: ' + $logText) } catch { }
     }
     try {
         Show-MirrorToastNative -Title $Title -Message $Message

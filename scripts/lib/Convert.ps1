@@ -647,3 +647,324 @@ function Invoke-MirrorFolderConversion {
     }
     & $finish $true $deleted ((@($kindText, $copyText) + @($problems.ToArray()) + @($syncText)) -join ' ')
 }
+
+# ----- Old copies: deleted once the new copy is verified ------------------------------------------------------------
+# A change of kind records the folder's old place in State.PendingOldCopies (Add-PendingOldCopy); a run deletes it
+# (Invoke-PendingOldCopyDeletes) only after the region that now syncs the folder synced in that run and both sides
+# measure the same, and only when the guards hold: nothing configured lives at or below the place, the place's own
+# top marker (if any) is the folder's. Logs name the folder by its config Id only (never a PC path, Name or raw place).
+
+function Get-ConfiguredRawPlaces {
+    # Where each configured folder sits in PikPak: @(@{ Folder = <Get-SyncFolders item>; Raw = <Get-RawTreePath> }),
+    # emitted unrolled (wrap in @()). The encrypted names are fetched in one call first. A failed lookup throws what it
+    # throws ('crypt-names-failed: ...', which may name a folder: a caller logs only a message without a name).
+    # -SkipStopped leaves out every (effectively) stopped folder; -Kind keeps only folders of that kind (default both).
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [string]$LogFile, [switch]$SkipStopped,
+        [ValidateSet('pair', 'private')][string]$Kind)
+    $entries = @(Get-TreeEntries -Config $Config)
+    $configured = @(Get-SyncFolders -Config $Config | Where-Object {
+            ([string]::IsNullOrEmpty($Kind) -or $_.Kind -eq $Kind) -and -not ($SkipStopped -and $_.Stopped)
+        })
+    $need = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $configured) {
+        foreach ($seg in @(Get-TreePlaceSegments -Entries $entries -Path ([string]$f.Local))) { if ($seg.Encrypted) { $need.Add([string]$seg.Name) } }
+    }
+    $names = $null
+    if ($need.Count -gt 0) { $names = ConvertTo-EncryptedNames -Config $Config -Names $need.ToArray() -LogFile $LogFile }
+    foreach ($f in $configured) {
+        @{ Folder = $f; Raw = (Get-RawTreePath -Config $Config -Path ([string]$f.Local) -Entries $entries -Names $names) }
+    }
+}
+
+function New-RemoteCheckError {
+    # Internal: the exception of a check that could not be made: message 'remote-check-failed: <What>' (no path, no
+    # name); Data['Detail'] is the line the app's log keeps (it names raw places only).
+    param([Parameter(Mandatory)][string]$What, [Parameter(Mandatory)][string]$Detail)
+    $e = New-Object System.InvalidOperationException ('remote-check-failed: ' + $What)
+    $e.Data['Detail'] = $Detail
+    $e
+}
+
+function Find-ConfiguredInsideRawPlace {
+    # Whether a folder that is configured on this PC lives inside the place -RawPath (below MirrorRoot, as PikPak spells
+    # it): @{ Inside = [bool]; TopId = [string] or $null }. Inside when a configured folder's place (Get-ConfiguredRawPlaces,
+    # ignoring case) is below -RawPath, or one recursive listing of <Remote>:<MirrorRoot>/<RawPath> finds a plain ID file
+    # (.pikpak-sync.json) or an encrypted top marker (under its encrypted name) at a configured folder's place or
+    # carrying a configured folder's Id. A plain marker is read with `cat` through the plain remote; an encrypted one
+    # through the crypt rooted at the marker's own folder (<PrivateRemote>,remote='<place>':.pikpak-encrypted.json), so
+    # no command line names a decrypted folder. A place that is not there (exit 3) holds nothing.
+    # -AllowStopped: a stopped configured folder (own flag or a folder above it) neither matches a place nor an Id.
+    # -IgnoreTop: the top markers at -RawPath itself (listed too, with '/<name>' includes) are read only to fill TopId
+    # (the Id they carry; '' for an unreadable marker; the Ids joined with '|' when the two disagree), never counted as
+    # inside. Without it the listing and the reads are exactly the app's delete check (Assert-GuiNothingSyncedInside).
+    # A failed listing or read throws 'remote-check-failed: <what>' (New-RemoteCheckError: no path, no name); a failed
+    # name lookup of the configured places throws what Get-ConfiguredRawPlaces throws, with Data['Stage'] = 'places'.
+    # -Runner: how rclone runs (a scriptblock taking the argument list and returning @{ ExitCode; Output }); default
+    # Invoke-RcloneOutput (the app passes its own).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$RawPath,
+        [string]$LogFile,
+        [switch]$AllowStopped,
+        [switch]$IgnoreTop,
+        [scriptblock]$Runner
+    )
+    if ($null -eq $Runner) { $Runner = { param([string[]]$A) Invoke-RcloneOutput -Arguments $A } }
+    $remote = [string]$Config['Remote']
+    $mirrorRoot = [string]$Config['MirrorRoot']
+    $crypt = [string]$Config['PrivateRemote']
+    $plainName = Get-FolderMarkerName -Kind 'pair'
+    $encName = Get-FolderMarkerName -Kind 'private'
+    $inside = @{ Inside = $true; TopId = $null }
+
+    $places = $null
+    try { $places = @(Get-ConfiguredRawPlaces -Config $Config -LogFile $LogFile -SkipStopped:$AllowStopped) }
+    catch {
+        try { $_.Exception.Data['Stage'] = 'places' } catch { }
+        throw
+    }
+    foreach ($p in $places) {
+        if (([string]$p.Raw).StartsWith($RawPath + '/', [StringComparison]::OrdinalIgnoreCase)) { return $inside }
+    }
+
+    $encMarker = $null
+    try { $encMarker = [string](ConvertTo-EncryptedNames -Config $Config -Names @($encName) -LogFile $LogFile)[$encName] }
+    catch { $encMarker = $null }
+    if ([string]::IsNullOrEmpty($encMarker)) {
+        throw (New-RemoteCheckError 'the encrypted marker name could not be had' 'Checking an encrypted folder in PikPak failed: the encrypted marker name could not be had.')
+    }
+    $base = Join-RemotePath $remote @($mirrorRoot, $RawPath)
+    $lsf = @('lsf', '-R', '--files-only', '--include', ('**/' + $plainName), '--include', ('**/' + $encMarker))
+    # -IgnoreTop: the top markers are listed for sure ('/<name>' matches at the top only), so only a marker that is
+    # there is read
+    if ($IgnoreTop) { $lsf += @('--include', ('/' + $plainName), '--include', ('/' + $encMarker)) }
+    $list = & $Runner ($lsf + @($base))
+    # exit 3: the folder is not there (any more), so nothing is inside it
+    if ($list.ExitCode -eq 3) { return @{ Inside = $false; TopId = $null } }
+    if ($list.ExitCode -ne 0) {
+        throw (New-RemoteCheckError ('the listing failed (exit {0})' -f $list.ExitCode) ('Listing {0} in PikPak failed (exit {1})' -f $base, $list.ExitCode))
+    }
+    $markers = New-Object System.Collections.Generic.List[object]
+    $tops = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @($list.Output)) {
+        $f = ([string]$line).Trim()
+        $kind = $null; $dir = $null
+        if ($f -ceq $plainName) { $kind = 'plain'; $dir = '' }
+        elseif ($IgnoreTop -and $f -ceq $encMarker) { $kind = 'encrypted'; $dir = '' }
+        elseif ($f.EndsWith('/' + $plainName, [StringComparison]::Ordinal)) { $kind = 'plain'; $dir = $f.Substring(0, $f.Length - $plainName.Length - 1) }
+        elseif ($f.EndsWith('/' + $encMarker, [StringComparison]::Ordinal)) { $kind = 'encrypted'; $dir = $f.Substring(0, $f.Length - $encMarker.Length - 1) }
+        if ($null -eq $kind) { continue }
+        # -IgnoreTop: the top markers are read below for TopId only, never counted
+        if ($IgnoreTop -and $dir -eq '') { if (-not $tops.Contains($kind)) { $tops.Add($kind) }; continue }
+        $raw = $RawPath
+        if ($dir -ne '') { $raw = $RawPath + '/' + $dir }
+        $markers.Add(@{ Kind = $kind; Raw = $raw })
+    }
+    foreach ($m in $markers) {
+        foreach ($p in $places) { if (([string]$p.Raw).Equals([string]$m.Raw, [StringComparison]::OrdinalIgnoreCase)) { return $inside } }
+    }
+    $readMarker = {
+        param([string]$Kind, [string]$Raw)
+        if ($Kind -eq 'plain') { $src = Join-RemotePath $remote @($mirrorRoot, $Raw, $plainName) }
+        else { $src = '{0},remote={1}:{2}' -f $crypt, (ConvertTo-RcloneQuoted (Join-RemotePath $remote @($mirrorRoot, $Raw))), $encName }
+        $r = & $Runner @('cat', $src)
+        $res = ConvertTo-RemoteMarkerResult -Result $r
+        if ($res.Failed) {
+            throw (New-RemoteCheckError ('reading a marker failed (exit {0})' -f $r.ExitCode) ('Reading a marker at {0} in PikPak failed (exit {1})' -f (Join-RemotePath $remote @($mirrorRoot, $Raw)), $r.ExitCode))
+        }
+        $res
+    }
+    foreach ($m in $markers) {
+        $res = & $readMarker $m.Kind $m.Raw
+        if ($res.Found -and -not $res.Marker.ContainsKey('Invalid')) {
+            $mid = [string]$res.Marker.Id
+            # $places already leaves out the stopped folders when -AllowStopped
+            foreach ($p in $places) {
+                $fid = [string]$p.Folder.Id
+                if (-not [string]::IsNullOrEmpty($fid) -and $fid -ieq $mid) { return $inside }
+            }
+        }
+    }
+
+    $topId = $null
+    if ($IgnoreTop) {
+        $ids = New-Object System.Collections.Generic.List[string]
+        foreach ($k in $tops) {
+            $res = & $readMarker $k $RawPath
+            if (-not $res.Found) { continue }
+            if ($res.Marker.ContainsKey('Invalid')) { $ids.Add('') } else { $ids.Add(([string]$res.Marker.Id).ToLowerInvariant()) }
+        }
+        $distinct = @($ids | Select-Object -Unique)
+        if ($distinct.Count -eq 1) { $topId = [string]$distinct[0] }
+        elseif ($distinct.Count -gt 1) { $topId = ($distinct -join '|') }
+    }
+    @{ Inside = $false; TopId = $topId }
+}
+
+function Test-RegionCopyComplete {
+    # Whether both sides of a region (a Get-SyncRegions item) hold the same: `rclone size --json` of its PC folder and of
+    # its PikPak place, each with --filter-from -FilterFile (the region's filter file) and the region's
+    # --exclude-if-present flags (Get-RegionExcludeIfPresentArgs), as its sync sees them. @{ Ok; Pc; PikPak; Why }:
+    # Pc / PikPak are Get-PlaceSize results ($null: not there); Ok when both are there and Count and Bytes are equal.
+    # A failed measure is Ok $false with Why = the exception's type name (its message names the place).
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Region, [Parameter(Mandatory)][string]$FilterFile, [string]$LogFile)
+    $extra = [string[]](@('--filter-from', $FilterFile) + @(Get-RegionExcludeIfPresentArgs -Folder $Region))
+    $pc = $null
+    $pk = $null
+    try {
+        $pc = Get-PlaceSize -Place ([string]$Region.Local) -LogFile $LogFile -Extra $extra
+        $pk = Get-PlaceSize -Place ([string]$Region.RemotePath) -LogFile $LogFile -Extra $extra
+    }
+    catch { return @{ Ok = $false; Pc = $pc; PikPak = $pk; Why = $_.Exception.GetType().Name } }
+    $ok = ($null -ne $pc) -and ($null -ne $pk) -and ([long]$pc.Count -eq [long]$pk.Count) -and ([long]$pc.Bytes -eq [long]$pk.Bytes)
+    @{ Ok = [bool]$ok; Pc = $pc; PikPak = $pk; Why = $null }
+}
+
+function Invoke-PendingOldCopyDeletes {
+    # One pass over State.PendingOldCopies (changed in memory; the caller saves the state). Per record (sorted by key):
+    # 1. no configured entry has its Id: dropped, toast (the folder is no longer set up);
+    # 2. the entry is (effectively) stopped or paused, or the StateKey of its region root (Get-TreeRegionRoot) is not in
+    #    -Ran (the regions whose bisync succeeded in this run; a budget cut is not in it): kept, quietly;
+    # 3. the region's two sides do not measure the same (Test-RegionCopyComplete, with the region's filter file from
+    #    -FilterFiles, StateKey -> path): kept, logged;
+    # 4. the guards: the place is a folder below MirrorRoot (Test-RemoteRawPath, 2 segments or more), it is not and does
+    #    not hold the place of any configured folder (stopped ones included), no configured folder's marker is below it
+    #    and its own top marker (if any) carries the folder's Id (Find-ConfiguredInsideRawPlace -IgnoreTop). Not so:
+    #    dropped, toast; the check fails: kept, logged, tried again at the next sync;
+    # 5. `rclone purge <Remote>:<MirrorRoot>/<raw>` through the plain remote, never a crypt override: exit 0 deleted
+    #    (toast), exit 3 gone already (dropped, no toast), else kept, logged.
+    # Returns @{ Deleted; Waiting; Dropped }, each the records' Ids (string[]). Every log line names the folder by its
+    # Id only; a toast names it (-LogMessage keeps the Id-only text in the log). -Now is the run's time.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)]$State,
+        [AllowEmptyCollection()][string[]]$Ran = @(),
+        [AllowEmptyCollection()][object[]]$Regions = @(),
+        [hashtable]$FilterFiles = @{},
+        [Parameter(Mandatory)][hashtable]$Context,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+    $deleted = New-Object System.Collections.Generic.List[string]
+    $waiting = New-Object System.Collections.Generic.List[string]
+    $dropped = New-Object System.Collections.Generic.List[string]
+    $result = { @{ Deleted = [string[]]$deleted.ToArray(); Waiting = [string[]]$waiting.ToArray(); Dropped = [string[]]$dropped.ToArray() } }
+    $pending = $State.PendingOldCopies
+    if ($null -eq $pending -or $pending.Count -eq 0) { return (& $result) }
+
+    $title = $script:MirrorToastTitle
+    if ([string]::IsNullOrEmpty($title)) { $title = 'PikPak Sync' }
+    $log = { param([string]$Message) try { Write-MirrorLog -Config $Config -Message $Message } catch { } }
+    $toast = {
+        param([string]$Text, [string]$Name, [string]$Who)
+        Send-MirrorToast -Title $title -Message ($Text -f $Name) -LogMessage ($Text -f $Who) -Config $Config
+    }
+    $goneText = 'The old copy of {0} in PikPak was not deleted: the folder is no longer set up. Delete it in PikPak yourself if you don''t need it.'
+    $guardText = 'The old copy of {0} in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+    $doneText = 'The old copy of {0} was deleted from PikPak after its new copy was checked. It is in PikPak''s trash.'
+    $side = {
+        param($Size)
+        if ($null -eq $Size) { return 'not there' }
+        '{0} files, {1} bytes' -f $Size.Count, $Size.Bytes
+    }
+
+    $entries = @(Get-TreeEntries -Config $Config)
+    foreach ($k in @(@($pending.Keys) | ForEach-Object { [string]$_ } | Sort-Object)) {
+        $rec = $pending[$k]
+        $id = [string]$rec['Id']
+        $name = [string]$rec['Name']
+        $raw = [string]$rec['Raw']
+        $who = 'folder Id ' + $id
+
+        # 1. Still set up?
+        $entry = $null
+        if (-not [string]::IsNullOrEmpty($id)) {
+            $entry = @($entries | Where-Object { -not [string]::IsNullOrEmpty([string]$_.Entry['Id']) -and [string]$_.Entry['Id'] -ieq $id }) | Select-Object -First 1
+        }
+        if ($null -eq $entry) {
+            $pending.Remove($k)
+            $dropped.Add($id)
+            & $toast $goneText $name $who
+            continue
+        }
+
+        # 2. Synced in this run? (A paused folder is left out of its region's sync, so its new copy is not checked.)
+        $root = $null
+        if (-not ($entry.Stopped -or $entry.Paused)) { $root = Get-TreeRegionRoot -TreeEntry $entry }
+        if ($null -eq $root) { $waiting.Add($id); continue }
+        $rkey = Get-ConversionStateKey -TreeEntry $root
+        if (@(@($Ran) | Where-Object { [string]$_ -ieq $rkey }).Count -eq 0) { $waiting.Add($id); continue }
+
+        # 3. The new copy is complete.
+        $region = @($Regions | Where-Object { $null -ne $_ -and [string]$_.StateKey -ieq $rkey }) | Select-Object -First 1
+        $filter = $null
+        foreach ($fk in @($FilterFiles.Keys)) { if ([string]$fk -ieq $rkey) { $filter = [string]$FilterFiles[$fk]; break } }
+        if ($null -eq $region -or [string]::IsNullOrEmpty($filter)) {
+            & $log ('old copy of {0} waits: the new copy is not complete yet (not measured)' -f $who)
+            $waiting.Add($id)
+            continue
+        }
+        $check = Test-RegionCopyComplete -Region $region -FilterFile $filter
+        if (-not $check.Ok) {
+            $detail = [string]$check.Why
+            if ([string]::IsNullOrEmpty($detail)) { $detail = 'PC {0}; PikPak {1}' -f (& $side $check.Pc), (& $side $check.PikPak) }
+            & $log ('old copy of {0} waits: the new copy is not complete yet ({1})' -f $who, $detail)
+            $waiting.Add($id)
+            continue
+        }
+
+        # 4. The guards (D6).
+        $refuse = (-not (Test-RemoteRawPath -RawPath $raw)) -or @($raw.Split('/')).Count -lt 2
+        if (-not $refuse) {
+            try {
+                foreach ($p in @(Get-ConfiguredRawPlaces -Config $Config)) {
+                    $praw = [string]$p.Raw
+                    if ($praw.Equals($raw, [StringComparison]::OrdinalIgnoreCase) -or $praw.StartsWith($raw + '/', [StringComparison]::OrdinalIgnoreCase)) { $refuse = $true; break }
+                }
+                if (-not $refuse) {
+                    $found = Find-ConfiguredInsideRawPlace -Config $Config -RawPath $raw -IgnoreTop
+                    if ($found.Inside -or ($null -ne $found.TopId -and [string]$found.TopId -ine $id)) { $refuse = $true }
+                }
+            }
+            catch {
+                & $log ('old copy of {0}: the check failed ({1}); tried again at the next sync' -f $who, $_.Exception.GetType().Name)
+                $waiting.Add($id)
+                continue
+            }
+        }
+        if ($refuse) {
+            $pending.Remove($k)
+            $dropped.Add($id)
+            & $toast $guardText $name $who
+            continue
+        }
+
+        # 5. Delete it (PikPak's trash), through the plain remote.
+        $target = Join-RemotePath ([string]$Config['Remote']) @([string]$Config['MirrorRoot'], $raw)
+        $plog = New-RunLogFile -Context $Context -Label 'purge-old-copy'
+        $exit = $null
+        try { $exit = [int](Invoke-Rclone -Arguments ([string[]](New-PurgeArgs -Target $target -LogFile $plog))).ExitCode }
+        catch {
+            & $log ('deleting the old copy of {0} failed ({1})' -f $who, $_.Exception.GetType().Name)
+            $waiting.Add($id)
+            continue
+        }
+        if ($exit -eq 0) {
+            $pending.Remove($k)
+            $deleted.Add($id)
+            & $toast $doneText $name $who
+        }
+        elseif ($exit -eq 3) {
+            $pending.Remove($k)
+            $dropped.Add($id)
+        }
+        else {
+            & $log ('deleting the old copy of {0} failed (exit {1}, see {2})' -f $who, $exit, $plog)
+            $waiting.Add($id)
+        }
+    }
+    & $result
+}

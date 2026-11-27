@@ -750,6 +750,21 @@ function Invoke-MirrorRun {
             else { $state.DayStopped = Get-DayKey -Now $Now }
         }
 
+        # 5b. Old copies of folders whose kind was changed (State.PendingOldCopies): each is deleted in PikPak once the
+        #     region that now syncs the folder synced in this run (in $ran: a budget cut or a failure is not) and both
+        #     sides measure the same, after the guards (Invoke-PendingOldCopyDeletes). Also in a run of some folders.
+        #     A failure here never fails the run; it is logged by its type only (no path, no name).
+        if ($null -ne $state.PendingOldCopies -and $state.PendingOldCopies.Count -gt 0) {
+            try {
+                $filterFiles = @{}
+                foreach ($fk in @($rec.Filters.Keys)) { $filterFiles[[string]$fk] = [string]$rec.Filters[$fk].Path }
+                $null = Invoke-PendingOldCopyDeletes -Config $Config -State $state -Ran $ran.ToArray() -Regions $regions -FilterFiles $filterFiles -Context $ctx -Now $Now
+            }
+            catch {
+                try { Write-MirrorLog -Config $Config -Message ('deleting old copies failed ({0}); tried again at the next sync' -f $_.Exception.GetType().Name) } catch { }
+            }
+        }
+
         # 6. Prune holding areas (exit 3 = directory not found yet, which is fine), then old logs: at most once a
         #    day (State.LastPruneDay), and again at the next run when a prune failed.
         #    Encrypted regions have no PikPak holding (no --backup-dir2), so there is no encrypted holding to prune.

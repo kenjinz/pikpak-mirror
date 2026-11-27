@@ -77,6 +77,40 @@ Describe 'Get-MirrorState' {
         (Get-MirrorState -StateDir $dir).Migration | Should -BeNullOrEmpty
     }
 
+    It 'PendingOldCopies round-trips and defaults to an empty table' {
+        $dir = Join-Path $TestDrive 'oldstate-pending'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'state.json'), '{"Month":"2026-10","TransferredBytes":5,"Pairs":{}}')
+        $s = Get-MirrorState -StateDir $dir
+        $s.PendingOldCopies | Should -BeOfType [hashtable]
+        $s.PendingOldCopies.Count | Should -Be 0
+        (New-MirrorState).PendingOldCopies.Count | Should -Be 0
+        $now = [datetime]'2026-11-27T10:00:00'
+        Add-PendingOldCopy -State $s -Raw 'D/Parent/Docs' -Id 'id-1' -Name 'Docs' -Kind 'pair' -Now $now
+        Add-PendingOldCopy -State $s -Raw 'D/Parent/enc-Lock' -Id 'id-2' -Name 'Lock' -Kind 'private' -Now $now
+        $s.PendingOldCopies.ContainsKey('d/parent/docs') | Should -BeTrue
+        Save-MirrorState -StateDir $dir -State $s
+        $r = Get-MirrorState -StateDir $dir
+        $r.PendingOldCopies | Should -BeOfType [hashtable]
+        $r.PendingOldCopies.Count | Should -Be 2
+        $d = $r.PendingOldCopies['d/parent/docs']
+        $d | Should -BeOfType [hashtable]
+        $d.Raw | Should -BeExactly 'D/Parent/Docs'
+        $d.Id | Should -BeExactly 'id-1'
+        $d.Name | Should -BeExactly 'Docs'
+        $d.Kind | Should -BeExactly 'pair'
+        $d.Since | Should -BeExactly $now.ToString('o')
+        $r.PendingOldCopies['d/parent/enc-lock'].Kind | Should -BeExactly 'private'
+        # the key ignores case
+        Remove-PendingOldCopy -State $r -Raw 'd/PARENT/docs'
+        $r.PendingOldCopies.Count | Should -Be 1
+        Remove-PendingOldCopy -State $r -Raw 'D/Parent/enc-Lock'
+        Save-MirrorState -StateDir $dir -State $r
+        $e = Get-MirrorState -StateDir $dir
+        $e.PendingOldCopies | Should -BeOfType [hashtable]
+        $e.PendingOldCopies.Count | Should -Be 0
+    }
+
     It 'round-trips through disk' {
         $dir = Join-Path $TestDrive 'rt'
         $s = Get-MirrorState -StateDir $dir

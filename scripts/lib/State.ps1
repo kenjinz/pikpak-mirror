@@ -17,6 +17,10 @@
 # Migration: $null, or the progress of the one-time move to the mirror tree layout (Invoke-MirrorMigration):
 # @{ Done = <StateKeys of the moves done>; Measured = @{ <move key> = @{ Count; Bytes; Name; To; ToMeasure } (the old
 # place measured just before its move, and where it went, so a re-run can verify a move that was interrupted) } }.
+# PendingOldCopies: the old copies in PikPak of folders whose kind was changed, still to be deleted once the new copy is
+# verified (Invoke-PendingOldCopyDeletes): hashtable <raw place, lower-cased> -> @{ Raw (the place below MirrorRoot as
+# PikPak spells it); Id (the folder's config Id); Name (the folder's Name, for the toast only); Kind ('pair'|'private',
+# the OLD kind); Since (ISO) }.
 
 function New-MirrorState {
     [pscustomobject]@{
@@ -36,6 +40,7 @@ function New-MirrorState {
         LastPruneDay         = $null
         EncryptedMarkerName  = $null
         Migration            = $null
+        PendingOldCopies     = @{}
     }
 }
 
@@ -107,6 +112,23 @@ function Get-MirrorState {
         }
         $state.Migration = @{ Done = $done; Measured = $measured }
     }
+    if ($props -contains 'PendingOldCopies' -and $null -ne $json.PendingOldCopies) {
+        $pending = @{}
+        foreach ($p in $json.PendingOldCopies.PSObject.Properties) {
+            if ($null -eq $p.Value) { continue }
+            $entry = @{}
+            foreach ($f in @('Raw', 'Id', 'Name', 'Kind')) {
+                $v = $p.Value.PSObject.Properties[$f]
+                if ($null -ne $v -and $null -ne $v.Value) { $entry[$f] = [string]$v.Value } else { $entry[$f] = $null }
+            }
+            $since = $p.Value.PSObject.Properties['Since']
+            $entry['Since'] = $null
+            if ($null -ne $since) { $entry['Since'] = ConvertTo-IsoText $since.Value }
+            if ([string]::IsNullOrEmpty([string]$entry['Raw'])) { continue }
+            $pending[([string]$entry['Raw']).ToLowerInvariant()] = $entry
+        }
+        $state.PendingOldCopies = $pending
+    }
     if ($props -contains 'QuotaWarned') { $state.QuotaWarned = [bool]$json.QuotaWarned }
     if ($props -contains 'BudgetPauseNotified') { $state.BudgetPauseNotified = [bool]$json.BudgetPauseNotified }
     if ($props -contains 'LastRunInfo' -and $null -ne $json.LastRunInfo) {
@@ -166,6 +188,29 @@ function Save-MirrorState {
     finally {
         if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
+}
+
+function Add-PendingOldCopy {
+    # Records the old copy at raw place -Raw of the folder -Id (old kind -Kind) to be deleted once its new copy is
+    # verified. The key is the raw place lower-cased (PikPak ignores case); a record for the same place is replaced.
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$Raw,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind,
+        [Parameter(Mandatory)][datetime]$Now
+    )
+    if ($null -eq $State.PendingOldCopies) { $State.PendingOldCopies = @{} }
+    $State.PendingOldCopies[$Raw.ToLowerInvariant()] = @{ Raw = $Raw; Id = $Id; Name = $Name; Kind = $Kind; Since = $Now.ToString('o') }
+}
+
+function Remove-PendingOldCopy {
+    # Forgets the old copy recorded at raw place -Raw (case-insensitive); nothing when there is none.
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Raw)
+    if ($null -eq $State.PendingOldCopies) { return }
+    $k = $Raw.ToLowerInvariant()
+    if ($State.PendingOldCopies.ContainsKey($k)) { $State.PendingOldCopies.Remove($k) }
 }
 
 function Get-MonthKey {

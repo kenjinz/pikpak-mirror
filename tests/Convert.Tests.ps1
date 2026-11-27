@@ -572,6 +572,386 @@ Describe 'Get-FolderConversionPlan' {
 }
 
 
+Describe 'Old copies' {
+    # Invoke-PendingOldCopyDeletes and its checks: the old copy of a folder whose kind was changed is deleted in PikPak
+    # only after a run synced the region that now holds the folder and both sides measure the same (Review Focus 1),
+    # and never when the place is (or holds) a configured folder's (Review Focus 2). Logs name folder Ids only (5).
+    BeforeAll {
+        function New-MarkerJson {
+            param([string]$Id, [string]$Kind = 'synced')
+            '{"app":"pikpak-mirror","version":1,"id":"' + $Id + '","kind":"' + $Kind + '","name":"X"}'
+        }
+        function New-Case {
+            # Docs (Id $Id) was a synced folder and is encrypted now; Music is a synced folder beside it. -Name: the
+            # folder's name (Docs). -Back: Docs is a synced folder again (changed back before the old copy went).
+            # -Paused: Docs is paused. Returns @{ Root; Config; Id; MusicId; Local; OldRaw; State; Regions; Key;
+            # Filters; Ctx }.
+            param([string]$Name = 'Docs', [switch]$Back, [switch]$Paused)
+            $root = New-TestRoot
+            if ($Back) { $raw = New-RawConfig -Root $root -Pairs @(@{ Name = $Name; Dir = $Name }, @{ Name = 'Music'; Dir = 'Music' }) }
+            else { $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Music'; Dir = 'Music' }) -PrivatePaths @(@{ Name = $Name; Dir = $Name }) }
+            $id = [guid]::NewGuid().ToString(); $musicId = [guid]::NewGuid().ToString()
+            foreach ($e in @(@($raw.Pairs) + @($raw.PrivatePaths) | Where-Object { $_ })) {
+                if ([string]$e.Name -ceq 'Music') { $e.Id = $musicId } else { $e.Id = $id; if ($Paused) { $e.Paused = $true } }
+            }
+            $local = Join-Path $root ('watch\' + $Name)
+            $oldRaw = Get-PlainPlace -Path $local
+            $state = New-MirrorState
+            Add-PendingOldCopy -State $state -Raw $oldRaw -Id $id -Name $Name -Kind 'pair' -Now $script:Now
+            $regions = @(Get-SyncRegions -Config $raw)
+            $key = 'private:' + $Name
+            if ($Back) { $key = $Name }
+            $filters = @{}
+            foreach ($r in $regions) { $filters[[string]$r.StateKey] = Join-Path $root ('filters-' + ([string]$r.StateKey).Replace(':', '_') + '.txt') }
+            @{
+                Root = $root; Config = $raw; Id = $id; MusicId = $musicId; Local = $local; OldRaw = $oldRaw; State = $state
+                Regions = $regions; Key = $key; Filters = $filters; Ctx = @{ StateDir = $raw.StateDir; Now = $script:Now; LogCounter = 0 }
+            }
+        }
+        function Invoke-Case {
+            param([hashtable]$C, [string[]]$Ran)
+            Invoke-PendingOldCopyDeletes -Config $C.Config -State $C.State -Ran $Ran -Regions $C.Regions -FilterFiles $C.Filters -Context $C.Ctx -Now $script:Now
+        }
+        function Get-Region { param([hashtable]$C, [string]$Key) @($C.Regions | Where-Object { [string]$_.StateKey -ceq $Key })[0] }
+    }
+    BeforeEach {
+        $script:TreeCryptCache = $null
+        # size: $script:sizes[<place>] = @{ Code; Count; Bytes } (default: 2 files, 10 bytes); lsf: $script:lsf =
+        # @{ Code; Out }; cat: $script:cats[<source>] = marker text or an exit code (default: not found, exit 3)
+        $script:sizes = @{}
+        $script:lsf = @{ Code = 0; Out = @() }
+        $script:cats = @{}
+        $script:outCalls = New-Object System.Collections.Generic.List[object]
+        Mock Invoke-RcloneOutput {
+            $a = [string[]]$Arguments
+            if ($a[0] -eq 'cryptdecode') {
+                $i = [array]::IndexOf($a, '--')
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($a | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+            }
+            $script:outCalls.Add($a)
+            if ($a[0] -eq 'size') {
+                $s = $script:sizes[$a[1]]
+                if ($null -eq $s) { $s = @{ Code = 0; Count = 2; Bytes = 10 } }
+                if ($s.Code -ne 0) { return [pscustomobject]@{ ExitCode = $s.Code; Output = [string[]]@() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@(('{"count":' + $s.Count + ',"bytes":' + $s.Bytes + '}')) }
+            }
+            if ($a[0] -eq 'lsf') { return [pscustomobject]@{ ExitCode = $script:lsf.Code; Output = [string[]]@($script:lsf.Out) } }
+            if ($a[0] -eq 'cat') {
+                if (-not $script:cats.ContainsKey($a[1])) { return [pscustomobject]@{ ExitCode = 3; Output = [string[]]@() } }
+                $v = $script:cats[$a[1]]
+                if ($v -is [int]) { return [pscustomobject]@{ ExitCode = $v; Output = [string[]]@() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($v) }
+            }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+        $script:purges = New-Object System.Collections.Generic.List[object]
+        $script:purgeExit = 0
+        Mock Invoke-Rclone {
+            $script:purges.Add([string[]]$Arguments)
+            [pscustomobject]@{ ExitCode = $script:purgeExit; Bytes = 0; LogFile = $null; BudgetHit = $false }
+        }
+        $script:toasts = New-Object System.Collections.Generic.List[object]
+        Mock Send-MirrorToast { $script:toasts.Add(@{ Message = $Message; LogMessage = $LogMessage }) }
+        $script:logs = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:logs.Add($Message) }
+    }
+    AfterEach { $script:TreeCryptCache = $null }
+
+    It 'Test-RegionCopyComplete is Ok only when both sides match in count and bytes, measured with --filter-from and the exclude-if-present flags' {
+        $c = New-Case
+        $rg = Get-Region $c $c.Key
+        $f = $c.Filters[$c.Key]
+        $pc = [string]$rg.Local; $pk = [string]$rg.RemotePath
+        $r = Test-RegionCopyComplete -Region $rg -FilterFile $f
+        $r.Ok | Should -BeTrue
+        $r.Pc.Count | Should -Be 2
+        $r.PikPak.Bytes | Should -Be 10
+        $sz = @($script:outCalls | Where-Object { $_[0] -eq 'size' })
+        $sz.Count | Should -Be 2
+        @($sz | ForEach-Object { $_[1] }) | Should -Be @($pc, $pk)
+        foreach ($x in $sz) {
+            (Get-ArgValue $x '--filter-from') | Should -BeExactly $f
+            (Get-ArgValue $x '--exclude-if-present') | Should -BeExactly '.pikpak-sync.json'
+            $x | Should -Not -Contain '--checksum'
+        }
+        $script:sizes[$pk] = @{ Code = 0; Count = 1; Bytes = 10 }
+        (Test-RegionCopyComplete -Region $rg -FilterFile $f).Ok | Should -BeFalse
+        $script:sizes[$pk] = @{ Code = 0; Count = 2; Bytes = 9 }
+        (Test-RegionCopyComplete -Region $rg -FilterFile $f).Ok | Should -BeFalse
+        # not in PikPak at all
+        $script:sizes[$pk] = @{ Code = 3 }
+        $r = Test-RegionCopyComplete -Region $rg -FilterFile $f
+        $r.Ok | Should -BeFalse
+        $null -eq $r.PikPak | Should -BeTrue
+        # a failed measure is not Ok, and says only the exception's type
+        $script:sizes[$pk] = @{ Code = 1 }
+        $r = Test-RegionCopyComplete -Region $rg -FilterFile $f
+        $r.Ok | Should -BeFalse
+        $r.Why | Should -BeExactly 'RuntimeException'
+        # a synced region measures with its own flags (.pikpak-encrypted.json)
+        $m = Get-Region $c 'Music'
+        $script:outCalls.Clear()
+        (Test-RegionCopyComplete -Region $m -FilterFile 'x.txt').Ok | Should -BeTrue
+        $msz = @($script:outCalls | Where-Object { $_[0] -eq 'size' })
+        $msz.Count | Should -Be 2
+        foreach ($x in $msz) { (Get-ArgValue $x '--exclude-if-present') | Should -BeExactly '.pikpak-encrypted.json' }
+    }
+
+    It 'deletes the old copy only after its region synced this run and both sides match' {
+        $c = New-Case
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json', 'a/b.txt') }
+        $script:cats[('pikpak:PC-Mirror/' + $c.OldRaw + '/.pikpak-sync.json')] = (New-MarkerJson $c.Id)
+        $r = Invoke-Case $c @('Music', $c.Key.ToUpperInvariant())
+        @($r.Deleted) | Should -Be @($c.Id)
+        $script:purges.Count | Should -Be 1
+        $script:purges[0][0] | Should -Be 'purge'
+        $script:purges[0][1] | Should -BeExactly ('pikpak:PC-Mirror/' + $c.OldRaw)
+        (Get-ArgValue $script:purges[0] '--log-file') | Should -Match 'purge-old-copy'
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts.Count | Should -Be 1
+        $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs was deleted from PikPak after its new copy was checked. It is in PikPak''s trash.'
+        $script:toasts[0].LogMessage | Should -Match ('folder Id ' + $c.Id)
+        $script:toasts[0].LogMessage | Should -Not -Match 'Docs'
+        # the marker listing was of the old place
+        $l = @($script:outCalls | Where-Object { $_[0] -eq 'lsf' })
+        $l.Count | Should -Be 1
+        $l[0][-1] | Should -BeExactly ('pikpak:PC-Mirror/' + $c.OldRaw)
+        # its own top markers are listed for sure, and only a listed one is read
+        $l[0] | Should -Contain '/.pikpak-sync.json'
+        $l[0] | Should -Contain '/enc-.pikpak-encrypted.json'
+        @($script:outCalls | Where-Object { $_[0] -eq 'cat' } | ForEach-Object { $_[1] }) | Should -Be @('pikpak:PC-Mirror/' + $c.OldRaw + '/.pikpak-sync.json')
+        # measured before the purge
+        $order = @($script:outCalls | ForEach-Object { $_[0] })
+        $order[0] | Should -Be 'size'
+    }
+
+    It 'keeps the record when the region did not run, was cut by the budget, or the sizes differ' {
+        $c = New-Case
+        # not run this time (another region ran; or a budget cut: a cut region is not in -Ran)
+        foreach ($ran in @(@(), @('Music'))) {
+            $r = Invoke-Case $c $ran
+            @($r.Deleted).Count | Should -Be 0
+            @($r.Waiting) | Should -Be @($c.Id)
+        }
+        @($script:outCalls | Where-Object { $_[0] -eq 'size' }).Count | Should -Be 0
+        $script:logs.Count | Should -Be 0
+        # synced, but the new copy is short (an upload cut off, a file changed between the sync and the measure)
+        $rg = Get-Region $c $c.Key
+        $script:sizes[[string]$rg.RemotePath] = @{ Code = 0; Count = 1; Bytes = 5 }
+        $r = Invoke-Case $c @($c.Key)
+        @($r.Deleted).Count | Should -Be 0
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 1
+        @($script:logs) | Should -Contain ('old copy of folder Id {0} waits: the new copy is not complete yet (PC 2 files, 10 bytes; PikPak 1 files, 5 bytes)' -f $c.Id)
+        # a measure that fails waits too, naming the exception type only
+        $script:logs.Clear()
+        $script:sizes[[string]$rg.RemotePath] = @{ Code = 1 }
+        $null = Invoke-Case $c @($c.Key)
+        @($script:logs) | Should -Contain ('old copy of folder Id {0} waits: the new copy is not complete yet (RuntimeException)' -f $c.Id)
+        $script:purges.Count | Should -Be 0
+        $script:toasts.Count | Should -Be 0
+        # a paused folder is left out of its region's sync: its new copy is not checked, the record stays
+        $p = New-Case -Paused
+        $script:sizes.Clear()
+        $r = Invoke-Case $p @($p.Key, 'Music')
+        @($r.Deleted).Count | Should -Be 0
+        $p.State.PendingOldCopies.Count | Should -Be 1
+        $script:purges.Count | Should -Be 0
+    }
+
+    It 'never purges a place that is a configured folder''s place again (changed back before the delete)' {
+        # Docs became encrypted and was made a synced folder again before its old (plain) copy went: that copy is
+        # its live place now.
+        $c = New-Case -Back
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json') }
+        $script:cats[('pikpak:PC-Mirror/' + $c.OldRaw + '/.pikpak-sync.json')] = (New-MarkerJson $c.Id)
+        $r = Invoke-Case $c @('Docs')
+        $script:purges.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts.Count | Should -Be 1
+        $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+        $script:toasts[0].LogMessage | Should -Not -Match 'Docs'
+        # the place spelled in other case is the same place
+        $c = New-Case -Back
+        $c.State.PendingOldCopies.Clear()
+        Add-PendingOldCopy -State $c.State -Raw $c.OldRaw.ToUpperInvariant() -Id $c.Id -Name 'Docs' -Kind 'private' -Now $script:Now
+        $null = Invoke-Case $c @('Docs')
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 0
+    }
+
+    It 'never purges when a configured folder''s marker is inside, or the top marker carries another Id; drops the record and says so' {
+        $guard = 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+        # a marker below the place belongs to Music (moved in there in PikPak)
+        $c = New-Case
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json', 'x/.pikpak-sync.json') }
+        $script:cats[$base + '/.pikpak-sync.json'] = (New-MarkerJson $c.Id)
+        $script:cats[$base + '/x/.pikpak-sync.json'] = (New-MarkerJson $c.MusicId)
+        $r = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts[-1].Message | Should -BeExactly $guard
+        # an encrypted marker below the place of a configured folder (read through the crypt at its own folder)
+        $c = New-Case
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        $script:lsf = @{ Code = 0; Out = @('in/enc-.pikpak-encrypted.json') }
+        $script:cats[("private,remote='" + $base + "/in':.pikpak-encrypted.json")] = (New-MarkerJson $c.MusicId 'encrypted')
+        $null = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        # the top marker carries another folder's Id
+        $c = New-Case
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json') }
+        $script:cats[$base + '/.pikpak-sync.json'] = (New-MarkerJson ([guid]::NewGuid().ToString()))
+        $null = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts[-1].Message | Should -BeExactly $guard
+        # a configured folder's place is below the place (no marker needed)
+        $c = New-Case
+        $c.State.PendingOldCopies.Clear()
+        $above = Get-PlainPlace -Path (Join-Path $c.Root 'watch')
+        Add-PendingOldCopy -State $c.State -Raw $above -Id $c.Id -Name 'Docs' -Kind 'pair' -Now $script:Now
+        $script:lsf = @{ Code = 0; Out = @() }
+        $null = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        # a place that is not a folder below the mirror root's drive folder is never purged
+        $c = New-Case
+        $c.State.PendingOldCopies.Clear()
+        Add-PendingOldCopy -State $c.State -Raw 'D' -Id $c.Id -Name 'Docs' -Kind 'pair' -Now $script:Now
+        $null = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 0
+    }
+
+    It 'keeps the record when the marker listing fails and tries again later' {
+        $c = New-Case
+        $script:lsf = @{ Code = 1; Out = @() }
+        $r = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        @($r.Waiting) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 1
+        $script:toasts.Count | Should -Be 0
+        @($script:logs | Where-Object { $_ -match ('^old copy of folder Id {0}: the check failed \(\w+\); tried again at the next sync$' -f $c.Id) }).Count | Should -Be 1
+        # a marker that cannot be read: the same
+        $script:logs.Clear()
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json') }
+        $script:cats[$base + '/.pikpak-sync.json'] = 1
+        $null = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        $c.State.PendingOldCopies.Count | Should -Be 1
+        @($script:logs | Where-Object { $_ -match 'the check failed' }).Count | Should -Be 1
+        # and the next run, with PikPak readable again, deletes it
+        $script:cats[$base + '/.pikpak-sync.json'] = (New-MarkerJson $c.Id)
+        $r = Invoke-Case $c @($c.Key)
+        @($r.Deleted) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+    }
+
+    It 'drops the record without deleting when the folder is no longer set up' {
+        $c = New-Case
+        $c.Config.PrivatePaths = @()
+        $c.Regions = @(Get-SyncRegions -Config $c.Config)
+        $r = Invoke-Case $c @('Music')
+        $script:purges.Count | Should -Be 0
+        $script:outCalls.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts.Count | Should -Be 1
+        $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: the folder is no longer set up. Delete it in PikPak yourself if you don''t need it.'
+        $script:toasts[0].LogMessage | Should -Match ('folder Id ' + $c.Id)
+        $script:toasts[0].LogMessage | Should -Not -Match 'Docs'
+        # a stopped folder is still set up: kept, quietly
+        $c = New-Case
+        $c.Config.PrivatePaths[0].Stopped = $true
+        $c.Regions = @(Get-SyncRegions -Config $c.Config)
+        $script:toasts.Clear()
+        $null = Invoke-Case $c @('Music')
+        $c.State.PendingOldCopies.Count | Should -Be 1
+        $script:toasts.Count | Should -Be 0
+        $script:purges.Count | Should -Be 0
+    }
+
+    It 'purges through the plain remote at <Remote>:<MirrorRoot>/<raw>, never a crypt override' {
+        # Docs was encrypted and is a synced folder now: its old copy has a scrambled name beside it
+        $c = New-Case -Back
+        $parent = Get-PlainPlace -Path (Join-Path $c.Root 'watch')
+        $old = $parent + '/enc-Docs'
+        $c.State.PendingOldCopies.Clear()
+        Add-PendingOldCopy -State $c.State -Raw $old -Id $c.Id -Name 'Docs' -Kind 'private' -Now $script:Now
+        $script:lsf = @{ Code = 0; Out = @('enc-.pikpak-encrypted.json') }
+        $script:cats[("private,remote='pikpak:PC-Mirror/" + $old + "':.pikpak-encrypted.json")] = (New-MarkerJson $c.Id 'encrypted')
+        $r = Invoke-Case $c @('Docs')
+        @($r.Deleted) | Should -Be @($c.Id)
+        $script:purges.Count | Should -Be 1
+        $script:purges[0][1] | Should -BeExactly ('pikpak:PC-Mirror/' + $old)
+        foreach ($x in $script:purges[0]) { $x | Should -Not -BeLike 'private*' }
+        # its own top marker was read through the crypt rooted at the old place
+        @($script:outCalls | Where-Object { $_[0] -eq 'cat' -and $_[1] -eq ("private,remote='pikpak:PC-Mirror/" + $old + "':.pikpak-encrypted.json") }).Count | Should -Be 1
+        # gone already (exit 3): the record goes, no toast
+        $c.State.PendingOldCopies.Clear(); $script:toasts.Clear(); $script:purges.Clear()
+        Add-PendingOldCopy -State $c.State -Raw $old -Id $c.Id -Name 'Docs' -Kind 'private' -Now $script:Now
+        $script:purgeExit = 3
+        $null = Invoke-Case $c @('Docs')
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts.Count | Should -Be 0
+        # a failed purge keeps it and logs the exit and the log file
+        Add-PendingOldCopy -State $c.State -Raw $old -Id $c.Id -Name 'Docs' -Kind 'private' -Now $script:Now
+        $script:purgeExit = 1
+        $script:purges.Clear()
+        $r = Invoke-Case $c @('Docs')
+        $c.State.PendingOldCopies.Count | Should -Be 1
+        @($r.Waiting) | Should -Be @($c.Id)
+        $log = Get-ArgValue $script:purges[0] '--log-file'
+        @($script:logs) | Should -Contain ('deleting the old copy of folder Id {0} failed (exit 1, see {1})' -f $c.Id, $log)
+    }
+
+    It 'logs only folder Ids: no raw place, PC path or Name in the log' {
+        # an encrypted folder named Lock (its old plain copy is at .../watch/Lock): every outcome logs its Id only
+        $c = New-Case -Name 'Lock'
+        $rg = Get-Region $c $c.Key
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        # waits
+        $script:sizes[[string]$rg.RemotePath] = @{ Code = 0; Count = 1; Bytes = 5 }
+        $null = Invoke-Case $c @($c.Key)
+        $script:sizes[[string]$rg.RemotePath] = @{ Code = 1 }
+        $null = Invoke-Case $c @($c.Key)
+        $script:sizes.Clear()
+        # the check fails
+        $script:lsf = @{ Code = 1; Out = @() }
+        $null = Invoke-Case $c @($c.Key)
+        # the purge fails, then works
+        $script:lsf = @{ Code = 0; Out = @('.pikpak-sync.json') }
+        $script:cats[$base + '/.pikpak-sync.json'] = (New-MarkerJson $c.Id)
+        $script:purgeExit = 1
+        $null = Invoke-Case $c @($c.Key)
+        $script:purgeExit = 0
+        $null = Invoke-Case $c @($c.Key)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        # refused by the guard; no longer set up
+        Add-PendingOldCopy -State $c.State -Raw $c.OldRaw -Id $c.Id -Name 'Lock' -Kind 'pair' -Now $script:Now
+        $script:cats[$base + '/.pikpak-sync.json'] = (New-MarkerJson $c.MusicId)
+        $null = Invoke-Case $c @($c.Key)
+        Add-PendingOldCopy -State $c.State -Raw $c.OldRaw -Id $c.Id -Name 'Lock' -Kind 'pair' -Now $script:Now
+        $c.Config.PrivatePaths = @()
+        $c.Regions = @(Get-SyncRegions -Config $c.Config)
+        $null = Invoke-Case $c @('Music')
+        $script:logs.Count | Should -BeGreaterThan 3
+        $script:toasts.Count | Should -Be 3
+        foreach ($m in @(@($script:logs) + @($script:toasts | ForEach-Object { $_.LogMessage }))) {
+            $m | Should -Not -Match 'Lock'
+            $m | Should -Not -Match ([regex]::Escape((Join-Path $c.Root 'watch')))
+            $m | Should -Not -Match ([regex]::Escape($c.OldRaw))
+        }
+    }
+}
+
 Describe 'Invoke-MirrorFolderConversion' {
     AfterEach { $script:TreeCryptCache = $null }
     BeforeEach {
@@ -630,7 +1010,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Message | Should -Match 'a sync is already running'
         $script:calls.Count | Should -Be 0
         [IO.File]::ReadAllBytes($path) | Should -Be $before
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
     }
 
     It 'changes nothing when today''s transfer limit is reached' {
@@ -685,7 +1065,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Changed | Should -BeFalse
         $r.Message | Should -Match 'is not an encrypted folder'
         $script:calls.Count | Should -Be 0
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
     }
 
     It 'switches, forgets the old state, purges the old copy and syncs the new form' {
@@ -747,7 +1127,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         Test-Path -LiteralPath (Join-Path $work "$docsSession.path2.lst") | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $work "$musicSession.path1.lst") | Should -BeTrue
         Test-Path -LiteralPath (Join-Path $work "$musicSession.path2.lst") | Should -BeTrue
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
         $script:toasts[0] | Should -BeExactly $r.Message
         $r.Message | Should -Match 'Docs is now an encrypted folder'
         $r.Message | Should -Match ([regex]::Escape('PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs)))
@@ -993,7 +1373,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         @(Get-Bisyncs | Where-Object { $_[2] -ceq (Get-PrivPlace $script:docs) }).Count | Should -Be 0
         $r.Message | Should -Match 'first encrypted sync did not run'
         $r.Message | Should -Match 'it runs at the next sync'
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
         $script:toasts[0] | Should -BeExactly $r.Message
         @((Get-MirrorConfig -Path $path).PrivatePaths).Count | Should -Be 1
     }
@@ -1009,7 +1389,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' may not have been deleted'))
         $r.Message | Should -Match 'rclone missing'
         $r.Message | Should -Match 'It was synced in its new form'
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
     }
 
     It 'tells the truth when the first sync in the new form throws' {
@@ -1022,7 +1402,7 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.Message | Should -Match '^Docs is now an encrypted folder\.'
         $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' was deleted'))
         $r.Message | Should -Match 'The first encrypted sync did not run \(state\.json is locked\); it runs at the next sync\.'
-        @($script:toasts).Count | Should -Be 1
+        $script:toasts.Count | Should -Be 1
     }
 
     It 'changes nothing when the last sync hits the delete safety stop' {
