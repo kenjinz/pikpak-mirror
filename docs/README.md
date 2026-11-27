@@ -392,6 +392,37 @@ In the app, **Home** shows it. The manual way:
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Get-Status.ps1 -Json` gives the same as JSON.
 
+### Home: the folder tree
+
+Home lists only your **top-level** folders: the ones that are not inside another folder you sync. A folder with
+folders inside it has a small triangle in front of its name. Press it to open one level: the subfolders appear under
+it, indented, and press it again to close. Open a subfolder with a triangle to go deeper. Only folders are shown, never
+files, and nothing is asked of PikPak to open a level: the list comes from this PC.
+
+- **The tag.** Every row has a tag, **Encrypted** or **Plain**. A subfolder that is not set up on its own takes the kind
+  of the folder it lies in, and its tag says so: **Encrypted** or **Plain**, followed by a dot and the word "inherited". A folder you added yourself shows its own kind with no "inherited". The **Encrypted** tag of an
+  encrypted folder you added shows its PikPak name when you hover it.
+- **The three states.** A subfolder that is not set up shows **Syncing**, **Paused** or **Stopped**, the same as the
+  folder it lies in. A new subfolder shows "Not synced yet." until the sync has seen it. A folder you set up
+  on its own (inside another one) is drawn in its place with its usual pill, buttons and **...** menu.
+- **Stop sync on a subfolder.** Press **...** on a subfolder that is not set up and choose **Stop sync**. Nothing is
+  deleted. The subfolder is added to your folders, stopped, as a folder of the same kind as the one around it, so the
+  sync leaves it alone on both sides. Folders you had set up inside it stop too. It now has its own row with
+  **Start sync**; the first sync after that is a merge of both sides, as for any stopped folder. It stays on the list
+  after **Start sync**, and **Remove from list** is not offered for it (it lies inside another folder).
+- **Attention.** When a folder is closed and a set-up folder inside it needs attention, the row says so ("1 folder inside
+  needs attention."), so a problem is not hidden by a closed folder.
+- **Long lists.** A level shows at most 200 folders that are not set up, sorted by name; the line "N more folders are not
+  shown." tells you the rest. Folders you set up on their own, and the folders on the way to one, are always shown.
+  A very slow folder stops being listed after 10 seconds and the line "Not every folder inside could be listed in time."
+  says so.
+- **Links and folders that can't be read.** A link (junction or symbolic link) is listed as a link and never opened,
+  because the sync does not follow links either. A folder that can't be read says so, and a folder you set up that is
+  gone from the PC is listed as missing, so you can still start it again or locate it.
+- **Opening a level again** lists it again; a folder you created in Explorer shows after you close and open its parent.
+  The status that refreshes by itself (every 10 to 60 seconds) updates the state of rows already shown, but does not
+  list the folders again.
+
 ## Logs
 
 All in `%LOCALAPPDATA%\PikPakMirror\logs` (paste that into the Explorer address bar):
