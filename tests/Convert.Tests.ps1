@@ -204,186 +204,357 @@ Describe 'Remove-BisyncListings' {
 }
 
 Describe 'Get-FolderConversionPlan' {
-    It 'plans synced to encrypted' {
+    BeforeAll {
+        function Set-EntryFields {
+            # Sets fields on the config entry named -Name (Pairs first, then PrivatePaths).
+            param([hashtable]$Raw, [string]$Name, [hashtable]$Fields)
+            $e = @(@($Raw.Pairs) + @($Raw.PrivatePaths) | Where-Object { $_ -and [string]$_.Name -ceq $Name }) | Select-Object -First 1
+            if ($null -eq $e) { throw "no entry $Name" }
+            foreach ($k in $Fields.Keys) { $e[$k] = $Fields[$k] }
+        }
+        function Add-Ids {
+            # Gives every entry of -Raw an Id (a fresh GUID) and returns Name -> Id.
+            param([hashtable]$Raw)
+            $ids = @{}
+            foreach ($e in @(@($Raw.Pairs) + @($Raw.PrivatePaths) | Where-Object { $_ })) {
+                $e.Id = [guid]::NewGuid().ToString(); $ids[[string]$e.Name] = $e.Id
+            }
+            $ids
+        }
+        function Get-PlanError {
+            param([hashtable]$Raw, [string]$Path, [string]$To)
+            $msg = $null
+            try { $null = Get-FolderConversionPlan -Config $Raw -Path $Path -To $To } catch { $msg = $_.Exception.Message }
+            $msg
+        }
+    }
+    BeforeEach {
+        # encrypted names from a fake cryptdecode (never real rclone): '<name>' -> 'enc-<name>'
+        Mock Invoke-RcloneOutput {
+            $i = [array]::IndexOf([string[]]$Arguments, '--')
+            [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+        } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+        $script:TreeCryptCache = $null
+    }
+    AfterEach { $script:TreeCryptCache = $null }
+
+    It 'plain top-level folder to encrypted: entry moves list, keeps its Id, own region before and after' {
         $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }, @{ Name = 'Music'; Dir = 'Music'; Remote = 'D/Music' })
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Music'; Dir = 'Music' })
+        $ids = Add-Ids $raw
+        $raw.Pairs[0].Id = $ids['Docs'].ToUpperInvariant()
         $docs = Join-Path $root 'watch\Docs'
         $p = Get-FolderConversionPlan -Config $raw -Path $docs -To 'encrypted'
-        @($p.NewConfig.Pairs | ForEach-Object { $_.Name }) | Should -Be @('Music')
-        @($p.NewConfig.PrivatePaths).Count | Should -Be 1
-        $p.NewConfig.PrivatePaths[0].Path | Should -Be $docs
-        $p.NewConfig.PrivatePaths[0].Name | Should -BeExactly 'Docs'
-        $p.OldRemote | Should -BeExactly (Get-PairPlace $docs)
-        $p.NewKind | Should -Be 'private'
-        $p.NewName | Should -BeExactly 'Docs'
-        $p.NewStateKey | Should -BeExactly 'private:Docs'
+        $p.FromSetUp | Should -BeTrue
         $p.From.Kind | Should -Be 'pair'
         $p.From.StateKey | Should -BeExactly 'Docs'
+        $p.Id | Should -BeExactly $ids['Docs'].ToLowerInvariant()
+        @($p.NewConfig.Pairs | Where-Object { $_ } | ForEach-Object { $_.Name }) | Should -Be @('Music')
+        @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 1
+        $p.NewConfig.PrivatePaths[0].Path | Should -Be $docs
+        $p.NewConfig.PrivatePaths[0].Name | Should -BeExactly 'Docs'
+        $p.NewConfig.PrivatePaths[0].Id | Should -BeExactly $ids['Docs'].ToLowerInvariant()
+        [object]::ReferenceEquals($p.NewEntry, $p.NewConfig.PrivatePaths[0]) | Should -BeTrue
+        $p.NewKind | Should -Be 'private'
+        $p.NewName | Should -BeExactly 'Docs'
+        $p.OldRegionKey | Should -BeExactly 'Docs'
+        $p.NewRegionKey | Should -BeExactly 'private:Docs'
+        $p.LastSyncKeys | Should -Be @('Docs')
+        $p.NewSyncKeys | Should -Be @('private:Docs')
+        @($p.Moves).Count | Should -Be 0
         $p.Note | Should -BeNullOrEmpty
+        $p.OldCopyPlace | Should -BeExactly ('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $docs))
         # the input is not changed
         @($raw.Pairs).Count | Should -Be 2
         @($raw.PrivatePaths).Count | Should -Be 0
+        # a top-level encrypted folder made plain is a pair of its own
+        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Vault'; Dir = 'Vault' })
+        $ids = Add-Ids $raw
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Vault') -To 'plain'
+        $expected = New-MirrorPair -Path (Join-Path $root 'watch\Vault') -Config $raw
+        foreach ($k in 'Name', 'Local', 'Remote', 'Priority') { $p.NewEntry[$k] | Should -Be $expected[$k] }
+        $p.NewEntry.Id | Should -BeExactly $ids['Vault']
+        @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
+        $p.OldRegionKey | Should -BeExactly 'private:Vault'
+        $p.NewRegionKey | Should -BeExactly $expected.Name
+        $p.OldCopyPlace | Should -Match 'with a scrambled name'
     }
 
     It 'names the new encrypted folder like adding one does (unique, never _holding)' {
         $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }, @{ Name = 'H'; Dir = '_holding'; Remote = 'D/_holding' }) `
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'H'; Dir = '_holding' }) `
             -PrivatePaths @(@{ Name = 'docs'; Dir = 'Other' })
+        $null = Add-Ids $raw
         (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').NewName | Should -BeExactly 'Docs (2)'
         (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\_holding') -To 'encrypted').NewName | Should -BeExactly '_holding (2)'
     }
 
-    It 'plans encrypted to synced with a new pair' {
+    It 'moves every set-up folder inside, whatever its state, top-most only, with old and new flags' {
         $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Music'; Dir = 'Music'; Remote = 'D/Music' }) -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
-        $docs = Join-Path $root 'watch\Docs'
-        $p = Get-FolderConversionPlan -Config $raw -Path $docs -To 'plain'
-        $p.OldRemote | Should -BeExactly (Get-PrivPlace $docs)
-        $p.From.Kind | Should -Be 'private'
-        $p.From.StateKey | Should -BeExactly 'private:Docs'
+        $raw = New-RawConfig -Root $root -Pairs @(
+            @{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' }, @{ Name = 'Deep'; Dir = 'Docs\Kept\Deep' },
+            @{ Name = 'Sub'; Dir = 'Docs\x\Sub' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
+        $ids = Add-Ids $raw
+        Set-EntryFields $raw 'Kept' @{ Stopped = $true }
+        Set-EntryFields $raw 'Sub' @{ Paused = $true }
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted'
+        $m = @($p.Moves)
+        @($m | ForEach-Object { $_.Path }) | Should -Be @((Join-Path $root 'watch\Docs\Kept'), (Join-Path $root 'watch\Docs\Lock'), (Join-Path $root 'watch\Docs\x\Sub'))
+        @($m | ForEach-Object { $_.Name }) | Should -Be @('Kept', 'Lock', 'Sub')
+        @($m | ForEach-Object { $_.Kind }) | Should -Be @('pair', 'private', 'pair')
+        @($m | ForEach-Object { $_.Id }) | Should -Be @($ids['Kept'], $ids['Lock'], $ids['Sub'])
+        $base = '0' * ((Get-PlainPlace -Path (Join-Path $root 'watch\Docs')).Split('/').Count - 2)   # segments above Docs
+        $m[0].FromFlags | Should -BeExactly ($base + '00')
+        $m[0].ToFlags | Should -BeExactly ($base + '10')
+        $m[1].FromFlags | Should -BeExactly ($base + '01')
+        $m[1].ToFlags | Should -BeExactly ($base + '11')
+        $m[2].FromFlags | Should -BeExactly ($base + '000')
+        $m[2].ToFlags | Should -BeExactly ($base + '110')   # x, not set up, is inside Docs too
+        # the folders inside keep their entries (and their own state) in the new config
+        @($p.NewConfig.Pairs | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('Deep', 'Kept', 'Sub')
+        @($p.NewConfig.PrivatePaths | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('Docs', 'Lock')
+        (@($p.NewConfig.Pairs | Where-Object { $_.Name -eq 'Kept' })[0]).Stopped | Should -BeTrue
+    }
+
+    It 'keeps a folder that becomes nested in a folder of the same kind as an entry of its own (D9)' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
+        $ids = Add-Ids $raw
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Lock') -To 'plain'
+        @($p.NewConfig.Pairs | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('Docs', 'Lock')
+        (@($p.NewConfig.Pairs | Where-Object { $_.Name -eq 'Lock' })[0]).Id | Should -BeExactly $ids['Lock']
         @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
-        $expected = New-MirrorPair -Path $docs -Config $raw
-        $new = @($p.NewConfig.Pairs | Where-Object { $_.Name -ne 'Music' })
-        $new.Count | Should -Be 1
-        foreach ($k in 'Name', 'Local', 'Remote', 'Priority') { $new[0][$k] | Should -Be $expected[$k] }
-        $p.NewKind | Should -Be 'pair'
-        $p.NewName | Should -BeExactly $expected.Name
-        $p.NewStateKey | Should -BeExactly $expected.Name
+        $p.OldRegionKey | Should -BeExactly 'private:Lock'
+        $p.NewRegionKey | Should -BeExactly 'Docs'
+        $p.Note | Should -BeExactly "Lock is then synced as part of 'Docs'."
+        @($p.LastSyncKeys | Sort-Object) | Should -Be @('Docs', 'private:Lock')
+        $p.NewSyncKeys | Should -Be @('Docs')
+        @(Test-ConversionConfig -Config $p.NewConfig) | Should -BeNullOrEmpty
+    }
+
+    It 'changes a subfolder that is not set up, taking the ID in its ID file (D10)' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $null = Add-Ids $raw
+        $plain = Join-Path $root 'watch\Docs\Plain'
+        New-Item -ItemType Directory -Path $plain -Force | Out-Null
+        $id = [guid]::NewGuid().ToString()
+        $null = Write-DirectoryId -Path $plain -Id $id -Kind 'pair' -Set $false
+        $p = Get-FolderConversionPlan -Config $raw -Path $plain -To 'encrypted'
+        $p.FromSetUp | Should -BeFalse
+        $p.From.Kind | Should -Be 'pair'
+        $p.From.Local | Should -Be $plain
+        $p.Id | Should -BeExactly $id
+        $p.NewEntry.Path | Should -BeExactly $plain
+        $p.NewEntry.Name | Should -BeExactly 'Plain'
+        $p.NewEntry.Id | Should -BeExactly $id
+        $p.NewKind | Should -Be 'private'
+        @($p.NewConfig.Pairs | ForEach-Object { $_.Name }) | Should -Be @('Docs')
+        @($p.NewConfig.PrivatePaths | ForEach-Object { $_.Name }) | Should -Be @('Plain')
+        $p.OldRegionKey | Should -BeExactly 'Docs'
+        $p.NewRegionKey | Should -BeExactly 'private:Plain'
+        $p.LastSyncKeys | Should -Be @('Docs')
+        @($p.NewSyncKeys | Sort-Object) | Should -Be @('Docs', 'private:Plain')
         $p.Note | Should -BeNullOrEmpty
-    }
-
-    It 'plans encrypted to synced inside a synced folder without a new pair' {
-        $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Secret') -To 'plain'
-        $p.Note | Should -Not -BeNullOrEmpty
-        $p.Note | Should -Match 'Docs'
-        @($p.NewConfig.Pairs).Count | Should -Be 1
-        @($p.NewConfig.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
+        # the input is not changed (the virtual entry lives in a copy)
+        @($raw.Pairs).Count | Should -Be 1
+        @($raw.PrivatePaths).Count | Should -Be 0
+        # no ID file: a new ID
+        $other = Join-Path $root 'watch\Docs\Other'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        $p = Get-FolderConversionPlan -Config $raw -Path $other -To 'encrypted'
+        Test-FolderId $p.Id | Should -BeTrue
+        $p.Id | Should -BeExactly $p.Id.ToLowerInvariant()
+        $p.NewEntry.Id | Should -BeExactly $p.Id
+        # a not-set-up folder inside an encrypted folder made plain
+        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $null = Add-Ids $raw
+        $inner = Join-Path $root 'watch\Lock\Inner'
+        New-Item -ItemType Directory -Path $inner -Force | Out-Null
+        $p = Get-FolderConversionPlan -Config $raw -Path $inner -To 'plain'
+        $p.From.Kind | Should -Be 'private'
         $p.NewKind | Should -Be 'pair'
-        $p.NewStateKey | Should -BeExactly 'Docs'
-        $p.OldRemote | Should -BeExactly (Get-PrivPlace (Join-Path $root 'watch\Docs\Secret'))
+        $p.NewEntry.Local | Should -Be $inner
+        $p.OldRegionKey | Should -BeExactly 'private:Lock'
+        $p.NewRegionKey | Should -BeExactly ([string]$p.NewEntry.Name)
     }
 
-    It 'carries Id and Paused to the new entry' {
+    It 'touched regions include the region around the folder and every region inside it, never paused or stopped ones' {
         $root = New-TestRoot
-        $id1 = [guid]::NewGuid().ToString(); $id2 = [guid]::NewGuid().ToString(); $id3 = [guid]::NewGuid().ToString()
-        # synced -> encrypted (paused)
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $raw.Pairs[0].Id = $id1; $raw.Pairs[0].Paused = $true
+        $raw = New-RawConfig -Root $root -Pairs @(
+            @{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Open'; Dir = 'Docs\Area\Lock\Open' }, @{ Name = 'Music'; Dir = 'Music' }) `
+            -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Area\Lock' }, @{ Name = 'Pz'; Dir = 'Docs\Area\Pz' },
+            @{ Name = 'St'; Dir = 'Docs\Area\St' }, @{ Name = 'Lock2'; Dir = 'Docs\Area\Lock2' })
+        $null = Add-Ids $raw
+        Set-EntryFields $raw 'Pz' @{ Paused = $true }
+        Set-EntryFields $raw 'St' @{ Stopped = $true }
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Area') -To 'encrypted'
+        @($p.LastSyncKeys | Sort-Object) | Should -Be @('Docs', 'Open', 'private:Lock', 'private:Lock2')
+        @($p.NewSyncKeys | Sort-Object) | Should -Be @('Docs', 'Open', 'private:Area')
+        @($p.Moves | ForEach-Object { $_.Name }) | Should -Be @('Lock', 'Lock2', 'Pz', 'St')
+    }
+
+    It 'refuses: old layout, not synced, missing, link, already that kind (set up and inherited), stopped, paused, place error, ID-file cases, inner folder without an Id' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $ids = Add-Ids $raw
+        $w = Join-Path $root 'watch'
+        # 1. old layout
+        $old = @{} + $raw; $old.Remove('Layout')
+        Get-PlanError $old (Join-Path $w 'Docs') 'encrypted' |
+            Should -BeExactly "Changing a folder's kind needs the folder tree in PikPak. Open PikPak Sync to reorganise PikPak first."
+        $old.Layout = 'flat'
+        Get-PlanError $old (Join-Path $w 'Docs') 'encrypted' | Should -Match '^Changing a folder''s kind needs the folder tree'
+        # 2. not synced
+        $p = Join-Path $w 'Elsewhere'
+        Get-PlanError $raw $p 'encrypted' | Should -BeExactly ('{0} is not a folder you sync.' -f $p)
+        Get-PlanError $raw '' 'encrypted' | Should -Not -BeNullOrEmpty
+        # 3. missing, link
+        $p = Join-Path $w 'Docs\Nope'
+        Get-PlanError $raw $p 'encrypted' | Should -BeExactly ("The folder {0} wasn't found." -f $p)
+        $target = Join-Path $root 'target'
+        New-Item -ItemType Directory -Path $target -Force | Out-Null
+        $link = Join-Path $w 'Docs\Link'
+        New-Item -ItemType Junction -Path $link -Value $target | Out-Null
+        Get-PlanError $raw $link 'encrypted' | Should -BeExactly ('{0} is a link. PikPak Sync does not follow links.' -f $link)
+        New-Item -ItemType Directory -Path (Join-Path $link 'Below') -Force | Out-Null
+        $p = Join-Path $link 'Below'
+        Get-PlanError $raw $p 'encrypted' | Should -BeExactly ('{0} is a link. PikPak Sync does not follow links.' -f $p)
+        # 4. already that kind
+        $p = Join-Path $w 'Docs'
+        Get-PlanError $raw $p 'plain' | Should -BeExactly ('{0} is already a synced folder.' -f $p)
+        $p = Join-Path $w 'Lock'
+        Get-PlanError $raw $p 'encrypted' | Should -BeExactly ('{0} is already an encrypted folder.' -f $p)
+        $p = Join-Path $w 'Docs\Sub'
+        New-Item -ItemType Directory -Path $p -Force | Out-Null
+        Get-PlanError $raw $p 'plain' | Should -BeExactly ("{0} is inside the synced folder 'Docs', so it is readable in PikPak already." -f $p)
+        $p = Join-Path $w 'Lock\Inner'
+        New-Item -ItemType Directory -Path $p -Force | Out-Null
+        Get-PlanError $raw $p 'encrypted' | Should -BeExactly ("{0} is inside the encrypted folder 'Lock', so it is encrypted already." -f $p)
+        # 5. stopped, paused (named by the top-most entry with its own flag)
+        $raw2 = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $null = Add-Ids $raw2
+        Set-EntryFields $raw2 'Docs' @{ Stopped = $true }
+        Set-EntryFields $raw2 'Kept' @{ Stopped = $true }
+        Get-PlanError $raw2 (Join-Path $w 'Docs\Kept') 'encrypted' | Should -BeExactly 'Start Docs first, then change it.'
+        Get-PlanError $raw2 (Join-Path $w 'Docs\Sub') 'encrypted' | Should -BeExactly 'Start Docs first, then change it.'
+        Set-EntryFields $raw2 'Docs' @{ Stopped = $false; Paused = $true }
+        Set-EntryFields $raw2 'Kept' @{ Stopped = $false }
+        Get-PlanError $raw2 (Join-Path $w 'Docs\Kept') 'encrypted' | Should -BeExactly 'Resume Docs first, then change it.'
+        Get-PlanError $raw2 (Join-Path $w 'Docs') 'encrypted' | Should -BeExactly 'Resume Docs first, then change it.'
+        # 7. ID-file cases
+        $plain = Join-Path $w 'Docs\Plain'
+        New-Item -ItemType Directory -Path $plain -Force | Out-Null
+        $null = Write-DirectoryId -Path $plain -Id ([guid]::NewGuid().ToString()) -Kind 'private' -Set $true
+        Get-PlanError $raw $plain 'encrypted' |
+            Should -BeExactly ('The ID file of {0} says it was set up as an encrypted folder. Use Add a folder on it to keep that kind.' -f $plain)
+        $null = Write-DirectoryId -Path $plain -Id $ids['Lock'] -Kind 'pair' -Set $false
+        Get-PlanError $raw $plain 'encrypted' |
+            Should -BeExactly ("{0} has the same ID as 'Lock'. Use Add a folder on it to choose what to do." -f $plain)
+        $fs = [IO.File]::Open((Join-Path $plain '.pikpak-id'), 'Open', 'Read', 'None')
+        try {
+            Get-PlanError $raw $plain 'encrypted' | Should -BeExactly ("The ID file of {0} couldn't be read. Try again." -f $plain)
+        }
+        finally { $fs.Dispose() }
+        # 8. a folder set up inside without an Id
+        $raw3 = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $null = Add-Ids $raw3
+        Set-EntryFields $raw3 'Kept' @{ Id = $null }
+        Get-PlanError $raw3 (Join-Path $w 'Docs') 'encrypted' |
+            Should -BeExactly ('A folder set up inside {0} has no ID yet. Let it sync once, then try again.' -f (Join-Path $w 'Docs'))
+        # 6. place error: an encrypted folder at a drive root has no place
+        $drive = [IO.Path]::GetPathRoot($root)
+        $raw4 = New-RawConfig -Root $root
+        $raw4.PrivatePaths = @(@{ Path = $drive; Name = 'R'; Id = [guid]::NewGuid().ToString() })
+        Get-PlanError $raw4 $drive 'plain' |
+            Should -BeExactly ("{0} can't be changed now: its place in PikPak couldn't be worked out. Try again later." -f $drive)
+        # 6. crypt error: the encrypted names its place needs cannot be had (a synced folder inside an encrypted one)
+        $raw5 = New-RawConfig -Root $root -Pairs @(@{ Name = 'In'; Dir = 'Lock\In' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $null = Add-Ids $raw5
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = [string[]]@() } } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+        $script:TreeCryptCache = $null
+        $p = Join-Path $w 'Lock\In'
+        Get-PlanError $raw5 $p 'encrypted' |
+            Should -BeExactly ("{0} can't be changed now: its place in PikPak couldn't be worked out. Try again later." -f $p)
+    }
+
+    It 'a set-up folder without an Id gets a new one' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
         $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted'
-        $p.NewConfig.PrivatePaths[0].Id | Should -BeExactly $id1
-        $p.NewConfig.PrivatePaths[0].Paused | Should -BeTrue
-        # synced -> encrypted (not paused: no Paused key invented)
-        $raw.Pairs[0].Remove('Paused')
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted'
-        $p.NewConfig.PrivatePaths[0].Id | Should -BeExactly $id1
-        $p.NewConfig.PrivatePaths[0].ContainsKey('Paused') | Should -BeFalse
-        # encrypted -> synced (new pair)
-        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Vault'; Dir = 'Vault' })
-        $raw.PrivatePaths[0].Id = $id2; $raw.PrivatePaths[0].Paused = $true
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Vault') -To 'plain'
-        $np = @($p.NewConfig.Pairs)[0]
-        $np.Id | Should -BeExactly $id2
-        $np.Paused | Should -BeTrue
-        # encrypted -> synced inside a synced folder: no new entry, nothing carried
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        $raw.Pairs[0].Id = $id3
-        $raw.PrivatePaths[0].Id = $id2; $raw.PrivatePaths[0].Paused = $true
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Secret') -To 'plain'
-        @($p.NewConfig.Pairs).Count | Should -Be 1
-        $p.NewConfig.Pairs[0].Id | Should -BeExactly $id3
-        $p.NewConfig.Pairs[0].ContainsKey('Paused') | Should -BeFalse
+        Test-FolderId $p.Id | Should -BeTrue
+        $p.NewEntry.Id | Should -BeExactly $p.Id
+        $p.From.Id | Should -BeNullOrEmpty
     }
 
-    It 'refuses a folder that is not of the old kind' {
+    It 'a drive-root folder made encrypted is refused by the new settings check' {
         $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Secret' })
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Secret') -To 'encrypted' } | Should -Throw '*is not a synced folder*'
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'plain' } | Should -Throw '*is not an encrypted folder*'
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Elsewhere') -To 'encrypted' } | Should -Throw '*is not a synced folder*'
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Sub') -To 'encrypted' } | Should -Throw '*is not a synced folder*'
-        { Get-FolderConversionPlan -Config $raw -Path '' -To 'encrypted' } | Should -Throw
+        $drive = [IO.Path]::GetPathRoot($root)
+        $raw = New-RawConfig -Root $root
+        $raw.Pairs = @(@{ Name = 'R'; Local = $drive; Remote = (Get-PlainPlace -Path $drive); Priority = 1; Id = [guid]::NewGuid().ToString() })
+        $p = Get-FolderConversionPlan -Config $raw -Path $drive -To 'encrypted'
+        $errs = @(Test-ConversionConfig -Config $p.NewConfig)
+        $errs | Should -Not -BeNullOrEmpty
+        ($errs -join ' ') | Should -Match 'drive root'
     }
 
-    It 'M4: every refusal message starts with a capital letter' {
+    It 'Resolve-ConversionPlaces gives the old and new raw places with one cryptdecode call' {
         $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' }, @{ Name = 'Top'; Dir = 'Top' })
-        $cases = @(
-            @{ P = (Join-Path $root 'watch\Top'); To = 'encrypted' }
-            @{ P = (Join-Path $root 'watch\Docs'); To = 'plain' }
-            @{ P = (Join-Path $root 'watch\Docs'); To = 'encrypted' }
-            @{ P = (Join-Path $root 'watch\Docs\Secret\Sub'); To = 'encrypted' }
-            @{ P = (Join-Path $root 'watch\Nowhere'); To = 'encrypted' }
-            @{ P = ''; To = 'encrypted' }
-        )
-        foreach ($c in $cases) {
-            $msg = $null
-            try { $null = Get-FolderConversionPlan -Config $raw -Path $c.P -To $c.To } catch { $msg = $_.Exception.Message }
-            $msg | Should -Not -BeNullOrEmpty -Because "case $($c.P) $($c.To)"
-            $msg | Should -MatchExactly '^[A-Z]' -Because $msg
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $null = Add-Ids $raw
+        $cfg = Get-MirrorConfig -Path (New-ConfigFile -Root $root -Raw $raw)
+        $docs = Join-Path $root 'watch\Docs'
+        $p = Get-FolderConversionPlan -Config $raw -Path $docs -To 'encrypted'
+        $script:TreeCryptCache = $null
+        $r = Resolve-ConversionPlaces -Config $cfg -Plan $p
+        $r.OldRaw | Should -BeExactly (Get-PlainPlace -Path $docs)
+        $r.NewRaw | Should -BeExactly ((Get-PlainPlace -Path (Join-Path $root 'watch')) + '/enc-Docs')
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+    }
+
+    It 'Resolve-ConversionPlaces asks for the names of both places at once' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'In'; Dir = 'Docs\Lock\In' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
+        $null = Add-Ids $raw
+        $cfg = Get-MirrorConfig -Path (New-ConfigFile -Root $root -Raw $raw)
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs\Lock\In') -To 'encrypted'
+        $script:TreeCryptCache = $null
+        $script:cryptCalls = New-Object System.Collections.Generic.List[object]
+        Mock Invoke-RcloneOutput {
+            $script:cryptCalls.Add([string[]]$Arguments)
+            $i = [array]::IndexOf([string[]]$Arguments, '--')
+            [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+        } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+        $r = Resolve-ConversionPlaces -Config $cfg -Plan $p
+        $docs = Get-PlainPlace -Path (Join-Path $root 'watch\Docs')
+        $r.OldRaw | Should -BeExactly ($docs + '/enc-Lock/In')
+        $r.NewRaw | Should -BeExactly ($docs + '/enc-Lock/enc-In')
+        $script:cryptCalls.Count | Should -Be 1
+        # and a failure propagates
+        $script:TreeCryptCache = $null
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 1; Output = [string[]]@() } } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
+        { Resolve-ConversionPlaces -Config $cfg -Plan $p } | Should -Throw 'crypt-names-failed*'
+    }
+
+    It 'finds the folder whatever the spelling (case, trailing backslash, non-ASCII leaf)' {
+        $root = New-TestRoot
+        $n = 'Nh' + [char]0x1EA1 + 'c'
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Music'; Dir = $n })
+        $null = Add-Ids $raw
+        $dir = Join-Path $root ('watch\' + $n)
+        foreach ($ask in @($dir.ToUpperInvariant(), ($dir + '\'), $dir.ToLowerInvariant())) {
+            $p = Get-FolderConversionPlan -Config $raw -Path $ask -To 'encrypted'
+            $p.FromSetUp | Should -BeTrue -Because $ask
+            $p.From.StateKey | Should -BeExactly 'Music'
+            $p.NewEntry.Path | Should -BeExactly $dir
+            $p.NewName | Should -BeExactly $n
         }
-        $raw2 = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
-        $msg = $null
-        try { $null = Get-FolderConversionPlan -Config $raw2 -Path (Join-Path $root 'watch\Docs') -To 'plain' -DeleteOldCopy } catch { $msg = $_.Exception.Message }
-        $msg | Should -MatchExactly '^[A-Z]'
-    }
-
-    It 'refuses to make encrypted a synced folder that contains an encrypted folder' {
-        $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted' } | Should -Throw '*contains the encrypted folder*'
-    }
-
-    It 'builds the old copy from the folder''s path, whatever its Remote says' {
-        $root = New-TestRoot
-        foreach ($r in @('D', 'C-Users/Documents', 'H/New folder/My Docs.2024', '/D/Docs/')) {
-            $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = $r })
-            (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote |
-                Should -BeExactly (Get-PairPlace (Join-Path $root 'watch\Docs')) -Because $r
-        }
-    }
-
-    It 'refuses to plan a purge of a root' {
-        $root = New-TestRoot
-        # (a pair's place now follows its path, so odd Remote values are checked on the target itself)
-        $cfg0 = New-RawConfig -Root $root
-        foreach ($r in @('', '/', ' ', '//', '../x', 'D/../..')) {
-            $odd = @{ Kind = 'pair'; Name = 'Docs'; Remote = $r; RemotePath = (Join-RemotePath 'pikpak' @('PC-Mirror', $r)) }
-            { Assert-ConversionPurgeTarget -Config $cfg0 -Folder $odd } | Should -Throw 'refusing to *' -Because "Remote '$r'"
-        }
-        # renamed roots are followed: MirrorRoot 'Mirror2' gives pikpak:Mirror2/<the folder's path>
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D' })
-        $raw.MirrorRoot = 'Mirror2'
-        (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').OldRemote |
-            Should -BeExactly ('pikpak:Mirror2/' + (Get-PlainPlace -Path (Join-Path $root 'watch\Docs')))
-
-        $cfg = New-RawConfig -Root $root
-        $pair = @{ Kind = 'pair'; Name = 'X'; Remote = 'D' }
-        $priv = @{ Kind = 'private'; Name = 'X'; Remote = $null }
-        foreach ($t in @('pikpak:PC-Mirror', 'pikpak:PC-Mirror/', 'pikpak:/PC-Mirror', 'PIKPAK:pc-mirror', 'pikpak:PC-Holding', 'pikpak:PC-Holding/2026-10-24',
-                'pikpak:', 'pikpak:PC-Private', 'pikpak:PC-Private/x', 'private:PC-Mirror/D', 'pikpak:Other/D', 'D:\Docs')) {
-            { Assert-ConversionPurgeTarget -Config $cfg -Folder ($pair + @{ RemotePath = $t }) } | Should -Throw -Because "pair target '$t'"
-        }
-        foreach ($t in @('private:_holding', 'private:_HOLDING', 'private:', 'private:/', 'private:a/b', 'pikpak:X', 'private:_holding/2026-10-24')) {
-            { Assert-ConversionPurgeTarget -Config $cfg -Folder ($priv + @{ RemotePath = $t }) } | Should -Throw -Because "encrypted target '$t'"
-        }
-        Assert-ConversionPurgeTarget -Config $cfg -Folder ($pair + @{ RemotePath = 'pikpak:PC-Mirror/D' }) | Should -BeExactly 'pikpak:PC-Mirror/D'
-        Assert-ConversionPurgeTarget -Config $cfg -Folder ($priv + @{ RemotePath = 'private:X' }) | Should -BeExactly 'private:X'
-        # an encrypted folder that would be named _holding (a hand-edited config) is refused too
-        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = '_holding'; Dir = 'H' })
-        { Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\H') -To 'plain' -DeleteOldCopy } | Should -Throw '*cannot be deleted safely*'
-    }
-
-    It 'does not let an odd old-copy path block a change that keeps the old copy' {
-        $root = New-TestRoot
-        # an encrypted folder's old copy (its crypt place) is not deleted by a change until Part 4
-        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Vault'; Dir = 'Vault' })
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Vault') -To 'plain'
-        $p.PurgeRefusal | Should -Not -BeNullOrEmpty
-        $p.NewKind | Should -Be 'pair'
-        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        (Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted').PurgeRefusal | Should -BeNullOrEmpty
+        # a subfolder that is not set up is recorded in the tree spelling, whatever was asked
+        $sub = Join-Path $dir 'Plain'
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        $p = Get-FolderConversionPlan -Config $raw -Path ($sub.ToUpperInvariant() + '\') -To 'encrypted'
+        $p.FromSetUp | Should -BeFalse
+        $p.NewEntry.Path | Should -BeExactly $sub
     }
 
     It 'names the tree place of an encrypted copy, never PC-Private' {
@@ -398,15 +569,8 @@ Describe 'Get-FolderConversionPlan' {
         Get-ConversionCopyPlace -Folder @{ Kind = 'private'; RemotePath = "private,remote='pikpak:PC-Mirror/D/Parent':Locked" } |
             Should -Not -Match 'PC-Private'
     }
-
-    It 'a plan for an encrypted folder says where its copy is on the tree' {
-        $root = New-TestRoot
-        $raw = New-RawConfig -Root $root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
-        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'plain'
-        $p.OldCopyPlace | Should -Not -Match 'PC-Private'
-        $p.OldCopyPlace | Should -Match 'with a scrambled name'
-    }
 }
+
 
 Describe 'Invoke-MirrorFolderConversion' {
     AfterEach { $script:TreeCryptCache = $null }

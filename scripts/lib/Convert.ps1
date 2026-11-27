@@ -106,62 +106,6 @@ function New-ConversionPrivateName {
     $name
 }
 
-function Assert-ConversionPurgeTarget {
-    # Returns the PikPak folder that deleting the old copy of -Folder (a Get-SyncFolders item) may purge, or
-    # throws. Allowed is only exactly the folder's own remote path, rebuilt from the config:
-    #   a synced folder:    <Remote>:<MirrorRoot>/<pair Remote>  (strictly below MirrorRoot)
-    #   an encrypted folder: <PrivateRemote>:<Name>              (one folder, never _holding)
-    # Never a remote root, <Remote>:<MirrorRoot>, <Remote>:<HoldingRoot>, <Remote>:PC-Private or
-    # <PrivateRemote>:_holding, and never a folder that is, holds or sits inside one of -KeepFolders (the folders
-    # that stay synced).
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder, [object[]]$KeepFolders = @())
-    $target = [string]$Folder.RemotePath
-    $null = New-PurgeArgs -Target $target -LogFile 'check'   # shape: <remote>:<path>, not a root, no odd segment
-    $no = { param($why) throw ('refusing to delete {0}: {1}' -f $target, $why) }
-    $i = $target.IndexOf(':')
-    $rname = $target.Substring(0, $i)
-    $tkey = $rname.ToLowerInvariant() + ':' + (ConvertTo-RemoteKey $target.Substring($i + 1))
-    $main = ([string]$Config['Remote']).Trim()
-    $privR = ([string]$Config['PrivateRemote']).Trim()
-    $mirror = ConvertTo-RemoteKey ([string]$Config['MirrorRoot'])
-    $hold = ConvertTo-RemoteKey ([string]$Config['HoldingRoot'])
-    if ($main -eq '' -or $privR -eq '' -or $mirror -eq '' -or $hold -eq '') { & $no 'the remote settings are incomplete' }
-    if ($main -ieq $privR) { & $no 'the plain and the encrypted remote have the same name' }
-    $m = $main.ToLowerInvariant(); $v = $privR.ToLowerInvariant()
-    $roots = @(($m + ':'), ($m + ':' + $mirror), ($m + ':' + $hold), ($m + ':pc-private'), ($v + ':'), ($v + ':_holding'))
-    if ($roots -contains $tkey) { & $no 'it is a root folder' }
-    foreach ($r in $roots) {
-        if ($r.EndsWith(':')) { continue }
-        if ($r -ne ($m + ':' + $mirror) -and $tkey.StartsWith($r + '/')) { & $no 'it is inside a reserved folder' }
-    }
-    if ($Folder.Kind -eq 'pair') {
-        $expected = Join-RemotePath $main @([string]$Config['MirrorRoot'], [string]$Folder.Remote)
-        if ($rname -cne $main) { & $no 'it is not on the plain remote' }
-        if (-not $tkey.StartsWith($m + ':' + $mirror + '/')) { & $no 'it is not inside the mirror folder' }
-        if ($target -cne $expected) { & $no ('it is not the synced folder''s own PikPak folder ' + $expected) }
-    }
-    elseif ($Folder.Kind -eq 'private') {
-        $name = [string]$Folder.Name
-        $expected = Join-RemotePath $privR @($name)
-        if ($rname -cne $privR) { & $no 'it is not on the encrypted remote' }
-        if ([string]::IsNullOrWhiteSpace($name) -or $name -match '[\\/:*?"<>|]' -or $name.Trim().ToLowerInvariant() -eq '_holding') {
-            & $no 'the encrypted folder''s name is not usable'
-        }
-        if ($target -cne $expected) { & $no ('it is not the encrypted folder''s own PikPak folder ' + $expected) }
-    }
-    else { & $no 'unknown folder kind' }
-    foreach ($k in @($KeepFolders | Where-Object { $_ })) {
-        $kp = [string]$k.RemotePath
-        $j = $kp.IndexOf(':')
-        if ($j -lt 1) { continue }
-        $kkey = $kp.Substring(0, $j).ToLowerInvariant() + ':' + (ConvertTo-RemoteKey $kp.Substring($j + 1))
-        if ($kkey -eq $tkey -or $kkey.StartsWith($tkey + '/') -or $tkey.StartsWith($kkey + '/') -or $kkey.EndsWith(':')) {
-            & $no ('it overlaps the PikPak folder of {0}' -f $k.Name)
-        }
-    }
-    $target
-}
-
 function Get-ConversionCopyPlace {
     # Where a folder's old copy is, in PikPak's own words (rclone notation stays in the log lines): a synced
     # folder's copy as PikPak/PC-Mirror/<Remote>; an encrypted folder's copy sits at its tree place (the base of its
@@ -176,85 +120,267 @@ function Get-ConversionCopyPlace {
     'in PikPak at ' + ([string]$Folder.RemotePath -replace '^[^:]*:', 'PikPak/')
 }
 
-function Copy-FolderIdentityFields {
-    # A folder keeps its ID (and its paused state) when its kind changes: copy Id / Paused from the old config entry.
-    param([hashtable]$From, [hashtable]$To)
-    foreach ($k in 'Id', 'Paused') {
-        if ($From.ContainsKey($k) -and $null -ne $From[$k]) { $To[$k] = $From[$k] }
+function Get-ConversionStateKey {
+    # Internal: the StateKey of a tree entry's folder (a pair's Name, private:<Name> of an encrypted folder).
+    param([Parameter(Mandatory)][hashtable]$TreeEntry)
+    $name = [string]$TreeEntry.Entry['Name']
+    if ($TreeEntry.Kind -eq 'private') { return 'private:' + $name }
+    $name
+}
+
+function Get-ConversionEntriesUnder {
+    # Internal: the tree entries strictly under prefix key -Key, ordered by path (ordinal, ignoring case). Emitted
+    # unrolled; callers wrap in @().
+    param([object[]]$Entries, [Parameter(Mandatory)][string]$Key)
+    $under = @($Entries | Where-Object { $null -ne $_ -and $_.Key.Length -gt $Key.Length -and $_.Key.StartsWith($Key, [StringComparison]::Ordinal) })
+    if ($under.Count -lt 2) { return $under }
+    # Each path tagged with its index after a NUL (never in a path, and lower than any character); only the string
+    # array is sorted ([Array]::Sort with a separate items array sorts a copy of the items in Windows PowerShell).
+    $tags = New-Object 'string[]' $under.Count
+    for ($i = 0; $i -lt $under.Count; $i++) { $tags[$i] = [string]$under[$i].Local + [char]0 + $i }
+    [Array]::Sort($tags, [StringComparer]::OrdinalIgnoreCase)
+    foreach ($tag in $tags) { $under[[int]$tag.Substring($tag.LastIndexOf([char]0) + 1)] }
+}
+
+function Get-ConversionSyncKeys {
+    # Internal (D11): the distinct StateKeys of the region roots of -Folder (a tree entry of -Entries), of its nearest
+    # enclosing entry and of every entry strictly under it: the folder first, then the enclosing entry, then the ones
+    # inside by path. An entry that is (effectively) stopped or paused gives none. Emitted unrolled.
+    param([object[]]$Entries, [Parameter(Mandatory)][hashtable]$Folder)
+    $list = @($Folder)
+    if ($null -ne $Folder.Parent) { $list += @($Folder.Parent) }
+    $list += @(Get-ConversionEntriesUnder -Entries $Entries -Key $Folder.Key)
+    $keys = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $list) {
+        if ($t.Stopped -or $t.Paused) { continue }
+        $root = Get-TreeRegionRoot -TreeEntry $t
+        if ($null -eq $root) { continue }
+        $k = Get-ConversionStateKey -TreeEntry $root
+        if (@($keys | Where-Object { $_ -ieq $k }).Count -eq 0) { $keys.Add($k) }
     }
+    $keys.ToArray()
+}
+
+function Get-ConversionLink {
+    # Internal: $true when -Path, or a directory between -From (exclusive) and it, is a link (a reparse point).
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$Path)
+    $base = $From.TrimEnd('\')
+    $rest = ''
+    if ($Path.Length -gt $base.Length) { $rest = $Path.Substring($base.Length).Trim('\') }
+    $cur = $base + '\'
+    foreach ($seg in @($rest.Split('\') | Where-Object { $_.Length -gt 0 })) {
+        $cur = [IO.Path]::Combine($cur, $seg)
+        try {
+            if (([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+        }
+        catch { return $false }
+    }
+    $false
 }
 
 function Get-FolderConversionPlan {
-    # Pure: what changing the folder at -Path to -To ('encrypted' | 'plain') does to the raw config -Config.
-    # Returns @{ From (Get-SyncFolders item of the old form); NewConfig (raw config after the switch); NewKind
-    # ('private' | 'pair'); NewName; NewStateKey; NewIsExisting ($true when the new form is an existing synced
-    # folder that the encrypted folder sits in); OldRemote (the old copy in PikPak, the folder's own RemotePath);
-    # OldCopyPlace (the same place in plain words, Get-ConversionCopyPlace);
-    # PurgeRefusal ($null, or why Assert-ConversionPurgeTarget refuses to delete OldRemote); Note (or $null) }.
-    # Throws a plain message when the change is not allowed. With -DeleteOldCopy an old copy that cannot be
-    # deleted safely makes the change not allowed; without it, it only fills PurgeRefusal.
+    # What changing the folder at -Path to -To ('encrypted' | 'plain') does to the raw config -Config (folder tree
+    # layout only). The folder is a configured folder or, when it is not set up, a directory inside one (D10): it then
+    # gets an entry of its own, with the ID in its ID file. Returns @{
+    #   From (the Get-SyncFolders item of the folder; for a folder that is not set up, of a virtual entry of its
+    #   inherited kind added to a copy of the config); FromSetUp [bool]; Id (lower-case: the entry's, the ID file's, or
+    #   a new one); NewConfig (raw config after the switch: the old entry, if any, replaced by NewEntry; nothing else
+    #   changes, D9); NewKind ('pair' | 'private'); NewName; NewEntry; OldRegionKey / NewRegionKey (StateKey of the
+    #   region that syncs the folder before / after); LastSyncKeys / NewSyncKeys (the regions the change touches, old /
+    #   new config, D11); Moves (D8: the top-most set-up folders strictly inside, by path: @{ Id; Path; Kind; Name;
+    #   FromFlags; ToFlags }); OldCopyPlace (Get-ConversionCopyPlace of From); Note ($null, or the sentence that says
+    #   which folder then syncs it) }.
+    # Throws a plain message when the change is not allowed. No PikPak request (cryptdecode for Get-SyncFolders only).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Path,
-        [Parameter(Mandatory)][ValidateSet('encrypted', 'plain')][string]$To,
-        [switch]$DeleteOldCopy
+        [Parameter(Mandatory)][ValidateSet('encrypted', 'plain')][string]$To
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { throw 'No folder was given.' }
+    if ([string]$Config['Layout'] -cne 'tree') {
+        throw "Changing a folder's kind needs the folder tree in PikPak. Open PikPak Sync to reorganise PikPak first."
+    }
+    $toKind = 'pair'
+    if ($To -eq 'encrypted') { $toKind = 'private' }
     $key = Get-ConversionPathKey $Path
-    $pairs = @(@($Config['Pairs']) | Where-Object { $_ })
-    $privs = @(@($Config['PrivatePaths']) | Where-Object { $_ })
-    $new = @{} + $Config
-    $note = $null
-    $isExisting = $false
-    if ($To -eq 'encrypted') {
-        $pair = @($pairs | Where-Object { (Get-ConversionPathKey ([string]$_.Local)) -eq $key }) | Select-Object -First 1
-        if ($null -eq $pair) { throw ('The folder {0} is not a synced folder.' -f $Path) }
-        foreach ($priv in $privs) {
-            $pk = Get-ConversionPathKey ([string]$priv.Path)
-            if ($pk -eq $key) { throw ('The folder {0} is already an encrypted folder.' -f $Path) }
-            if ($pk.StartsWith($key)) {
-                throw ('The folder {0} contains the encrypted folder {1}. Remove that one from the encrypted folders first.' -f $Path, $priv.Path)
-            }
-            if ($key.StartsWith($pk)) { throw ('The folder {0} is inside the encrypted folder {1}.' -f $Path, $priv.Path) }
-        }
-        $from = New-SyncFolder -Config $Config -Pair $pair
-        $name = New-ConversionPrivateName -Config $Config -Path ([string]$pair.Local)
-        $new['Pairs'] = @($pairs | Where-Object { -not [object]::ReferenceEquals($_, $pair) })
-        $entry = @{ Path = [string]$pair.Local; Name = $name }
-        Copy-FolderIdentityFields -From $pair -To $entry
-        $new['PrivatePaths'] = @($privs) + @($entry)
-        $newKind = 'private'; $newName = $name; $newKey = 'private:' + $name
+    $entries = @(Get-TreeEntries -Config $Config)
+    $own = $null; $outer = $null
+    foreach ($t in $entries) {
+        if ($t.Key -ceq $key) { $own = $t; continue }
+        if ($key.StartsWith($t.Key, [StringComparison]::Ordinal) -and ($null -eq $outer -or $t.Key.Length -gt $outer.Key.Length)) { $outer = $t }
+    }
+    if ($null -eq $own -and $null -eq $outer) { throw ('{0} is not a folder you sync.' -f $Path) }
+    $setUp = ($null -ne $own)
+
+    $local = $null
+    if (-not $setUp) {
+        try { $local = ConvertTo-MirrorPath $Path } catch { throw ('{0} is not a folder you sync.' -f $Path) }
+        $isDir = $false
+        try { $isDir = [IO.Directory]::Exists($local) } catch { $isDir = $false }
+        if (-not $isDir) { throw ("The folder {0} wasn't found." -f $Path) }
+        if (Get-ConversionLink -From ([string]$outer.Local) -Path $local) { throw ('{0} is a link. PikPak Sync does not follow links.' -f $Path) }
+    }
+
+    # Already of that kind.
+    if ($setUp -and $own.Kind -eq $toKind) {
+        if ($toKind -eq 'private') { throw ('{0} is already an encrypted folder.' -f $Path) }
+        throw ('{0} is already a synced folder.' -f $Path)
+    }
+    if (-not $setUp -and $outer.Kind -eq $toKind) {
+        $on = [string]$outer.Entry['Name']
+        if ($toKind -eq 'private') { throw ("{0} is inside the encrypted folder '{1}', so it is encrypted already." -f $Path, $on) }
+        throw ("{0} is inside the synced folder '{1}', so it is readable in PikPak already." -f $Path, $on)
+    }
+
+    # Stopped or paused, by itself or an enclosing folder: named by the top-most one with its own flag.
+    $topStopped = $null; $topPaused = $null
+    $start = $own
+    if (-not $setUp) { $start = $outer }
+    for ($n = $start; $null -ne $n; $n = $n.Parent) {
+        if ([bool]$n.Entry['Stopped']) { $topStopped = $n }
+        if ([bool]$n.Entry['Paused']) { $topPaused = $n }
+    }
+    if ($null -ne $topStopped) { throw ('Start {0} first, then change it.' -f [string]$topStopped.Entry['Name']) }
+    if ($null -ne $topPaused) { throw ('Resume {0} first, then change it.' -f [string]$topPaused.Entry['Name']) }
+
+    # The old view: the config itself, or a copy holding a virtual entry of the inherited kind for a folder that is not
+    # set up (spelled as the PikPak tree spells it, as folders.stopInside records one).
+    $oldCfg = $Config
+    $oldEntries = $entries
+    $folderT = $own
+    $entryPath = $null
+    if ($setUp) {
+        if ($own.Kind -eq 'pair') { $entryPath = [string]$own.Entry['Local'] } else { $entryPath = [string]$own.Entry['Path'] }
     }
     else {
-        $priv = @($privs | Where-Object { (Get-ConversionPathKey ([string]$_.Path)) -eq $key }) | Select-Object -First 1
-        if ($null -eq $priv) { throw ('The folder {0} is not an encrypted folder.' -f $Path) }
-        $from = New-SyncFolder -Config $Config -Private $priv
-        $new['PrivatePaths'] = @($privs | Where-Object { -not [object]::ReferenceEquals($_, $priv) })
-        $outer = @($pairs | Where-Object { $k = Get-ConversionPathKey ([string]$_.Local); $key.Length -gt $k.Length -and $key.StartsWith($k) }) | Select-Object -First 1
-        if ($null -ne $outer) {
-            $new['Pairs'] = @($pairs)
-            $note = ("The folder {0} becomes part of the synced folder '{1}' again." -f $Path, $outer.Name)
-            $newKind = 'pair'; $newName = [string]$outer.Name; $newKey = [string]$outer.Name; $isExisting = $true
+        $entryPath = $local
+        try {
+            $segs = @(Get-TreeSpelledSegments -Entries $entries -Path $local)
+            if ($segs.Count -gt 1) { $entryPath = $segs[0] + ':\' + (@($segs | Select-Object -Skip 1) -join '\') }
         }
-        else {
-            $pair = New-MirrorPair -Path (ConvertTo-MirrorPath ([string]$priv.Path)) -Config $Config
-            Copy-FolderIdentityFields -From $priv -To $pair
-            $new['Pairs'] = @($pairs) + @($pair)
-            $newKind = 'pair'; $newName = [string]$pair.Name; $newKey = [string]$pair.Name
+        catch { $entryPath = $local }
+        if ($outer.Kind -eq 'pair') { $virt = New-MirrorPair -Path $entryPath -Config $Config; $list = 'Pairs' }
+        else { $virt = @{ Path = $entryPath; Name = (New-ConversionPrivateName -Config $Config -Path $entryPath) }; $list = 'PrivatePaths' }
+        $oldCfg = @{} + $Config
+        $oldCfg[$list] = @(@($Config[$list]) | Where-Object { $_ }) + @($virt)
+        $oldEntries = @(Get-TreeEntries -Config $oldCfg)
+        $folderT = @($oldEntries | Where-Object { [object]::ReferenceEquals($_.Entry, $virt) }) | Select-Object -First 1
+    }
+    $from = @(Get-SyncFolders -Config $oldCfg | Where-Object {
+            [string]$_.Kind -eq $folderT.Kind -and (Get-ConversionPathKey ([string]$_.Local)) -ceq $folderT.Key
+        }) | Select-Object -First 1
+    if ($null -eq $from -or $null -ne $from.PlaceError -or $null -ne $from.CryptError) {
+        throw ("{0} can't be changed now: its place in PikPak couldn't be worked out. Try again later." -f $Path)
+    }
+
+    # The ID: the entry's; for a folder that is not set up, the one in its ID file (refused as folders.stopInside
+    # refuses it); else a new one.
+    $id = $null
+    if ($setUp) { $id = [string]$own.Entry['Id'] }
+    else {
+        $idFile = $null; $hasFile = $false
+        try { $idFile = [IO.Path]::Combine($local, (Get-DirectoryIdFileName)); $hasFile = [IO.File]::Exists($idFile) } catch { $hasFile = $false }
+        $found = $null
+        if ($hasFile) {
+            $read = $true
+            try { $null = [IO.File]::ReadAllText($idFile, (New-Object Text.UTF8Encoding $false)) } catch { $read = $false }
+            if (-not $read) { throw ("The ID file of {0} couldn't be read. Try again." -f $Path) }
+            $found = Read-DirectoryId -Path $local
+        }
+        if ($null -ne $found -and $found.Set -and $null -ne $found.Kind -and $found.Kind -ne $folderT.Kind) {
+            $was = 'a synced folder'
+            if ($found.Kind -eq 'private') { $was = 'an encrypted folder' }
+            throw ('The ID file of {0} says it was set up as {1}. Use Add a folder on it to keep that kind.' -f $Path, $was)
+        }
+        if ($null -ne $found) {
+            $same = @($entries | Where-Object { -not [string]::IsNullOrEmpty([string]$_.Entry['Id']) -and [string]$_.Entry['Id'] -eq $found.Id }) | Select-Object -First 1
+            if ($null -ne $same) { throw ("{0} has the same ID as '{1}'. Use Add a folder on it to choose what to do." -f $Path, [string]$same.Entry['Name']) }
+            $id = [string]$found.Id
         }
     }
-    $keep = @(Get-SyncFolders -Config $new)
-    $oldRemote = [string]$from.RemotePath
-    $refusal = $null
-    try { $null = Assert-ConversionPurgeTarget -Config $Config -Folder $from -KeepFolders $keep }
-    catch { $refusal = $_.Exception.Message }
-    if ($DeleteOldCopy -and $null -ne $refusal) {
-        throw ('The old copy {0} cannot be deleted safely ({1}). Change the folder without deleting the old copy.' -f (Get-ConversionCopyPlace -Folder $from), $refusal)
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = New-FolderId }
+    $id = $id.ToLowerInvariant()
+
+    # The set-up folders inside (D8): every entry whose nearest enclosing entry is the folder (in the old view, a
+    # not-set-up directory between them counts as part of the folder).
+    $inner = @(Get-ConversionEntriesUnder -Entries $oldEntries -Key $folderT.Key | Where-Object { [object]::ReferenceEquals($_.Parent, $folderT) })
+    foreach ($t in $inner) {
+        if ([string]::IsNullOrWhiteSpace([string]$t.Entry['Id'])) {
+            throw ('A folder set up inside {0} has no ID yet. Let it sync once, then try again.' -f $Path)
+        }
     }
+
+    # The new config: the old entry (if any) replaced by the new one; nothing else changes (D9).
+    $pairs = @(@($Config['Pairs']) | Where-Object { $_ })
+    $privs = @(@($Config['PrivatePaths']) | Where-Object { $_ })
+    if ($setUp) {
+        $old = $own.Entry
+        $pairs = @($pairs | Where-Object { -not [object]::ReferenceEquals($_, $old) })
+        $privs = @($privs | Where-Object { -not [object]::ReferenceEquals($_, $old) })
+    }
+    if ($toKind -eq 'private') {
+        $newEntry = @{ Path = $entryPath; Name = (New-ConversionPrivateName -Config $Config -Path $entryPath); Id = $id }
+        $privs = @($privs) + @($newEntry)
+    }
+    else {
+        $newEntry = New-MirrorPair -Path $entryPath -Config $Config
+        $newEntry.Id = $id
+        $pairs = @($pairs) + @($newEntry)
+    }
+    $new = @{} + $Config
+    $new['Pairs'] = $pairs
+    $new['PrivatePaths'] = $privs
+    $newEntries = @(Get-TreeEntries -Config $new)
+    $newT = @($newEntries | Where-Object { [object]::ReferenceEquals($_.Entry, $newEntry) }) | Select-Object -First 1
+
+    $oldRoot = Get-TreeRegionRoot -TreeEntry $folderT
+    $newRoot = Get-TreeRegionRoot -TreeEntry $newT
+    $oldRegionKey = Get-ConversionStateKey -TreeEntry $oldRoot
+    $newRegionKey = Get-ConversionStateKey -TreeEntry $newRoot
+    $note = $null
+    if ($newRegionKey -cne (Get-ConversionStateKey -TreeEntry $newT)) {
+        $note = "{0} is then synced as part of '{1}'." -f [string]$from.Name, [string]$newRoot.Entry['Name']
+    }
+
+    $moves = @(foreach ($t in $inner) {
+            $p = [string]$t.Local
+            @{
+                Id = ([string]$t.Entry['Id']).ToLowerInvariant(); Path = $p; Kind = [string]$t.Kind; Name = [string]$t.Entry['Name']
+                FromFlags = (Get-PlaceFlags -Config $oldCfg -Path $p -Entries $oldEntries)
+                ToFlags = (Get-PlaceFlags -Config $new -Path $p -Entries $newEntries)
+            }
+        })
+
     @{
-        From = $from; NewConfig = $new; NewKind = $newKind; NewName = $newName; NewStateKey = $newKey
-        NewIsExisting = $isExisting; OldRemote = $oldRemote; OldCopyPlace = (Get-ConversionCopyPlace -Folder $from); PurgeRefusal = $refusal; Note = $note
+        From = $from; FromSetUp = $setUp; Id = $id; NewConfig = $new; NewKind = $toKind; NewName = [string]$newEntry['Name']
+        NewEntry = $newEntry; OldRegionKey = $oldRegionKey; NewRegionKey = $newRegionKey
+        LastSyncKeys = [string[]]@(Get-ConversionSyncKeys -Entries $oldEntries -Folder $folderT)
+        NewSyncKeys = [string[]]@(Get-ConversionSyncKeys -Entries $newEntries -Folder $newT)
+        Moves = $moves; OldCopyPlace = (Get-ConversionCopyPlace -Folder $from); Note = $note
+    }
+}
+
+function Resolve-ConversionPlaces {
+    # The folder's place below MirrorRoot as PikPak spells it, before and after the change of -Plan
+    # (Get-FolderConversionPlan): @{ OldRaw (against the tree entries of -Config, a loaded config); NewRaw (against
+    # those of Plan.NewConfig) }. Every encrypted name both need comes from one ConvertTo-EncryptedNames call.
+    # Throws 'crypt-names-failed: ...' when a name cannot be had.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Plan)
+    $oldEntries = @(Get-TreeEntries -Config $Config)
+    $newEntries = @(Get-TreeEntries -Config $Plan.NewConfig)
+    $oldPath = [string]$Plan.From.Local
+    $newPath = [string]$Plan.NewEntry['Local']
+    if ($Plan.NewKind -eq 'private') { $newPath = [string]$Plan.NewEntry['Path'] }
+    $need = New-Object System.Collections.Generic.List[string]
+    foreach ($s in @(@(Get-TreePlaceSegments -Entries $oldEntries -Path $oldPath) + @(Get-TreePlaceSegments -Entries $newEntries -Path $newPath))) {
+        if ($s.Encrypted) { $need.Add([string]$s.Name) }
+    }
+    $names = ConvertTo-EncryptedNames -Config $Config -Names $need.ToArray()
+    @{
+        OldRaw = (Get-RawTreePath -Config $Config -Path $oldPath -Entries $oldEntries -Names $names)
+        NewRaw = (Get-RawTreePath -Config $Plan.NewConfig -Path $newPath -Entries $newEntries -Names $names)
     }
 }
 
