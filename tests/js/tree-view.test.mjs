@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  childView, kindText, attentionText, subPill, subLines, stopInsideText,
+  childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText,
   newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths
 } from '../../gui/ui/tree.js';
 
@@ -114,4 +114,20 @@ test('closing a level closes the levels open under it; openPaths lists what is o
   assert.deepEqual(openPaths(t), ['D:\\ParentX']);
   assert.equal(isOpen(t, 'D:\\Parent\\Docs'), false);
   assert.equal(t.levels.has('d:\\parent\\docs'), false);
+});
+
+test('canOpen: a folder with folders inside, or with a set-up folder under it even when it is gone or unreadable', () => {
+  const rows = [row('D:/Parent'), row('D:/Parent/Gone/Lock', { Stopped: true, TopLevel: false })];
+  assert.equal(canOpen('D:/Parent', true, rows), true);
+  assert.equal(canOpen('D:/Parent/Empty', false, rows), false);
+  // a missing or unreadable folder lists no children, but a stopped set-up folder under it must stay reachable
+  assert.equal(canOpen('D:/Parent/Gone', false, rows), true);
+  assert.equal(canOpen('d:/parent/gone/', false, rows), true);
+  // the row itself does not count, nor a sibling whose name starts the same
+  assert.equal(canOpen('D:/Parent/Gone/Lock', false, rows), false);
+  assert.equal(canOpen('D:/Parent/Go', false, rows), false);
+  // a missing top row with a set-up folder under it
+  assert.equal(canOpen('D:/Parent', false, rows), true);
+  assert.equal(canOpen('D:/Parent', false, []), false);
+  assert.equal(canOpen('D:/Parent', false, null), false);
 });

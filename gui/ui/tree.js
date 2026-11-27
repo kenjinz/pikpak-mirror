@@ -109,6 +109,14 @@ export function levelLines(level) {
   return lines;
 }
 
+/**
+ * True when a row gets the expand toggle: the folder has folders inside (hasChildren), or a status row lies under it.
+ * The second keeps a set-up folder under a gone or unreadable folder reachable, so it can still be started.
+ */
+export function canOpen(path, hasChildren, rows) {
+  return !!hasChildren || list(rows).some(r => r && isUnder(r.Local, path) && normPath(r.Local) !== normPath(path));
+}
+
 // ===== what a row says ===============================================================================
 
 /** A row's kind tag: Encrypted / Plain, with " - inherited" (a middle dot) when the kind comes from the folder it lies in. */

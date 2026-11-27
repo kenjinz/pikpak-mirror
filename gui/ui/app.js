@@ -7,7 +7,7 @@ import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPrevi
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
 import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
 import {
-  normPath, topRows, childView, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
+  normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
   newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths
 } from './tree.js';
 import { setupScreens, wireSetup } from './setup.js';
@@ -150,7 +150,8 @@ const home = {
   lastPoll: 0,
   timer: null,
   fastUntil: 0,    // poll every 10 s until then (right after Sync now / Repair)
-  configBusy: false
+  configBusy: false,
+  tree: newTree()  // the folder tree (tree.js): which levels are open and their folders.tree answers
 };
 
 const isRunning = () => !!home.status && home.status.Situation === 'running';
@@ -346,8 +347,8 @@ const attentionLine = n => {
 };
 
 /** The expand toggle first in a row's name line, or a gap of its width when the row has nothing to show inside. */
-function twisty(path, name, canOpen) {
-  if (!canOpen) return h('span', { class: 'twisty none', 'aria-hidden': 'true' });
+function twisty(path, name, openable) {
+  if (!openable) return h('span', { class: 'twisty none', 'aria-hidden': 'true' });
   const open = isOpen(home.tree, path);
   return h('button', {
     class: 'btn btn-quiet twisty', type: 'button', text: open ? OPEN_MARK : CLOSED_MARK, 'data-path': normPath(path),
@@ -382,22 +383,23 @@ function renderFolders() {
   // Only the folders nothing encloses; a nested set-up folder shows in its place when the folders above it are open.
   const out = [];
   for (const f of topRows(folders)) {
-    const canOpen = !f.Missing;
-    out.push(folderRow(f, 0, canOpen));
-    if (canOpen && isOpen(home.tree, f.Local)) out.push(...levelRows(f.Local, 1));
+    // A folder that is not there lists nothing, but a set-up folder under it must stay reachable (to start it).
+    const openable = canOpen(f.Local, !f.Missing, folders);
+    out.push(folderRow(f, 0, openable));
+    if (openable && isOpen(home.tree, f.Local)) out.push(...levelRows(f.Local, 1));
   }
   list.replaceChildren(...out);
 }
 
 /** A set-up folder's row (its status row): pill, its own buttons and the menu. depth 0 is the top level. */
-function folderRow(f, depth, canOpen) {
+function folderRow(f, depth, openable) {
   const more = moreButton(f.Name);
   const insideStopped = f.Stopped && f.StoppedBy !== null && f.StoppedBy !== undefined;
-  const open = canOpen && isOpen(home.tree, f.Local);
+  const open = openable && isOpen(home.tree, f.Local);
   const tag = kindTag(f.Private ? 'encrypted' : 'plain', false);
   const row = h('div', { class: treeRowClass(depth, f.Paused || f.Stopped), style: depth > 0 ? '--depth:' + depth : null },
     h('div', {},
-      h('div', { class: 'fname' }, twisty(f.Local, f.Name, canOpen), f.Name, f.Private ? pikpakTip(tag, f.Name) : tag),
+      h('div', { class: 'fname' }, twisty(f.Local, f.Name, openable), f.Name, f.Private ? pikpakTip(tag, f.Name) : tag),
       h('div', { class: 'fpath', text: f.Local || '', title: f.Local || '' }),
       insideStopped ? h('div', { class: 'fissue warn', text: 'Inside ' + f.StoppedBy + ', which is stopped.' }) : null,
       !insideStopped && f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
@@ -413,16 +415,18 @@ function folderRow(f, depth, canOpen) {
   return row;
 }
 
-/** A listed subfolder that is not set up: kind and state come from the set-up folder it lies in (view: childView). */
-function subRow(child, view, depth) {
+/**
+ * A listed subfolder that is not set up: kind and state come from the set-up folder it lies in (view: childView).
+ * openable: it gets the expand toggle (tree.js canOpen).
+ */
+function subRow(child, view, depth, openable) {
   const more = moreButton(child.name);
-  const canOpen = !!child.hasChildren;
-  const open = canOpen && isOpen(home.tree, child.path);
+  const open = openable && isOpen(home.tree, child.path);
   const pill = subPill(view.state);
   const lines = subLines(child, view);
   const row = h('div', { class: treeRowClass(depth, view.state !== 'syncing'), style: '--depth:' + depth },
     h('div', {},
-      h('div', { class: 'fname' }, twisty(child.path, child.name, canOpen), child.name, kindTag(view.kind, view.inherited)),
+      h('div', { class: 'fname' }, twisty(child.path, child.name, openable), child.name, kindTag(view.kind, view.inherited)),
       lines.issue ? h('div', { class: 'fissue warn', text: lines.issue }) : null,
       lines.notSynced ? h('div', { class: 'small', text: 'Not synced yet.' }) : null,
       open ? null : attentionLine(view.attention)),
@@ -450,9 +454,10 @@ function levelRows(path, depth) {
   const out = [];
   for (const c of asList(lv.data.children)) {
     const view = childView(c, rows);
-    const canOpen = !!c.hasChildren;
-    out.push(view.row ? folderRow(view.row, depth, canOpen) : subRow(c, view, depth));
-    if (canOpen && isOpen(home.tree, c.path)) out.push(...levelRows(c.path, depth + 1));
+    // A gone or unreadable child lists nothing, but a set-up folder under it must stay reachable (to start it).
+    const openable = canOpen(c.path, c.hasChildren, rows);
+    out.push(view.row ? folderRow(view.row, depth, openable) : subRow(c, view, depth, openable));
+    if (openable && isOpen(home.tree, c.path)) out.push(...levelRows(c.path, depth + 1));
   }
   for (const text of levelLines(lv.data)) out.push(note(text));
   return out;
@@ -1077,7 +1082,8 @@ function wire() {
     rows: () => asList(home.status && home.status.Folders),
     isBusy: () => home.configBusy,
     setBusy: on => { home.configBusy = !!on; },
-    refresh: () => { reloadOpenLevels(); return pollStatus(); },
+    // The status first, so a folder just stopped draws as its own row when its level is listed again.
+    refresh: () => pollStatus().then(() => reloadOpenLevels()),
     refreshSoon: () => pollSoon()
   });
   wireSetup();
