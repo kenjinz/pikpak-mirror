@@ -401,6 +401,7 @@ function Invoke-GuiRequest {
             'folders.pause' { $fn = 'Invoke-GuiActionFoldersPause' }
             'folders.resume' { $fn = 'Invoke-GuiActionFoldersResume' }
             'folders.stop' { $fn = 'Invoke-GuiActionFoldersStop' }
+            'folders.stopInside' { $fn = 'Invoke-GuiActionFoldersStopInside' }
             'folders.start' { $fn = 'Invoke-GuiActionFoldersStart' }
             'folders.forget' { $fn = 'Invoke-GuiActionFoldersForget' }
             'folders.tree' { $fn = 'Invoke-GuiActionFoldersTree' }
@@ -970,6 +971,157 @@ function Invoke-GuiActionFoldersStop {
     }
     if ($warnings.Count -gt 0) { $Ctx.Warning = ($warnings -join ' ') }
     @{ saved = $true; stopped = $names }
+}
+
+function Get-GuiStopInsideLink {
+    # The first directory from -From down to -Path (both canonical, -Path at or under -From; -From itself included)
+    # that is a link (ReparsePoint), or $null. A directory that is not there ends the walk; an attribute that cannot
+    # be read is no link. Never throws.
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$Path)
+    $cur = $From
+    $rel = ''
+    if ($Path.Length -gt $From.Length) { $rel = $Path.Substring($From.Length) }
+    $walk = @('') + @($rel.Split('\') | Where-Object { $_.Length -gt 0 })
+    foreach ($seg in $walk) {
+        $isLink = $false
+        try {
+            if ($seg.Length -gt 0) { $cur = [IO.Path]::Combine($cur, $seg) }
+            if (-not [IO.Directory]::Exists($cur)) { return $null }
+            $isLink = (((New-Object IO.DirectoryInfo $cur).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+        }
+        catch { $isLink = $false }
+        if ($isLink) { return $cur }
+    }
+    $null
+}
+
+function Invoke-GuiActionFoldersStopInside {
+    # Stop sync on a subfolder that is not set up (Home tree view): one save appends an entry of the kind it inherits,
+    # with its own Stopped, and stops every configured folder under it (as folders.stop). Its ID is the one in its ID
+    # file (a new one when it has none or an invalid one); after the save its ID file is rewritten set:true with that
+    # ID and kind and an encrypted one gets its top marker, both best effort. No subtree scan: stopping is never held
+    # back by a folder deep inside, and the inherited kind changes no folder's kind. Every IO call here catches its
+    # own exceptions (their messages carry paths); a failure is logged by config Id and exception type only.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $p = Get-GuiPathArg $Ctx
+    $key = ConvertTo-PrefixKey $p
+    $isDir = $false
+    try { $isDir = [IO.Directory]::Exists($p) } catch { $isDir = $false }
+    if (-not $isDir) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
+    $entries = $null
+    try { $entries = @(Get-TreeEntries -Config $Ctx.Config) } catch { throw (New-GuiException 'internal' "Your folders couldn't be read.") }
+    $owner = $null
+    foreach ($t in $entries) {
+        if (-not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
+        if ($null -eq $owner -or $t.Key.Length -gt $owner.Key.Length) { $owner = $t }
+    }
+    # A link on the way down from the set-up folder (or the folder itself, outside every set-up folder).
+    $from = $p
+    if ($null -ne $owner) { $from = [string]$owner.Local }
+    $link = Get-GuiStopInsideLink -From $from -Path $p
+    if ($null -ne $link) { throw (New-GuiException 'refused' ('{0} is a link. PikPak Sync does not follow links, so it is not synced.' -f $link)) }
+    if ($null -eq $owner) { throw (New-GuiException 'refused' ('{0} is not inside a folder you sync. Add it with Add a folder instead.' -f $p)) }
+    if ($owner.Key -eq $key) { throw (New-GuiException 'refused' ('{0} is set up already. Use Stop sync on its row.' -f $p)) }
+    $topStopped = $null; $topPaused = $null
+    foreach ($t in $entries) {
+        if ($t.Key.Length -ge $key.Length -or -not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
+        if ([bool]$t.Entry['Stopped'] -and ($null -eq $topStopped -or $t.Key.Length -lt $topStopped.Key.Length)) { $topStopped = $t }
+        if ([bool]$t.Entry['Paused'] -and ($null -eq $topPaused -or $t.Key.Length -lt $topPaused.Key.Length)) { $topPaused = $t }
+    }
+    if ($null -ne $topStopped) { throw (New-GuiException 'refused' ('{0} is inside {1}, which is stopped already.' -f $p, $topStopped.Local)) }
+    if ($null -ne $topPaused) { throw (New-GuiException 'refused' ('{0} is inside {1}, which is paused. Resume {1} first, then stop this folder.' -f $p, $topPaused.Local)) }
+    $kind = Get-TreeKindOf -Entries $entries -Key $key
+    $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind $kind -RepoRoot $Ctx.RepoRoot
+    if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
+
+    # Its ID file: one that is there but cannot be read refuses (its ID would be lost); an invalid one is no ID.
+    $found = $null
+    $idFile = $null
+    $hasFile = $false
+    try { $idFile = [IO.Path]::Combine($p, (Get-DirectoryIdFileName)); $hasFile = [IO.File]::Exists($idFile) } catch { $hasFile = $false }
+    if ($hasFile) {
+        $text = $null
+        $read = $true
+        try { $text = [IO.File]::ReadAllText($idFile, (New-Object Text.UTF8Encoding $false)) } catch { $read = $false }
+        if (-not $read) { throw (New-GuiException 'refused' ("The ID file of {0} couldn't be read. Try again." -f $p)) }
+        $found = ConvertFrom-DirectoryIdText -Text $text
+    }
+    if ($null -ne $found -and $found.Set -and $null -ne $found.Kind -and $found.Kind -ne $kind) {
+        $was = 'a synced folder'; if ($found.Kind -eq 'private') { $was = 'an encrypted folder' }
+        throw (New-GuiException 'refused' ('The ID file of {0} says it was set up as {1}. Use Add a folder on it to keep that kind.' -f $p, $was))
+    }
+    if ($null -ne $found) {
+        # From the tree entries (Get-SyncFolders would build encrypted names): the same test as Find-GuiFolderById.
+        $same = @($entries | Where-Object { -not [string]::IsNullOrEmpty([string]$_.Entry['Id']) -and [string]$_.Entry['Id'] -eq $found.Id }) | Select-Object -First 1
+        if ($null -ne $same) { throw (New-GuiException 'refused' ("{0} has the same ID as '{1}'. Use Add a folder on it to choose what to do." -f $p, [string]$same.Entry['Name'])) }
+    }
+    Assert-GuiNotSyncing $Ctx
+
+    $id = $null
+    if ($null -ne $found) { $id = [string]$found.Id } else { $id = New-FolderId }
+    $id = $id.ToLowerInvariant()
+    # Recorded in the spelling the PikPak tree uses (the set-up folders' own, then the disk's), whatever was asked.
+    $local = $p
+    try {
+        $segs = @(Get-TreeSpelledSegments -Entries $entries -Path $p)
+        if ($segs.Count -gt 1) { $local = $segs[0] + ':\' + (@($segs | Select-Object -Skip 1) -join '\') }
+    }
+    catch { $local = $p }
+    $under = @($entries | Where-Object { $_.Key.Length -gt $key.Length -and $_.Key.StartsWith($key, [StringComparison]::Ordinal) })
+    $toStop = @($under | Where-Object { -not [bool]$_.Entry['Stopped'] })
+    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+    $new = @(Add-GuiRecordEntries -Raw $raw -Records @(@{ Path = $local; Kind = $kind; Id = $id; Stopped = $true }))[0]
+    Set-GuiRawStopped -Raw $raw -Trees $toStop -Stopped $true
+    Save-GuiConfig -Ctx $Ctx -Config $raw
+    $name = [string]$new['Name']
+    $isPrivate = ($kind -eq 'private')
+    if (Test-GuiPreview $Ctx) {
+        $as = 'a synced folder'; if ($isPrivate) { $as = 'an encrypted folder' }
+        $inside = ''
+        if ($toStop.Count -gt 0) { $inside = ' with the {0} set-up folder(s) inside it' -f $toStop.Count }
+        return @{ saved = $false; preview = [string[]]@(('Would add {0} to your folders as {1}, stopped{2}. Nothing is deleted on this PC or in PikPak.' -f $local, $as, $inside)) }
+    }
+    $names = [string[]]@(@($name) + @($toStop | ForEach-Object { [string]$_.Entry['Name'] }))
+
+    # Named by its PC path only when it is a synced folder outside every encrypted folder.
+    $inEnc = $isPrivate
+    foreach ($t in $entries) {
+        if ($t.Kind -eq 'private' -and $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { $inEnc = $true }
+    }
+    if ($inEnc) { Write-GuiLog $Ctx.Config ('Stopped a folder inside an encrypted folder: added to the list stopped (Id {0}).' -f $id) }
+    else { Write-GuiLog $Ctx.Config ('Stopped {0}: added to the list as a stopped synced folder.' -f $local) }
+    if ($isPrivate) { Save-GuiPrivateConfirmation $Ctx }
+
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $fail = {
+        param([string]$FailId, [string]$FailName, $Err)
+        # Logged by the folder's config Id and the error's type only: the message may hold its PC path.
+        Write-GuiLog $Ctx.Config ('Writing the ID file of the stopped folder with Id {0} failed ({1})' -f $FailId, $Err.Exception.GetType().Name)
+        $w = "{0} was stopped, but its ID file couldn't be written; it stays out of syncs." -f $FailName
+        if (-not $warnings.Contains($w)) { $warnings.Add($w) }
+    }
+    try { $null = Write-DirectoryId -Path $local -Id $id -Kind $kind -Set $true }
+    catch { & $fail $id $name $_ }
+    # A stopped encrypted folder needs its top marker, or a synced folder around it would pick it up readable.
+    $encrypted = @()
+    if ($isPrivate) { $encrypted += @{ Name = $name; Id = $id } }
+    foreach ($t in @($toStop | Where-Object { $_.Kind -eq 'private' })) { $encrypted += @{ Name = [string]$t.Entry['Name']; Id = [string]$t.Entry['Id'] } }
+    if ($encrypted.Count -gt 0) {
+        $folders = $null
+        try { $folders = @(Get-SyncFolders -Config (Get-MirrorConfig -Path $Ctx.ConfigPath) | Where-Object { $_.Kind -eq 'private' }) } catch { $folders = $null }
+        $state = $null
+        try { $state = Get-MirrorState -StateDir $Ctx.Config.StateDir } catch { $state = $null }
+        foreach ($x in $encrypted) {
+            try {
+                if ($null -eq $folders) { throw (New-Object InvalidOperationException 'The folders could not be read.') }
+                $f = @($folders | Where-Object { [string]$_.Name -ieq $x.Name }) | Select-Object -First 1
+                if ($null -ne $f) { $null = Write-GuiEncryptedMarkerIfMissing -Folder $f -State $state -Now $Ctx.Now }
+            }
+            catch { & $fail $x.Id $x.Name $_ }
+        }
+    }
+    if ($warnings.Count -gt 0) { $Ctx.Warning = ($warnings.ToArray() -join ' ') }
+    @{ saved = $true; name = $name; private = $isPrivate; stopped = $names }
 }
 
 function Invoke-GuiActionFoldersStart {

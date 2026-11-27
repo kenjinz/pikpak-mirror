@@ -137,6 +137,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "folders.pause"
             | "folders.resume"
             | "folders.stop"
+            | "folders.stopInside"
             | "folders.start"
             | "folders.forget"
             | "folders.locate"
@@ -509,6 +510,7 @@ mod tests {
             "folders.pause",
             "folders.resume",
             "folders.stop",
+            "folders.stopInside",
             "folders.start",
             "folders.forget",
             "folders.locate",

@@ -5974,3 +5974,384 @@ Describe 'Invoke-GuiRequest: folders.tree' {
         Should -Invoke Save-MirrorState -Times 0 -Exactly
     }
 }
+
+Describe 'Invoke-GuiRequest: folders.stopInside' {
+    BeforeAll {
+        function Set-TestRaw {
+            param($S, [scriptblock]$Change)
+            $raw = Get-RawMirrorConfig -Path $S.Path
+            & $Change $raw
+            [IO.File]::WriteAllText($S.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        }
+        function Set-TestState { param($S, [scriptblock]$Change) $st = Get-MirrorState -StateDir $S.StateDir; & $Change $st; Save-MirrorState -StateDir $S.StateDir -State $st }
+        function Get-TestEntry {
+            param($S, [string]$Name, [switch]$Private)
+            $key = 'Pairs'; if ($Private) { $key = 'PrivatePaths' }
+            @(@((Get-RawMirrorConfig -Path $S.Path)[$key]) | Where-Object { $_ -and $_.Name -eq $Name }) | Select-Object -First 1
+        }
+        function New-NestedSetup {
+            # Docs (pair) > Docs\Sub (pair) and Docs\Lock (encrypted), each with an Id; Docs\Plain and Docs\Lock\Inner
+            # are not set up.
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'; $lock = Join-Path $s.Docs 'Lock'
+            $plain = Join-Path $s.Docs 'Plain'; $inner = Join-Path $lock 'Inner'
+            New-Item -ItemType Directory -Path $lock, $plain, $inner -Force | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                @($raw.Pairs)[0].Id = (New-FolderId)
+                $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Id = (New-FolderId) }))
+                $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) }))
+            }
+            $s | Add-Member -NotePropertyName Sub -NotePropertyValue $sub
+            $s | Add-Member -NotePropertyName Lock -NotePropertyValue $lock
+            $s | Add-Member -NotePropertyName Plain -NotePropertyValue $plain
+            $s | Add-Member -NotePropertyName Inner -NotePropertyValue $inner
+            $s
+        }
+        function Get-IdText { param([string]$Id, [string]$Kind, [bool]$Set) '{"id":"' + $Id.ToLowerInvariant() + '","kind":"' + $Kind + '","set":' + ([string]$Set).ToLowerInvariant() + '}' }
+        function Read-IdFileText { param([string]$Dir) [IO.File]::ReadAllText((Join-Path $Dir '.pikpak-id')) }
+        function Invoke-StopInside { param($S, [string]$Path, [switch]$Preview) Invoke-Req (New-Req 'folders.stopInside' @{ path = $Path } -Preview:$Preview) $S.Path }
+    }
+    BeforeEach {
+        Mock Invoke-GuiRclone { throw 'rclone must not run in unit tests' }
+        Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:', 'private:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+        Mock Invoke-RcloneOutput { throw 'rclone must not run in unit tests' }
+        Mock Invoke-Rclone { throw 'rclone must not run in unit tests' }
+        Mock ConvertTo-EncryptedNames {
+            $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+            foreach ($n in $Names) { $t[$n] = 'enc' + $n }
+            $t
+        }
+        Mock Test-RcloneInstalled { $true }
+        Mock Test-SyncRunning { $false }
+        Mock Start-GuiDetached { throw 'process start in unit test' }
+        $script:stopInsideLogs = @()
+        Mock Write-GuiLog { $script:stopInsideLogs += [string]$Message }
+        $script:aclUndo = $null
+    }
+    AfterEach {
+        if ($null -ne $script:aclUndo) { & $script:aclUndo; $script:aclUndo = $null }
+    }
+
+    It 'records a plain subfolder of a synced folder as a stopped synced folder with the ID from its ID file' {
+        $s = New-NestedSetup
+        $id = New-FolderId
+        Write-DirectoryId -Path $s.Plain -Id $id -Kind 'pair' -Set $false | Out-Null
+        $docsBefore = Get-TestEntry $s 'Docs'
+        $r = Invoke-StopInside $s $s.Plain
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        $r.data.name | Should -Be 'Plain'
+        $r.data.private | Should -BeFalse
+        @($r.data.stopped) | Should -Be @('Plain')
+        $e = Get-TestEntry $s 'Plain'
+        $e.Local | Should -Be (ConvertTo-MirrorPath $s.Plain)
+        $e.Remote | Should -Be (Get-PlainPlace -Path $s.Plain)
+        $e.Id | Should -Be $id.ToLowerInvariant()
+        $e.Stopped | Should -BeTrue
+        $docs = Get-TestEntry $s 'Docs'
+        $docs.ContainsKey('Stopped') | Should -BeFalse
+        $docs.Id | Should -Be $docsBefore.Id
+        (Get-TestEntry $s 'Sub').ContainsKey('Stopped') | Should -BeFalse
+        Read-IdFileText $s.Plain | Should -BeExactly (Get-IdText $id 'pair' $true)
+        @($script:stopInsideLogs) | Should -Contain ('Stopped {0}: added to the list as a stopped synced folder.' -f (ConvertTo-MirrorPath $s.Plain))
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+        Should -Invoke Invoke-Rclone -Times 0 -Exactly
+    }
+    It 'records a subfolder of an encrypted folder as a stopped encrypted folder, with its marker, confirmation and no name in the log' {
+        $s = New-NestedSetup
+        $r = Invoke-StopInside $s $s.Inner
+        $r.ok | Should -BeTrue
+        $r.data.name | Should -Be 'Inner'
+        $r.data.private | Should -BeTrue
+        @($r.data.stopped) | Should -Be @('Inner')
+        $e = Get-TestEntry $s 'Inner' -Private
+        $e.Path | Should -Be (ConvertTo-MirrorPath $s.Inner)
+        $e.Stopped | Should -BeTrue
+        $id = [string]$e.Id
+        Test-FolderId $id | Should -BeTrue
+        Read-IdFileText $s.Inner | Should -BeExactly (Get-IdText $id 'private' $true)
+        Test-Path -LiteralPath (Join-Path $s.Inner '.pikpak-encrypted.json') | Should -BeTrue
+        (Read-FolderMarker -Path $s.Inner).Id | Should -Be $id
+        (Get-TestEntry $s 'Lock' -Private).ContainsKey('Stopped') | Should -BeFalse
+        $cfg = Get-MirrorConfig -Path $s.Path
+        (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
+        $log = @($script:stopInsideLogs) -join "`n"
+        $log | Should -Match ([regex]::Escape(('Stopped a folder inside an encrypted folder: added to the list stopped (Id {0}).' -f $id)))
+        $log | Should -Not -Match 'Inner'
+        $log | Should -Not -Match 'Lock'
+        $log | Should -Not -Match ([regex]::Escape($s.Root))
+    }
+    It 'the parent region leaves the stopped subfolder out on both sides' {
+        $s = New-NestedSetup
+        (Invoke-StopInside $s $s.Plain).ok | Should -BeTrue
+        $cfg = Get-MirrorConfig -Path $s.Path
+        $docs = @(Get-SyncRegions -Config $cfg | Where-Object { $_.Kind -eq 'pair' -and $_.Name -eq 'Docs' })[0]
+        @($docs.Excludes | ForEach-Object { $_.PcRel }) | Should -Contain 'Plain'
+        # the stopped folder is no region of its own
+        @(Get-SyncRegions -Config $cfg | Where-Object { $_.Name -eq 'Plain' }).Count | Should -Be 0
+    }
+    It 'stops the configured folders under it too, and names them in stopped' {
+        $s = New-NestedSetup
+        $deep = Join-Path $s.Plain 'Deep'; $kept = Join-Path $s.Plain 'Kept'; $vault = Join-Path $s.Plain 'Vault'
+        New-Item -ItemType Directory -Path $deep, $kept, $vault -Force | Out-Null
+        Set-TestRaw $s {
+            param($raw)
+            $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Deep'; Local = $deep; Remote = (Get-PlainPlace -Path $deep); Priority = 2; Id = (New-FolderId) }) +
+                @(@{ Name = 'Kept'; Local = $kept; Remote = (Get-PlainPlace -Path $kept); Priority = 2; Id = (New-FolderId); Stopped = $true }))
+            $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $vault; Name = 'Vault'; Id = (New-FolderId) }))
+        }
+        $r = Invoke-StopInside $s $s.Plain
+        $r.ok | Should -BeTrue
+        @($r.data.stopped)[0] | Should -Be 'Plain'
+        @($r.data.stopped | Select-Object -Skip 1 | Sort-Object) | Should -Be @('Deep', 'Vault')
+        (Get-TestEntry $s 'Deep').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Kept').Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Vault' -Private).Stopped | Should -BeTrue
+        (Get-TestEntry $s 'Sub').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $s 'Lock' -Private).ContainsKey('Stopped') | Should -BeFalse
+        # a stopped encrypted folder gets its marker, as folders.stop does
+        (Read-FolderMarker -Path $vault).Id | Should -Be ([string](Get-TestEntry $s 'Vault' -Private).Id)
+        # the preview counts the folders it stops
+        $t = New-NestedSetup
+        $d = Join-Path $t.Plain 'Deep'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        Set-TestRaw $t { param($raw) $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Deep'; Local = $d; Remote = (Get-PlainPlace -Path $d); Priority = 2; Id = (New-FolderId) })) }
+        $r = Invoke-StopInside $t $t.Plain -Preview
+        @($r.data.preview) | Should -Be @(('Would add {0} to your folders as a synced folder, stopped with the 1 set-up folder(s) inside it. Nothing is deleted on this PC or in PikPak.' -f (ConvertTo-MirrorPath $t.Plain)))
+    }
+    It 'names a second subfolder with the same leaf uniquely' {
+        $s = New-NestedSetup
+        $a = Join-Path $s.Docs 'A\Photos'; $b = Join-Path $s.Docs 'B\Photos'
+        New-Item -ItemType Directory -Path $a, $b -Force | Out-Null
+        (Invoke-StopInside $s $a).data.name | Should -Be 'Photos'
+        $r = Invoke-StopInside $s $b
+        $r.ok | Should -BeTrue
+        $r.data.name | Should -Be 'Photos (2)'
+        (Get-TestEntry $s 'Photos (2)').Local | Should -Be (ConvertTo-MirrorPath $b)
+        $c = Join-Path $s.Lock 'X\Inner'
+        New-Item -ItemType Directory -Path $c -Force | Out-Null
+        (Invoke-StopInside $s $s.Inner).data.name | Should -Be 'Inner'
+        (Invoke-StopInside $s $c).data.name | Should -Be 'Inner (2)'
+    }
+    It 'refuses: not found, a link, not inside a synced folder, set up already (a second click), inside a stopped folder, inside a paused folder' {
+        $s = New-NestedSetup
+        $before = [IO.File]::ReadAllText($s.Path)
+        $nope = ConvertTo-MirrorPath (Join-Path $s.Docs 'Nope')
+        $r = Invoke-StopInside $s $nope
+        $r.error.code | Should -Be 'not-found'
+        $r.error.message | Should -Be ("The folder {0} wasn't found." -f $nope)
+        $other = ConvertTo-MirrorPath $s.Other
+        $r = Invoke-StopInside $s $other
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is not inside a folder you sync. Add it with Add a folder instead.' -f $other)
+        $sub = ConvertTo-MirrorPath $s.Sub
+        $r = Invoke-StopInside $s $sub
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is set up already. Use Stop sync on its row.' -f $sub)
+        $loop = Join-Path $s.Docs 'Loop'
+        $null = New-Item -ItemType Junction -Path $loop -Target $s.Docs
+        try {
+            $loopC = ConvertTo-MirrorPath $loop
+            foreach ($p in @($loop, (Join-Path $loop 'Plain'), (Join-Path $loop 'Lock\Inner'))) {
+                $r = Invoke-StopInside $s $p
+                $r.error.code | Should -Be 'refused'
+                $r.error.message | Should -Be ('{0} is a link. PikPak Sync does not follow links, so it is not synced.' -f $loopC)
+            }
+        }
+        finally { [IO.Directory]::Delete($loop) }
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        # a second click
+        $plain = ConvertTo-MirrorPath $s.Plain
+        (Invoke-StopInside $s $plain).ok | Should -BeTrue
+        $before = [IO.File]::ReadAllText($s.Path)
+        $idBefore = Read-IdFileText $s.Plain
+        $r = Invoke-StopInside $s $plain
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is set up already. Use Stop sync on its row.' -f $plain)
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        Read-IdFileText $s.Plain | Should -BeExactly $idBefore
+        # inside a stopped folder: named by the top-most one stopped itself
+        $t = New-NestedSetup
+        Set-TestRaw $t { param($raw) foreach ($e in @(@($raw.Pairs) + @($raw.PrivatePaths))) { if ($e) { $e.Stopped = $true } } }
+        $before = [IO.File]::ReadAllText($t.Path)
+        $docs = ConvertTo-MirrorPath $t.Docs
+        $r = Invoke-StopInside $t $t.Inner
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is inside {1}, which is stopped already.' -f (ConvertTo-MirrorPath $t.Inner), $docs)
+        $r = Invoke-StopInside $t $t.Plain
+        $r.error.message | Should -Be ('{0} is inside {1}, which is stopped already.' -f (ConvertTo-MirrorPath $t.Plain), $docs)
+        [IO.File]::ReadAllText($t.Path) | Should -Be $before
+        # inside a paused folder
+        $u = New-NestedSetup
+        Set-TestRaw $u { param($raw) @($raw.PrivatePaths | Where-Object { $_.Name -eq 'Lock' })[0].Paused = $true }
+        $before = [IO.File]::ReadAllText($u.Path)
+        $lock = ConvertTo-MirrorPath $u.Lock
+        $r = Invoke-StopInside $u $u.Inner
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is inside {1}, which is paused. Resume {1} first, then stop this folder.' -f (ConvertTo-MirrorPath $u.Inner), $lock)
+        [IO.File]::ReadAllText($u.Path) | Should -Be $before
+        Test-Path -LiteralPath (Join-Path $u.Inner '.pikpak-id') | Should -BeFalse
+        # a folder that overlaps the state folder is refused with the add refusal
+        $v = New-NestedSetup
+        $state = Join-Path $v.Docs 'st'
+        New-Item -ItemType Directory -Path $state -Force | Out-Null
+        Set-TestRaw $v { param($raw) $raw.StateDir = $state }
+        $before = [IO.File]::ReadAllText($v.Path)
+        $r = Invoke-StopInside $v $state
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'where PikPak Sync keeps its own files'
+        [IO.File]::ReadAllText($v.Path) | Should -Be $before
+    }
+    It 'refuses an ID file of the other kind, an unreadable ID file, and an ID a configured folder has' {
+        $s = New-NestedSetup
+        $before = [IO.File]::ReadAllText($s.Path)
+        $plain = ConvertTo-MirrorPath $s.Plain; $inner = ConvertTo-MirrorPath $s.Inner
+        Write-DirectoryId -Path $s.Plain -Id (New-FolderId) -Kind 'private' -Set $true | Out-Null
+        $r = Invoke-StopInside $s $plain
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('The ID file of {0} says it was set up as an encrypted folder. Use Add a folder on it to keep that kind.' -f $plain)
+        Write-DirectoryId -Path $s.Inner -Id (New-FolderId) -Kind 'pair' -Set $true | Out-Null
+        $r = Invoke-StopInside $s $inner
+        $r.error.message | Should -Be ('The ID file of {0} says it was set up as a synced folder. Use Add a folder on it to keep that kind.' -f $inner)
+        # an ID of a configured folder
+        $subId = [string](Get-TestEntry $s 'Sub').Id
+        Write-DirectoryId -Path $s.Plain -Id $subId -Kind 'pair' -Set $false | Out-Null
+        $r = Invoke-StopInside $s $plain
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ("{0} has the same ID as 'Sub'. Use Add a folder on it to choose what to do." -f $plain)
+        $lockId = ([string](Get-TestEntry $s 'Lock' -Private).Id).ToUpperInvariant()
+        $innerFile = Join-Path $s.Inner '.pikpak-id'
+        [IO.File]::SetAttributes($innerFile, [IO.FileAttributes]::Normal)
+        [IO.File]::WriteAllText($innerFile, ('{"id":"' + $lockId + '","kind":"private","set":true}'))
+        $r = Invoke-StopInside $s $inner
+        $r.error.message | Should -Be ("{0} has the same ID as 'Lock'. Use Add a folder on it to choose what to do." -f $inner)
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        # an ID file that cannot be read
+        $file = Join-Path $s.Plain '.pikpak-id'
+        Write-DirectoryId -Path $s.Plain -Id (New-FolderId) -Kind 'pair' -Set $false | Out-Null
+        $acl = Get-Acl -LiteralPath $file
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'Read', 'Deny')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $file -AclObject $acl
+        $script:aclUndo = { $a = Get-Acl -LiteralPath $file; $null = $a.RemoveAccessRule($rule); Set-Acl -LiteralPath $file -AclObject $a }.GetNewClosure()
+        $r = Invoke-StopInside $s $plain
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ("The ID file of {0} couldn't be read. Try again." -f $plain)
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        (@($script:stopInsideLogs) -join "`n") | Should -Not -Match ([regex]::Escape($s.Root))
+    }
+    It 'an ID file of the other kind not yet set, and an invalid one, are no refusal' {
+        $s = New-NestedSetup
+        Write-DirectoryId -Path $s.Plain -Id (New-FolderId) -Kind 'private' -Set $false | Out-Null
+        $id = (Read-DirectoryId -Path $s.Plain).Id
+        (Invoke-StopInside $s $s.Plain).ok | Should -BeTrue
+        (Get-TestEntry $s 'Plain').Id | Should -Be $id
+        Read-IdFileText $s.Plain | Should -BeExactly (Get-IdText $id 'pair' $true)
+        [IO.File]::WriteAllText((Join-Path $s.Inner '.pikpak-id'), 'not json')
+        (Invoke-StopInside $s $s.Inner).ok | Should -BeTrue
+        $newId = [string](Get-TestEntry $s 'Inner' -Private).Id
+        Test-FolderId $newId | Should -BeTrue
+        Read-IdFileText $s.Inner | Should -BeExactly (Get-IdText $newId 'private' $true)
+    }
+    It 'is locked while a sync runs and changes nothing' {
+        $s = New-NestedSetup
+        Write-DirectoryId -Path $s.Plain -Id (New-FolderId) -Kind 'pair' -Set $false | Out-Null
+        $before = [IO.File]::ReadAllText($s.Path)
+        $idBefore = Read-IdFileText $s.Plain
+        Mock Test-SyncRunning { $true }
+        $r = Invoke-StopInside $s $s.Plain
+        $r.ok | Should -BeFalse
+        $r.error.code | Should -Be 'locked'
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        Read-IdFileText $s.Plain | Should -BeExactly $idBefore
+        $r = Invoke-StopInside $s $s.Inner
+        $r.error.code | Should -Be 'locked'
+        Test-Path -LiteralPath (Join-Path $s.Inner '.pikpak-id') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $s.Inner '.pikpak-encrypted.json') | Should -BeFalse
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'preview changes neither the config nor the ID file' {
+        $s = New-NestedSetup
+        Write-DirectoryId -Path $s.Plain -Id (New-FolderId) -Kind 'pair' -Set $false | Out-Null
+        $before = [IO.File]::ReadAllText($s.Path)
+        $idBefore = Read-IdFileText $s.Plain
+        $r = Invoke-StopInside $s $s.Plain -Preview
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeFalse
+        @($r.data.preview) | Should -Be @(('Would add {0} to your folders as a synced folder, stopped. Nothing is deleted on this PC or in PikPak.' -f (ConvertTo-MirrorPath $s.Plain)))
+        $r = Invoke-StopInside $s $s.Inner -Preview
+        @($r.data.preview) | Should -Be @(('Would add {0} to your folders as an encrypted folder, stopped. Nothing is deleted on this PC or in PikPak.' -f (ConvertTo-MirrorPath $s.Inner)))
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        Read-IdFileText $s.Plain | Should -BeExactly $idBefore
+        Test-Path -LiteralPath (Join-Path $s.Inner '.pikpak-id') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $s.Inner '.pikpak-encrypted.json') | Should -BeFalse
+        (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -BeNullOrEmpty
+    }
+    It 'a failed ID-file write is logged by Id only and comes back as a warning' {
+        $s = New-NestedSetup
+        Mock Write-DirectoryId { throw ('cannot write ' + $Path) }
+        Mock Write-FolderMarker { throw ("Access to the path '{0}' is denied." -f (Join-Path $Folder.Local '.pikpak-encrypted.json')) }
+        $r = Invoke-StopInside $s $s.Inner
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        $r.warning | Should -Be "Inner was stopped, but its ID file couldn't be written; it stays out of syncs."
+        $e = Get-TestEntry $s 'Inner' -Private
+        $e.Stopped | Should -BeTrue
+        $id = [string]$e.Id
+        $fails = @($script:stopInsideLogs | Where-Object { $_ -like 'Writing the ID file*' })
+        $fails.Count | Should -Be 2
+        foreach ($l in $fails) { $l | Should -Be ('Writing the ID file of the stopped folder with Id {0} failed (RuntimeException)' -f $id) }
+        $log = @($script:stopInsideLogs) -join "`n"
+        $log | Should -Not -Match ([regex]::Escape($s.Root))
+        $log | Should -Not -Match 'Inner|cannot write|denied|stopInside'
+        # a synced subfolder: the warning names it, the failure is logged by Id
+        $script:stopInsideLogs = @()
+        $r = Invoke-StopInside $s $s.Plain
+        $r.ok | Should -BeTrue
+        $r.warning | Should -Be "Plain was stopped, but its ID file couldn't be written; it stays out of syncs."
+        @($script:stopInsideLogs | Where-Object { $_ -like 'Writing the ID file*' }) | Should -Be @(('Writing the ID file of the stopped folder with Id {0} failed (RuntimeException)' -f [string](Get-TestEntry $s 'Plain').Id))
+    }
+    It 'finds the folder whatever the spelling (case, trailing backslash, non-ASCII leaf)' {
+        $s = New-NestedSetup
+        $r = Invoke-StopInside $s ($s.Plain.ToUpperInvariant() + '\')
+        $r.ok | Should -BeTrue
+        $r.data.name | Should -Be 'Plain'
+        (Get-TestEntry $s 'Plain').Local | Should -BeExactly (ConvertTo-MirrorPath $s.Plain)
+        $r = Invoke-StopInside $s ($s.Plain.ToLowerInvariant().Replace('\', '/'))
+        $r.error.message | Should -Match 'is set up already'
+        $nhac = 'Nh' + [char]0x1EA1 + 'c'
+        $dir = Join-Path $s.Lock $nhac
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $r = Invoke-StopInside $s ($s.Lock + '\' + $nhac.ToUpperInvariant() + '\')
+        $r.ok | Should -BeTrue
+        $r.data.name | Should -BeExactly $nhac
+        $r.data.private | Should -BeTrue
+        (Get-TestEntry $s $nhac -Private).Path | Should -BeExactly (ConvertTo-MirrorPath $dir)
+        (Read-DirectoryId -Path $dir).Kind | Should -Be 'private'
+        $r = Invoke-StopInside $s $dir
+        $r.error.message | Should -Match 'is set up already'
+    }
+    It 'folders.start starts it again with ResyncPending only when it syncs on its own' {
+        $s = New-NestedSetup
+        (Invoke-StopInside $s $s.Plain).ok | Should -BeTrue
+        (Invoke-StopInside $s $s.Inner).ok | Should -BeTrue
+        # nested, so Remove from list is refused
+        (Invoke-Req (New-Req 'folders.forget' @{ name = 'Plain'; private = $false }) $s.Path).error.code | Should -Be 'refused'
+        Set-TestState $s { param($st) foreach ($k in 'Docs', 'Plain', 'private:Inner') { $st.Pairs[$k] = @{ Seeded = $true } } }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Plain'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.started) | Should -Be @('Plain')
+        $e = Get-TestEntry $s 'Plain'
+        $null -eq $e | Should -BeFalse
+        $e.ContainsKey('Stopped') | Should -BeFalse
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Inner'; private = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        (Get-TestEntry $s 'Inner' -Private).ContainsKey('Stopped') | Should -BeFalse
+        # same kind as the folder around it: that folder's filter changes, so it resyncs; these two need no mark
+        $st = Get-MirrorState -StateDir $s.StateDir
+        $st.Pairs['Plain'].ContainsKey('ResyncPending') | Should -BeFalse
+        $st.Pairs['private:Inner'].ContainsKey('ResyncPending') | Should -BeFalse
+    }
+}
