@@ -5,6 +5,7 @@
 
 import { call, callFull, pickFolder } from './bridge.js';
 import { ELLIPSIS, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
+import { normPath } from './tree.js';
 
 const HOME_MSG = 'foldersMsg';
 // Where this file's progress lines go: Home's line, or Settings' while its Add encrypted folder runs this flow.
@@ -136,7 +137,6 @@ export function pauseFolder(f, pause) {
 
 // ===== Stop sync / Start sync / Remove from list ======================================================
 
-const normPath = s => String(s || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 /** The rows under folder f (their paths lie inside f's). */
 const rowsUnder = f => hooks.rows().filter(x => x !== f && normPath(x.Local).startsWith(normPath(f.Local) + '\\'));
 
