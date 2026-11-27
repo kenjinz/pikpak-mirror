@@ -5692,3 +5692,242 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
 }
+
+Describe 'Invoke-GuiRequest: folders.tree' {
+    BeforeAll {
+        function Set-TestRaw {
+            param($S, [scriptblock]$Change)
+            $raw = Get-RawMirrorConfig -Path $S.Path
+            & $Change $raw
+            [IO.File]::WriteAllText($S.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        }
+        function New-TreeSetup {
+            # Docs (pair, with an Id) > Sub (pair, Stopped) and Plain\Inner (not set up).
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            New-Item -ItemType Directory -Path (Join-Path $s.Docs 'Plain\Inner') -Force | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                @($raw.Pairs)[0].Id = (New-FolderId)
+                $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Id = (New-FolderId); Stopped = $true }))
+            }
+            $s
+        }
+        function Get-TestLogText {
+            param($S)
+            $logs = @(Get-ChildItem -LiteralPath (Join-Path $S.StateDir 'logs') -File -Recurse -ErrorAction SilentlyContinue | Get-Content -Raw)
+            ($logs -join "`n")
+        }
+        function Find-TreeChild { param($R, [string]$Name) @($R.data.children | Where-Object { $_.name -eq $Name }) | Select-Object -First 1 }
+    }
+    BeforeEach {
+        Mock Invoke-GuiRclone { throw 'rclone must not run in unit tests' }
+        Mock Invoke-RcloneOutput { throw 'rclone must not run in unit tests' }
+        Mock Invoke-Rclone { throw 'rclone must not run in unit tests' }
+        Mock Invoke-RcloneCaptured { throw 'rclone must not run in unit tests' }
+        Mock Test-RcloneInstalled { $true }
+        Mock Test-SyncRunning { $false }
+        Mock Start-GuiDetached { throw 'process start in unit test' }
+    }
+
+    It 'lists one level of a set-up folder and of a folder under it' {
+        $s = New-TreeSetup
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.path | Should -Be (ConvertTo-MirrorPath $s.Docs)
+        $r.data.missing | Should -BeFalse
+        $r.data.unreadable | Should -BeFalse
+        $r.data.complete | Should -BeTrue
+        $r.data.more | Should -Be 0
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'Sub')
+        $plain = Find-TreeChild $r 'Plain'
+        $plain.hasChildren | Should -BeTrue
+        $plain.link | Should -BeFalse
+        $plain.missing | Should -BeFalse
+        $plain.unreadable | Should -BeFalse
+        $plain.path | Should -Be (Join-Path (ConvertTo-MirrorPath $s.Docs) 'Plain')
+        (Find-TreeChild $r 'Sub').hasChildren | Should -BeFalse
+        $r2 = Invoke-Req (New-Req 'folders.tree' @{ path = (Join-Path $s.Docs 'Plain') }) $s.Path
+        $r2.ok | Should -BeTrue
+        @($r2.data.children | ForEach-Object { $_.name }) | Should -Be @('Inner')
+        (Find-TreeChild $r2 'Inner').hasChildren | Should -BeFalse
+    }
+    It 'children is an array even for a folder with no subfolders' {
+        $s = New-TreeSetup
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = (Join-Path $s.Docs 'Plain\Inner') }) $s.Path
+        $r.ok | Should -BeTrue
+        ($r.data.children -is [array]) | Should -BeTrue
+        @($r.data.children).Count | Should -Be 0
+    }
+    It 'finds the folder whatever the spelling: case, trailing backslash, non-ASCII' {
+        $s = New-TreeSetup
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = ($s.Docs.ToUpperInvariant() + '\') }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'Sub')
+        $nhac = 'Nh' + [char]0x1EA1 + 'c'
+        New-Item -ItemType Directory -Path (Join-Path $s.Docs ($nhac + '\Deep')) -Force | Out-Null
+        $spelled = $s.Docs + '\' + $nhac.ToUpperInvariant() + '\'
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $spelled }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Deep')
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = ($s.Docs.Replace('\', '/') + '/Plain/') }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Inner')
+    }
+    It 'refuses a folder that is not inside a folder you sync, and a link' {
+        $s = New-TreeSetup
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Other }) $s.Path
+        $r.ok | Should -BeFalse
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ('{0} is not inside a folder you sync.' -f (ConvertTo-MirrorPath $s.Other))
+        # a sibling whose name starts like a set-up folder is not inside it
+        $near = $s.Docs + 'X'
+        New-Item -ItemType Directory -Path $near -Force | Out-Null
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $near }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $loop = Join-Path $s.Docs 'Loop'
+        $null = New-Item -ItemType Junction -Path $loop -Target $s.Docs
+        try {
+            $r = Invoke-Req (New-Req 'folders.tree' @{ path = $loop }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -Be ('{0} is a link. PikPak Sync does not follow links.' -f (ConvertTo-MirrorPath $loop))
+            # the link is listed as a link under its parent
+            $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+            (Find-TreeChild $r 'Loop').link | Should -BeTrue
+            (Find-TreeChild $r 'Loop').hasChildren | Should -BeFalse
+        }
+        finally { [IO.Directory]::Delete($loop) }
+        # no folder given, and a relative path, are bad requests
+        (Invoke-Req (New-Req 'folders.tree' @{}) $s.Path).error.code | Should -Be 'bad-request'
+        (Invoke-Req (New-Req 'folders.tree' @{ path = 'Docs' }) $s.Path).error.code | Should -Be 'bad-request'
+    }
+    It 'a set-up encrypted folder and a folder under it are listed too' {
+        $s = New-TestSetup -Tree -Private
+        New-Item -ItemType Directory -Path (Join-Path $s.Photos '2024\Trip') -Force | Out-Null
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Photos }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('2024')
+        (Find-TreeChild $r '2024').hasChildren | Should -BeTrue
+        (Invoke-Req (New-Req 'folders.tree' @{ path = (Join-Path $s.Photos '2024') }) $s.Path).ok | Should -BeTrue
+    }
+    It 'makes no rclone call' {
+        $s = New-TreeSetup
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        Should -Invoke Invoke-GuiRclone -Times 0 -Exactly
+        Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
+        Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        Should -Invoke Invoke-RcloneCaptured -Times 0 -Exactly
+    }
+    It 'synced comes from the ID index in the state folder' {
+        $s = New-TreeSetup
+        $plain = Join-Path $s.Docs 'Plain'
+        $id = New-FolderId
+        Write-DirectoryId -Path $plain -Id $id -Kind 'pair' -Set $true | Out-Null
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        (Find-TreeChild $r 'Plain').synced | Should -BeFalse
+        (Find-TreeChild $r 'Plain').recordedKind | Should -Be 'pair'
+        $index = New-OrdinalTable
+        $index[$id] = @{ Path = $plain.ToUpperInvariant(); Flags = '000'; Kind = 'pair' }
+        Save-IdIndex -Config @{ StateDir = $s.StateDir } -Index $index
+        Test-Path -LiteralPath (Join-Path $s.StateDir 'id-index.json') | Should -BeTrue
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        (Find-TreeChild $r 'Plain').synced | Should -BeTrue
+        (Find-TreeChild $r 'Sub').synced | Should -BeFalse
+    }
+    It 'never lists LocalHolding or the state folder even when they sit inside' {
+        $s = New-TreeSetup
+        $holding = Join-Path $s.Docs 'held'
+        $state = Join-Path $s.Docs 'st'
+        New-Item -ItemType Directory -Path $holding, $state -Force | Out-Null
+        Set-TestRaw $s { param($raw) $raw.LocalHolding = $holding; $raw.StateDir = $state }
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'Sub')
+    }
+    It "never lists the app's own folder (RepoRoot) when it sits inside, and never skips a set-up folder" {
+        $s = New-TreeSetup
+        $s2 = New-TestSetup -Tree
+        $app = Join-Path $s2.Docs 'AppHere'
+        New-Item -ItemType Directory -Path $app -Force | Out-Null
+        $r = Invoke-GuiRequest -Request (New-Req 'folders.tree' @{ path = $s2.Docs }) -ConfigPath $s2.Path -RepoRoot $app -Now $script:Now
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Sub')
+        # a set-up folder that is the app's folder is still listed (Skip never covers a set-up folder)
+        $r = Invoke-GuiRequest -Request (New-Req 'folders.tree' @{ path = $s.Docs }) -ConfigPath $s.Path -RepoRoot (Join-Path $s.Docs 'Sub') -Now $script:Now
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'Sub')
+    }
+    It 'an unreadable folder inside gives no log line and no internal error' {
+        $s = New-TreeSetup
+        $locked = Join-Path $s.Docs 'Plain'
+        $acl = Get-Acl -LiteralPath $locked
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'ListDirectory', 'Deny')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $locked -AclObject $acl
+        try {
+            $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeTrue
+            (Find-TreeChild $r 'Plain').unreadable | Should -BeTrue
+            (Find-TreeChild $r 'Plain').hasChildren | Should -BeFalse
+            # and the unreadable folder itself, asked for directly
+            $r = Invoke-Req (New-Req 'folders.tree' @{ path = $locked }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.unreadable | Should -BeTrue
+            $r.data.complete | Should -BeFalse
+            @($r.data.children).Count | Should -Be 0
+            $log = Get-TestLogText $s
+            $log | Should -Not -Match 'Plain'
+            $log | Should -Not -Match ([regex]::Escape($s.Root))
+            $log | Should -Not -Match 'folders\.tree'
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $locked
+            $null = $acl.RemoveAccessRule($rule)
+            Set-Acl -LiteralPath $locked -AclObject $acl
+        }
+    }
+    It 'a throw from the listing or the entries logs nothing and returns one fixed message with no path' {
+        $s = New-TreeSetup
+        $secret = Join-Path $s.Docs 'SecretEncryptedName'
+        New-Item -ItemType Directory -Path $secret -Force | Out-Null
+        $fixed = "That folder couldn't be read."
+        Mock Get-FolderTreeLevel { throw ('boom while listing ' + $Path) }
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $secret }) $s.Path
+        $r.ok | Should -BeFalse
+        $r.error.message | Should -Be $fixed
+        Mock Get-TreeEntries { throw ('invalid path ' + $secret) }
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $secret }) $s.Path
+        $r.ok | Should -BeFalse
+        $r.error.message | Should -Be $fixed
+        $log = Get-TestLogText $s
+        $log | Should -Not -Match 'Secret'
+        $log | Should -Not -Match ([regex]::Escape($s.Root))
+        $log | Should -Not -Match 'boom|invalid path|folders\.tree'
+    }
+    It 'a path over 260 characters is never an internal error and never logged' {
+        $s = New-TreeSetup
+        $long = $s.Docs
+        while ($long.Length -lt 300) { $long = $long + '\' + ('x' * 40) }
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $long }) $s.Path
+        if (-not $r.ok) { $r.error.code | Should -Not -Be 'internal' }
+        $log = Get-TestLogText $s
+        $log | Should -Not -Match 'xxxxxxxxxx'
+        $log | Should -Not -Match 'folders\.tree'
+    }
+    It 'is not a write action: preview changes nothing and no config save happens' {
+        $s = New-TreeSetup
+        Mock Save-GuiConfig { throw 'config save in a read action' }
+        Mock Save-MirrorState { throw 'state save in a read action' }
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children).Count | Should -Be 2
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        Should -Invoke Save-GuiConfig -Times 0 -Exactly
+        Should -Invoke Save-MirrorState -Times 0 -Exactly
+    }
+}

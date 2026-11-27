@@ -106,6 +106,8 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         | "setup.usekey"
         | "private.usekey"
         | "migration.preview" => Duration::from_secs(300),
+        // One level of a synced folder from the PC listing (the listing itself gives up after 10 s).
+        "folders.tree" => Duration::from_secs(45),
         "folders.size" => {
             let max = args["maxSeconds"]
                 .as_f64()
@@ -488,6 +490,7 @@ mod tests {
         assert_eq!(action_timeout("setup.discover", &none), Duration::from_secs(120));
         assert_eq!(action_timeout("migration.run", &none), Duration::from_secs(60 * 60));
         assert_eq!(action_timeout("migration.preview", &none), Duration::from_secs(300));
+        assert_eq!(action_timeout("folders.tree", &none), Duration::from_secs(45));
     }
 
     #[test]
@@ -536,6 +539,7 @@ mod tests {
             "about",
             "nope",
             "folders.identify",
+            "folders.tree",
             "folders.locateReview",
             "private.remoteList",
             "private.pikpakNames",

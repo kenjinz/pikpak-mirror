@@ -403,6 +403,7 @@ function Invoke-GuiRequest {
             'folders.stop' { $fn = 'Invoke-GuiActionFoldersStop' }
             'folders.start' { $fn = 'Invoke-GuiActionFoldersStart' }
             'folders.forget' { $fn = 'Invoke-GuiActionFoldersForget' }
+            'folders.tree' { $fn = 'Invoke-GuiActionFoldersTree' }
             'folders.ensureIds' { $fn = 'Invoke-GuiActionFoldersEnsureIds' }
             'folders.identify' { $fn = 'Invoke-GuiActionFoldersIdentify' }
             'folders.locateReview' { $fn = 'Invoke-GuiActionFoldersLocateReview' }
@@ -1074,6 +1075,59 @@ function Invoke-GuiActionFoldersForget {
     finally { Exit-MirrorLock -Handle $lock }
     if ($sel.Key -eq 'PrivatePaths') { Save-GuiPrivateConfirmation $Ctx }
     @{ saved = $true }
+}
+
+function Invoke-GuiActionFoldersTree {
+    # One level of a folder the app syncs, for the Home tree view: a read action (no write, no lock, no PikPak or
+    # rclone call). -Path must be a set-up folder or lie under one, and must not be a link. Answers the Task 1 listing
+    # (Get-FolderTreeLevel) in lower camel case: @{ path; missing; unreadable; complete; more; children = @(@{ name;
+    # path; missing; unreadable; link; hasChildren; synced; recordedKind }) }. LocalHolding, the state folder and the
+    # app's own folder are never listed (-Skip); a set-up folder is never skipped.
+    # Anything the listing code throws (a path too long, say) can carry a folder's path in its message, so it is
+    # caught here and answered with one fixed message: nothing reaches Invoke-GuiRequest's internal-error log.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $path = Get-GuiPathArg $Ctx
+    $key = ConvertTo-PrefixKey $path
+    $owner = $null
+    $link = $false
+    $level = $null
+    try {
+        $entries = @(Get-TreeEntries -Config $Ctx.Config)
+        foreach ($t in $entries) {
+            if (-not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
+            if ($null -eq $owner -or $t.Key.Length -gt $owner.Key.Length) { $owner = $t }
+        }
+        if ($null -ne $owner -and [IO.Directory]::Exists($path)) {
+            try { $link = (((New-Object IO.DirectoryInfo $path).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { $link = $false }
+        }
+        if ($null -ne $owner -and -not $link) {
+            # Only these three, and never one that is or holds a set-up folder: that one can only be started from its row.
+            $skip = New-Object System.Collections.Generic.List[string]
+            foreach ($p in @($Ctx.Config['LocalHolding'], $Ctx.Config['StateDir'], $Ctx.RepoRoot)) {
+                if ([string]::IsNullOrWhiteSpace([string]$p)) { continue }
+                $pk = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$p))
+                $holdsEntry = $false
+                foreach ($t in $entries) { if ($t.Key.StartsWith($pk, [StringComparison]::Ordinal)) { $holdsEntry = $true; break } }
+                if (-not $holdsEntry) { $skip.Add([string]$p) }
+            }
+            $index = Get-IdIndex -Config $Ctx.Config
+            $level = Get-FolderTreeLevel -Config $Ctx.Config -Path $path -Index $index -Skip $skip.ToArray()
+        }
+    }
+    catch { throw (New-GuiException 'internal' "That folder couldn't be read.") }
+    if ($null -eq $owner) { throw (New-GuiException 'refused' ("{0} is not inside a folder you sync." -f $path)) }
+    if ($link) { throw (New-GuiException 'refused' ("{0} is a link. PikPak Sync does not follow links." -f $path)) }
+    $kids = New-Object System.Collections.Generic.List[object]
+    foreach ($c in @($level.Children)) {
+        $kids.Add(@{
+                name = [string]$c.Name; path = [string]$c.Path; missing = [bool]$c.Missing; unreadable = [bool]$c.Unreadable
+                link = [bool]$c.Link; hasChildren = [bool]$c.HasChildren; synced = [bool]$c.Synced; recordedKind = $c.RecordedKind
+            })
+    }
+    @{
+        path = [string]$level.Path; missing = [bool]$level.Missing; unreadable = [bool]$level.Unreadable
+        complete = [bool]$level.Complete; more = [int]$level.More; children = $kids.ToArray()
+    }
 }
 
 function Invoke-GuiActionFoldersEnsureIds {
