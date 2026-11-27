@@ -5802,6 +5802,49 @@ Describe 'Invoke-GuiRequest: folders.tree' {
         (Invoke-Req (New-Req 'folders.tree' @{}) $s.Path).error.code | Should -Be 'bad-request'
         (Invoke-Req (New-Req 'folders.tree' @{ path = 'Docs' }) $s.Path).error.code | Should -Be 'bad-request'
     }
+    It 'refuses a path that lies under a link, changes nothing and lists nothing' {
+        $s = New-TreeSetup
+        $loop = Join-Path $s.Docs 'Loop'
+        $null = New-Item -ItemType Junction -Path $loop -Target $s.Docs
+        $before = [IO.File]::ReadAllText($s.Path)
+        try {
+            # Docs\Loop\Plain is Docs\Plain through the junction; Docs\Loop\Plain\Inner is deeper still
+            foreach ($p in @((Join-Path $loop 'Plain'), (Join-Path $loop 'Plain\Inner'), (Join-Path $loop 'Nothing\There'))) {
+                $r = Invoke-Req (New-Req 'folders.tree' @{ path = $p }) $s.Path
+                $r.ok | Should -BeFalse
+                $r.error.code | Should -Be 'refused'
+                $r.error.message | Should -Be ('{0} is a link. PikPak Sync does not follow links.' -f (ConvertTo-MirrorPath $loop))
+                $r.ContainsKey('data') | Should -BeFalse
+            }
+            [IO.File]::ReadAllText($s.Path) | Should -Be $before
+            # the same folder by its real path is fine
+            (Invoke-Req (New-Req 'folders.tree' @{ path = (Join-Path $s.Docs 'Plain') }) $s.Path).ok | Should -BeTrue
+        }
+        finally { [IO.Directory]::Delete($loop) }
+    }
+    It 'a LocalHolding or StateDir that does not convert is left out of -Skip alone' {
+        # A loaded config has both already canonical, so the config is handed back with a LocalHolding that cannot convert.
+        $s = New-TreeSetup
+        $state = Join-Path $s.Docs 'st'
+        New-Item -ItemType Directory -Path $state -Force | Out-Null
+        Set-TestRaw $s { param($raw) $raw.StateDir = $state }
+        $script:treeCfg = Get-MirrorConfig -Path $s.Path
+        $script:treeCfg['LocalHolding'] = 'D:\bad|name'
+        { ConvertTo-MirrorPath 'D:\bad|name' } | Should -Throw
+        Mock Get-MirrorConfig { $script:treeCfg }
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        # the state folder is still skipped; nothing else is lost
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'Sub')
+        # and when it is the state folder that does not convert, the holding folder is still skipped
+        $held = Join-Path $s.Docs 'held'
+        New-Item -ItemType Directory -Path $held -Force | Out-Null
+        $script:treeCfg['LocalHolding'] = $held
+        $script:treeCfg['StateDir'] = 'D:\bad|name'
+        $r = Invoke-Req (New-Req 'folders.tree' @{ path = $s.Docs }) $s.Path
+        $r.ok | Should -BeTrue
+        @($r.data.children | ForEach-Object { $_.name }) | Should -Be @('Plain', 'st', 'Sub')
+    }
     It 'a set-up encrypted folder and a folder under it are listed too' {
         $s = New-TestSetup -Tree -Private
         New-Item -ItemType Directory -Path (Join-Path $s.Photos '2024\Trip') -Force | Out-Null

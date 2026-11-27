@@ -1079,7 +1079,7 @@ function Invoke-GuiActionFoldersForget {
 
 function Invoke-GuiActionFoldersTree {
     # One level of a folder the app syncs, for the Home tree view: a read action (no write, no lock, no PikPak or
-    # rclone call). -Path must be a set-up folder or lie under one, and must not be a link. Answers the Task 1 listing
+    # rclone call). -Path must be a set-up folder or lie under one, and neither it nor a folder on the way down from the set-up folder may be a link. Answers the Task 1 listing
     # (Get-FolderTreeLevel) in lower camel case: @{ path; missing; unreadable; complete; more; children = @(@{ name;
     # path; missing; unreadable; link; hasChildren; synced; recordedKind }) }. LocalHolding, the state folder and the
     # app's own folder are never listed (-Skip); a set-up folder is never skipped.
@@ -1090,6 +1090,7 @@ function Invoke-GuiActionFoldersTree {
     $key = ConvertTo-PrefixKey $path
     $owner = $null
     $link = $false
+    $linkPath = $null
     $level = $null
     try {
         $entries = @(Get-TreeEntries -Config $Ctx.Config)
@@ -1097,26 +1098,42 @@ function Invoke-GuiActionFoldersTree {
             if (-not $key.StartsWith($t.Key, [StringComparison]::Ordinal)) { continue }
             if ($null -eq $owner -or $t.Key.Length -gt $owner.Key.Length) { $owner = $t }
         }
-        if ($null -ne $owner -and [IO.Directory]::Exists($path)) {
-            try { $link = (((New-Object IO.DirectoryInfo $path).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { $link = $false }
+        if ($null -ne $owner) {
+            # Every directory from the set-up folder's own down to the path: a link anywhere on the way refuses it (the
+            # listing would follow it). A directory that is not there ends the walk; an unreadable attribute is no link.
+            $cur = $owner.Local
+            $rel = ''
+            if ($path.Length -gt $cur.Length) { $rel = $path.Substring($cur.Length) }
+            $walk = @('') + @($rel.Split('\') | Where-Object { $_.Length -gt 0 })
+            foreach ($seg in $walk) {
+                if ($seg.Length -gt 0) { $cur = [IO.Path]::Combine($cur, $seg) }
+                if (-not [IO.Directory]::Exists($cur)) { break }
+                $isLink = $false
+                try { $isLink = (((New-Object IO.DirectoryInfo $cur).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) } catch { $isLink = $false }
+                if ($isLink) { $link = $true; $linkPath = $cur; break }
+            }
         }
         if ($null -ne $owner -and -not $link) {
             # Only these three, and never one that is or holds a set-up folder: that one can only be started from its row.
             $skip = New-Object System.Collections.Generic.List[string]
             foreach ($p in @($Ctx.Config['LocalHolding'], $Ctx.Config['StateDir'], $Ctx.RepoRoot)) {
                 if ([string]::IsNullOrWhiteSpace([string]$p)) { continue }
-                $pk = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$p))
+                # one that does not convert is left out of -Skip alone; the expand still works
+                $pk = $null
+                try { $pk = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$p)) } catch { continue }
                 $holdsEntry = $false
                 foreach ($t in $entries) { if ($t.Key.StartsWith($pk, [StringComparison]::Ordinal)) { $holdsEntry = $true; break } }
                 if (-not $holdsEntry) { $skip.Add([string]$p) }
             }
-            $index = Get-IdIndex -Config $Ctx.Config
+            # no index (one that cannot be read, a state folder that does not convert) only means nothing shows as synced
+            $index = $null
+            try { $index = Get-IdIndex -Config $Ctx.Config } catch { $index = $null }
             $level = Get-FolderTreeLevel -Config $Ctx.Config -Path $path -Index $index -Skip $skip.ToArray()
         }
     }
     catch { throw (New-GuiException 'internal' "That folder couldn't be read.") }
     if ($null -eq $owner) { throw (New-GuiException 'refused' ("{0} is not inside a folder you sync." -f $path)) }
-    if ($link) { throw (New-GuiException 'refused' ("{0} is a link. PikPak Sync does not follow links." -f $path)) }
+    if ($link) { throw (New-GuiException 'refused' ("{0} is a link. PikPak Sync does not follow links." -f $linkPath)) }
     $kids = New-Object System.Collections.Generic.List[object]
     foreach ($c in @($level.Children)) {
         $kids.Add(@{
