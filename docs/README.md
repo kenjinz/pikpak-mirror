@@ -409,7 +409,10 @@ files, and nothing is asked of PikPak to open a level: the list comes from this 
   deleted. The subfolder is added to your folders, stopped, as a folder of the same kind as the one around it, so the
   sync leaves it alone on both sides. Folders you had set up inside it stop too. It now has its own row with
   **Start sync**; the first sync after that is a merge of both sides, as for any stopped folder. It stays on the list
-  after **Start sync**, and **Remove from list** is not offered for it (it lies inside another folder).
+  after **Start sync**, and **Remove from list** is not offered for it (it lies inside another folder). **Stop sync**
+  is not offered on a subfolder inside a stopped or a paused folder: hover it to read why ("It is stopped with ..." or
+  "Resume ... first."), then start or resume that folder first. If the path of the subfolder is so long that its
+  sync list name would pass 255 characters, it is still stopped, and a warning says so.
 - **Attention.** When a folder is closed and a set-up folder inside it needs attention, the row says so ("1 folder inside
   needs attention."), so a problem is not hidden by a closed folder.
 - **Long lists.** A level shows at most 200 folders that are not set up, sorted by name; the line "N more folders are not

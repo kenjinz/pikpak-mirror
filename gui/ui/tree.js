@@ -151,6 +151,15 @@ export function subLines(child, view) {
   return { issue, notSynced };
 }
 
+/**
+ * How many set-up folders under path folders.stopInside actually changes: those without their OWN Stopped (status
+ * rows carry OwnStopped; Stopped alone also counts a folder stopped only because of one around it). A row without
+ * OwnStopped falls back to Stopped.
+ */
+export function stopInsideCount(path, rows) {
+  return list(rows).filter(r => r && isUnder(r.Local, path) && !(typeof r.OwnStopped === 'boolean' ? r.OwnStopped : r.Stopped)).length;
+}
+
 /** The Stop sync box for a subfolder that is not set up: title, paragraphs, and the done line. n: set-up folders inside it that stop too. */
 export function stopInsideText(child, view, n) {
   const body = [

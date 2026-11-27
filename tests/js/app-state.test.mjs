@@ -33,3 +33,14 @@ test('every name app.js and folders.js import from tree.js and folders.js is exp
     assert.deepEqual(importsFrom(source, file).filter(n => !have.has(n)), [], file);
   }
 });
+
+test('a refresh after a change waits for a poll in flight, polls again, then lists the open levels', () => {
+  const m = src.match(/async function refreshAfterChange\(\) \{([\s\S]*?)\n\}/);
+  assert.ok(m, 'refreshAfterChange was not found');
+  const body = m[1];
+  const at = re => body.search(re);
+  assert.ok(at(/await home\.inflight/) >= 0, 'does not wait for the poll in flight');
+  assert.ok(at(/await home\.inflight/) < at(/await pollStatus\(\)/), 'polls before the one in flight ends');
+  assert.ok(at(/await pollStatus\(\)/) < at(/reloadOpenLevels\(\)/), 'lists the levels before the fresh status');
+  assert.match(src, /refresh: refreshAfterChange,/);
+});

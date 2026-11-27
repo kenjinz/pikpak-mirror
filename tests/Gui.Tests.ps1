@@ -599,6 +599,17 @@ Describe 'Get-GuiStatus: stopped folders' {
         $i.Stopped | Should -BeTrue; $i.Pill | Should -Be 'Stopped'; $i.StoppedBy | Should -Be ([string](& $row $r 'Alpha').Local)
         (& $row $r 'Alpha').StoppedInside | Should -Be 0
     }
+    It 'OwnStopped is the entry''s own flag: true for a stopped entry, false for one stopped only by a parent' {
+        $script:cfg.Pairs[0].Stopped = $true
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        (& $row $r 'Alpha').OwnStopped | Should -BeTrue
+        (& $row $r 'Inner').OwnStopped | Should -BeFalse
+        (& $row $r 'Inner').Stopped | Should -BeTrue
+        (& $row $r 'Beta').OwnStopped | Should -BeFalse
+        $script:cfg.Pairs[2].Stopped = $true
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        (& $row $r 'Inner').OwnStopped | Should -BeTrue
+    }
     It 'StoppedBy is the top-most stopped ancestor when several enclose the row' {
         $deep = Join-Path $script:inner 'Deep'
         New-Item -ItemType Directory -Path $deep -Force | Out-Null

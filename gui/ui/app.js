@@ -496,6 +496,16 @@ function reloadOpenLevels() {
   for (const path of openPaths(home.tree)) listLevel(path);
 }
 
+/**
+ * After a change made from Home: a fresh status, then the open levels listed against it. A poll already in flight may
+ * have read the status before the change, so wait for it and poll again.
+ */
+async function refreshAfterChange() {
+  if (home.inflight) await home.inflight;
+  await pollStatus();
+  reloadOpenLevels();
+}
+
 /** The menu under a row. items: [text, fn, class, off, why]; an item that is off says why in its title. */
 function showMenu(row, button, items) {
   const menu = h('div', { class: 'menu', role: 'menu' }, items.map(([text, fn, cls, off, why]) =>
@@ -1083,7 +1093,7 @@ function wire() {
     isBusy: () => home.configBusy,
     setBusy: on => { home.configBusy = !!on; },
     // The status first, so a folder just stopped draws as its own row when its level is listed again.
-    refresh: () => pollStatus().then(() => reloadOpenLevels()),
+    refresh: refreshAfterChange,
     refreshSoon: () => pollSoon()
   });
   wireSetup();

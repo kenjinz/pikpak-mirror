@@ -5,7 +5,7 @@
 
 import { call, callFull, pickFolder } from './bridge.js';
 import { ELLIPSIS, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
-import { normPath, isUnder, stopInsideText } from './tree.js';
+import { normPath, stopInsideCount, stopInsideText } from './tree.js';
 
 const HOME_MSG = 'foldersMsg';
 // Where this file's progress lines go: Home's line, or Settings' while its Add encrypted folder runs this flow.
@@ -170,7 +170,7 @@ export function stopFolder(f) {
 export function stopInsideFolder(child, view) {
   return locked(async () => {
     say(MSG, '');
-    const n = hooks.rows().filter(x => isUnder(x.Local, child.path) && !x.Stopped).length;
+    const n = stopInsideCount(child.path, hooks.rows());
     const t = stopInsideText(child, view, n);
     const ok = await hooks.confirmBox({ title: t.title, body: t.body.map(p), ok: 'Stop sync', danger: true });
     if (!ok) return;

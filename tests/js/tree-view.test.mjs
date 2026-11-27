@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText,
+  childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText, stopInsideCount,
   newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths
 } from '../../gui/ui/tree.js';
 
@@ -131,3 +131,25 @@ test('canOpen: a folder with folders inside, or with a set-up folder under it ev
   assert.equal(canOpen('D:/Parent', false, []), false);
   assert.equal(canOpen('D:/Parent', false, null), false);
 });
+
+test('stopInsideCount counts the set-up folders under the path without their own Stopped', () => {
+  const P = 'D:\\Parent\\Docs';
+  const rows = [
+    row('D:\\Parent', { Name: 'Parent' }),
+    row(P + '\\A', { TopLevel: false }),
+    // stopped on its own, inside a folder that is stopped too: the backend leaves it as it is
+    row(P + '\\B', { TopLevel: false, Stopped: true, OwnStopped: true }),
+    row(P + '\\B\\C', { TopLevel: false, Stopped: true, OwnStopped: true }),
+    // stopped only because B is: no flag of its own, so the backend sets one
+    row(P + '\\B\\D', { TopLevel: false, Stopped: true, OwnStopped: false }),
+    // no OwnStopped field: falls back to Stopped
+    row(P + '\\E', { TopLevel: false, Stopped: true }),
+    row(P + 'X\\F', { TopLevel: false }),
+    row(P, { TopLevel: false })
+  ];
+  assert.equal(stopInsideCount(P, rows), 2);
+  assert.equal(stopInsideCount(P.toLowerCase() + '\\', rows), 2);
+  assert.equal(stopInsideCount('D:\\Other', rows), 0);
+  assert.equal(stopInsideCount(P, null), 0);
+});
+

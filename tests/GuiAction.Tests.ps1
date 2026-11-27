@@ -6338,6 +6338,8 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
     }
     It 'a failed ID-file write is logged by Id only and comes back as a warning' {
         $s = New-NestedSetup
+        # the long-path warning is pinned on its own; the temp folder of a machine may itself be long
+        Mock Get-GuiLongPaths { }
         Mock Write-DirectoryId { throw ('cannot write ' + $Path) }
         Mock Write-FolderMarker { throw ("Access to the path '{0}' is denied." -f (Join-Path $Folder.Local '.pikpak-encrypted.json')) }
         $r = Invoke-StopInside $s $s.Inner
@@ -6359,6 +6361,44 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
         $r.ok | Should -BeTrue
         $r.warning | Should -Be "Plain was stopped, but its ID file couldn't be written; it stays out of syncs."
         @($script:stopInsideLogs | Where-Object { $_ -like 'Writing the ID file*' }) | Should -Be @(('Writing the ID file of the stopped folder with Id {0} failed (RuntimeException)' -f [string](Get-TestEntry $s 'Plain').Id))
+    }
+    It 'an unexpected failure before the save answers one fixed message, changes nothing and logs no path' {
+        $s = New-NestedSetup
+        $before = [IO.File]::ReadAllText($s.Path)
+        $secret = Join-Path $s.Inner 'SecretFolderName'
+        Mock Add-GuiRecordEntries { throw ("Access to the path '{0}' is denied." -f $script:secretPath) }
+        $script:secretPath = $secret
+        foreach ($target in @($s.Inner, $s.Plain)) {
+            $script:stopInsideLogs = @()
+            $r = Invoke-StopInside $s $target
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'internal'
+            $r.error.message | Should -Be "That folder couldn't be stopped."
+            [IO.File]::ReadAllText($s.Path) | Should -Be $before
+            (@($script:stopInsideLogs) -join "`n") | Should -Not -Match 'SecretFolderName|denied'
+        }
+        # a coded refusal still comes through unchanged
+        $r = Invoke-StopInside $s $s.Docs
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'is set up already'
+    }
+    It 'a path whose sync list name is too long is still stopped, with a warning in the wording of the add box' {
+        $s = New-NestedSetup
+        $long = Join-Path $s.Docs ('Long' + ('L' * 120))
+        New-Item -ItemType Directory -Path $long -Force | Out-Null
+        $cfg = Get-MirrorConfig -Path $s.Path
+        $len = Get-FolderListingNameLength -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair (New-MirrorPair -Path $long -Config $cfg))
+        $len | Should -BeGreaterThan 255
+        $r = Invoke-StopInside $s $long
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        (Get-TestEntry $s ('Long' + ('L' * 120))).Stopped | Should -BeTrue
+        $r.warning | Should -Be ("The path {0} is too long to sync: its sync list name would be {1} characters, and Windows allows 255. Choose a folder with a shorter path, or shorten the names above it." -f (ConvertTo-MirrorPath $long), $len)
+        # nothing too long (mocked: the temp folder of this machine may itself be long): no warning
+        Mock Get-GuiLongPaths { }
+        $r = Invoke-StopInside $s $s.Plain
+        $r.ok | Should -BeTrue
+        $r.PSObject.Properties.Name -contains 'warning' | Should -BeFalse
     }
     It 'finds the folder whatever the spelling (case, trailing backslash, non-ASCII leaf)' {
         $s = New-NestedSetup

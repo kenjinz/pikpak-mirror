@@ -134,6 +134,10 @@ function Get-GuiStatus {
             for ($a = $tt.Parent; $null -ne $a; $a = $a.Parent) { if ($a.Entry['Stopped']) { $stoppedBy = (& $rawLocal $a) } }
             $stoppedInside = [int]$insideByKey[$rk]
         }
+        # OwnStopped: the entry's own Stopped flag (Stopped alone is effective: an ancestor's counts too).
+        $ownStopped = $false
+        if ($null -ne $tt) { $ownStopped = [bool]$tt.Entry['Stopped'] }
+        $r | Add-Member -NotePropertyName OwnStopped -NotePropertyValue $ownStopped
         $r | Add-Member -NotePropertyName StoppedBy -NotePropertyValue $stoppedBy
         $r | Add-Member -NotePropertyName TopLevel -NotePropertyValue $topLevel
         $r | Add-Member -NotePropertyName StoppedInside -NotePropertyValue $stoppedInside

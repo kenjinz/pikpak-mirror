@@ -1030,55 +1030,70 @@ function Invoke-GuiActionFoldersStopInside {
     }
     if ($null -ne $topStopped) { throw (New-GuiException 'refused' ('{0} is inside {1}, which is stopped already.' -f $p, $topStopped.Local)) }
     if ($null -ne $topPaused) { throw (New-GuiException 'refused' ('{0} is inside {1}, which is paused. Resume {1} first, then stop this folder.' -f $p, $topPaused.Local)) }
-    $kind = Get-TreeKindOf -Entries $entries -Key $key
-    $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind $kind -RepoRoot $Ctx.RepoRoot
-    if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
-
-    # Its ID file: one that is there but cannot be read refuses (its ID would be lost); an invalid one is no ID.
-    $found = $null
-    $idFile = $null
-    $hasFile = $false
-    try { $idFile = [IO.Path]::Combine($p, (Get-DirectoryIdFileName)); $hasFile = [IO.File]::Exists($idFile) } catch { $hasFile = $false }
-    if ($hasFile) {
-        $text = $null
-        $read = $true
-        try { $text = [IO.File]::ReadAllText($idFile, (New-Object Text.UTF8Encoding $false)) } catch { $read = $false }
-        if (-not $read) { throw (New-GuiException 'refused' ("The ID file of {0} couldn't be read. Try again." -f $p)) }
-        $found = ConvertFrom-DirectoryIdText -Text $text
-    }
-    if ($null -ne $found -and $found.Set -and $null -ne $found.Kind -and $found.Kind -ne $kind) {
-        $was = 'a synced folder'; if ($found.Kind -eq 'private') { $was = 'an encrypted folder' }
-        throw (New-GuiException 'refused' ('The ID file of {0} says it was set up as {1}. Use Add a folder on it to keep that kind.' -f $p, $was))
-    }
-    if ($null -ne $found) {
-        # From the tree entries (Get-SyncFolders would build encrypted names): the same test as Find-GuiFolderById.
-        $same = @($entries | Where-Object { -not [string]::IsNullOrEmpty([string]$_.Entry['Id']) -and [string]$_.Entry['Id'] -eq $found.Id }) | Select-Object -First 1
-        if ($null -ne $same) { throw (New-GuiException 'refused' ("{0} has the same ID as '{1}'. Use Add a folder on it to choose what to do." -f $p, [string]$same.Entry['Name'])) }
-    }
-    Assert-GuiNotSyncing $Ctx
-
-    $id = $null
-    if ($null -ne $found) { $id = [string]$found.Id } else { $id = New-FolderId }
-    $id = $id.ToLowerInvariant()
-    # Recorded in the spelling the PikPak tree uses (the set-up folders' own, then the disk's), whatever was asked.
-    $local = $p
+    # Everything up to and including the save runs under one catch: a coded refusal (or locked) goes through as it is,
+    # any other failure (its message can name a path inside an encrypted folder) becomes one fixed message, so nothing
+    # reaches Invoke-GuiRequest's internal-error log. The log gets the exception type only.
+    $kind = $null; $found = $null; $id = $null; $local = $p; $toStop = @(); $new = $null; $longWarn = $null
     try {
-        $segs = @(Get-TreeSpelledSegments -Entries $entries -Path $p)
-        if ($segs.Count -gt 1) { $local = $segs[0] + ':\' + (@($segs | Select-Object -Skip 1) -join '\') }
+        $kind = Get-TreeKindOf -Entries $entries -Key $key
+        $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind $kind -RepoRoot $Ctx.RepoRoot
+        if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
+
+        # Its ID file: one that is there but cannot be read refuses (its ID would be lost); an invalid one is no ID.
+        $idFile = $null
+        $hasFile = $false
+        try { $idFile = [IO.Path]::Combine($p, (Get-DirectoryIdFileName)); $hasFile = [IO.File]::Exists($idFile) } catch { $hasFile = $false }
+        if ($hasFile) {
+            $text = $null
+            $read = $true
+            try { $text = [IO.File]::ReadAllText($idFile, (New-Object Text.UTF8Encoding $false)) } catch { $read = $false }
+            if (-not $read) { throw (New-GuiException 'refused' ("The ID file of {0} couldn't be read. Try again." -f $p)) }
+            $found = ConvertFrom-DirectoryIdText -Text $text
+        }
+        if ($null -ne $found -and $found.Set -and $null -ne $found.Kind -and $found.Kind -ne $kind) {
+            $was = 'a synced folder'; if ($found.Kind -eq 'private') { $was = 'an encrypted folder' }
+            throw (New-GuiException 'refused' ('The ID file of {0} says it was set up as {1}. Use Add a folder on it to keep that kind.' -f $p, $was))
+        }
+        if ($null -ne $found) {
+            # From the tree entries (Get-SyncFolders would build encrypted names): the same test as Find-GuiFolderById.
+            $same = @($entries | Where-Object { -not [string]::IsNullOrEmpty([string]$_.Entry['Id']) -and [string]$_.Entry['Id'] -eq $found.Id }) | Select-Object -First 1
+            if ($null -ne $same) { throw (New-GuiException 'refused' ("{0} has the same ID as '{1}'. Use Add a folder on it to choose what to do." -f $p, [string]$same.Entry['Name'])) }
+        }
+        Assert-GuiNotSyncing $Ctx
+
+        if ($null -ne $found) { $id = [string]$found.Id } else { $id = New-FolderId }
+        $id = $id.ToLowerInvariant()
+        # Recorded in the spelling the PikPak tree uses (the set-up folders' own, then the disk's), whatever was asked.
+        try {
+            $segs = @(Get-TreeSpelledSegments -Entries $entries -Path $p)
+            if ($segs.Count -gt 1) { $local = $segs[0] + ':\' + (@($segs | Select-Object -Skip 1) -join '\') }
+        }
+        catch { $local = $p }
+        # A path whose sync list name would pass the limit is still stopped (never refused), with the add box's warning.
+        $longKind = 'pair'; if ($kind -eq 'private') { $longKind = 'private' }
+        $longLines = @(foreach ($lp in @(Get-GuiLongPaths -Config $Ctx.Config -Path $local -Kind $longKind)) {
+                'The path {0} is too long to sync: its sync list name would be {1} characters, and Windows allows 255. Choose a folder with a shorter path, or shorten the names above it.' -f [string]$lp.path, [int]$lp.length
+            })
+        if ($longLines.Count -gt 0) { $longWarn = ($longLines -join ' ') }
+        $under = @($entries | Where-Object { $_.Key.Length -gt $key.Length -and $_.Key.StartsWith($key, [StringComparison]::Ordinal) })
+        $toStop = @($under | Where-Object { -not [bool]$_.Entry['Stopped'] })
+        $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
+        $new = @(Add-GuiRecordEntries -Raw $raw -Records @(@{ Path = $local; Kind = $kind; Id = $id; Stopped = $true }))[0]
+        Set-GuiRawStopped -Raw $raw -Trees $toStop -Stopped $true
+        Save-GuiConfig -Ctx $Ctx -Config $raw
     }
-    catch { $local = $p }
-    $under = @($entries | Where-Object { $_.Key.Length -gt $key.Length -and $_.Key.StartsWith($key, [StringComparison]::Ordinal) })
-    $toStop = @($under | Where-Object { -not [bool]$_.Entry['Stopped'] })
-    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    $new = @(Add-GuiRecordEntries -Raw $raw -Records @(@{ Path = $local; Kind = $kind; Id = $id; Stopped = $true }))[0]
-    Set-GuiRawStopped -Raw $raw -Trees $toStop -Stopped $true
-    Save-GuiConfig -Ctx $Ctx -Config $raw
+    catch {
+        if ($null -ne (Get-GuiErrorCode $_.Exception)) { throw }
+        Write-GuiLog $Ctx.Config ('Stop sync on a subfolder failed before it was saved ({0}).' -f $_.Exception.GetType().Name)
+        throw (New-GuiException 'internal' "That folder couldn't be stopped.")
+    }
     $name = [string]$new['Name']
     $isPrivate = ($kind -eq 'private')
     if (Test-GuiPreview $Ctx) {
         $as = 'a synced folder'; if ($isPrivate) { $as = 'an encrypted folder' }
         $inside = ''
         if ($toStop.Count -gt 0) { $inside = ' with the {0} set-up folder(s) inside it' -f $toStop.Count }
+        if ($null -ne $longWarn) { $Ctx.Warning = $longWarn }
         return @{ saved = $false; preview = [string[]]@(('Would add {0} to your folders as {1}, stopped{2}. Nothing is deleted on this PC or in PikPak.' -f $local, $as, $inside)) }
     }
     $names = [string[]]@(@($name) + @($toStop | ForEach-Object { [string]$_.Entry['Name'] }))
@@ -1091,6 +1106,7 @@ function Invoke-GuiActionFoldersStopInside {
     if ($inEnc) { Write-GuiLog $Ctx.Config ('Stopped a folder inside an encrypted folder: added to the list stopped (Id {0}).' -f $id) }
     else { Write-GuiLog $Ctx.Config ('Stopped {0}: added to the list as a stopped synced folder.' -f $local) }
     $warnings = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $longWarn) { $warnings.Add($longWarn) }
     # The config is saved: from here nothing fails the action (never locked), a failure only warns.
     if ($isPrivate) {
         try { Save-GuiPrivateConfirmation $Ctx }

@@ -99,3 +99,30 @@ in the build environment, so the CSS and layout were never seen.
 - The 4b accepted limits that name 4d (the `' (2)'` place for "Give a new ID" on the tree, `Clear-FolderSyncState` and
   encrypted sessions).
 - Owner decisions after the look check (V29): the indent, tag size and footer alignment were never seen.
+
+## Final review of 4c
+
+Verdict: approved after one fix wave (five items, all fixed; no change to a decision D1-D10).
+
+- Item 1, `folders.stopInside`: everything from the kind lookup through the save runs under one catch. A coded error
+  (refused, locked, not-found) goes through unchanged; any other failure answers `internal` "That folder couldn't be
+  stopped." and the log gets the exception type only, so a path inside an encrypted folder never reaches
+  `Invoke-GuiRequest`'s internal-error log. Pester: a throwing `Add-GuiRecordEntries` with a secret path.
+- Item 2, the Stop box count: `stopInsideCount` in `tree.js` (Node-tested) counts the set-up folders under the path that
+  do not have their own Stopped, the entries the backend really changes. Status rows gained `OwnStopped` (the entry's own
+  flag; `Stopped` alone is effective and also true for a folder stopped only by one around it). A row without
+  `OwnStopped` falls back to `Stopped`.
+- Item 3, long paths: before the save, the new entry goes through the same `Get-GuiLongPaths` check as
+  `folders.identify`. A hit never refuses: the folder is stopped and the answer carries a warning in the add box's
+  wording (also in a preview).
+- Item 4, `app.js`: `refreshAfterChange` waits for a poll in flight, polls again, then re-lists the open levels, so the
+  levels are never listed against a status that predates the change. This retires the deferred 4c Task 5 minor "a refresh
+  during a running poll lists levels against the previous status".
+- Item 5, README "Home: the folder tree": Stop sync on a subfolder is not offered inside a stopped or a paused folder
+  (the tooltip says why), and the long-path warning.
+- Ruling R5: the count is the entries without their own Stopped (not effective Stopped). Cost if wrong: the box number
+  is off by the folders stopped only by an ancestor (rare: Stop and Add record the flag on every entry).
+- Ruling R6: a long path is a warning, never a refusal (as in the add box, D9 of 4b). Cost if wrong: none; the folder
+  is then listed as failing every sync, as for any long path.
+- Environment note: the tests that check an exact warning mock `Get-GuiLongPaths`, because the temp folder of a machine
+  with a long user name can itself pass the limit.
