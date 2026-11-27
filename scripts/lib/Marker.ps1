@@ -232,6 +232,146 @@ function Find-SetUpFolders {
     @{ Items = $items.ToArray(); Complete = $complete }
 }
 
+$script:TreeLevelLimit = 200
+$script:TreeLevelSeconds = 10
+
+function Get-FolderTreeLevel {
+    # One level of a PC folder for the Home tree view: the directories directly under -Path, never files.
+    # @{ Path (canonical); Missing; Unreadable; Complete; More; Children = @(@{ Name; Path; Missing; Unreadable; Link;
+    # HasChildren; Synced; RecordedKind }) }, children in name order (OrdinalIgnoreCase). A child that is a configured
+    # entry or on the way to one (its key equals or is a prefix of an entry's key) is "forced": always listed, never
+    # counted by -Limit, and added as Missing when its directory is gone or was not listed (path missing or unreadable,
+    # or the listing gave up). The other children are capped: the first -Limit by name, More counts the rest. A
+    # reparse point is a Link (never entered, HasChildren false). A child in -Skip (path compare) is left out.
+    # HasChildren: at least one subdirectory (Unreadable and false when that cannot be read). Synced: the child's ID
+    # file ID is in -Index (as Get-IdIndex gives it) at this path. RecordedKind: the ID file's kind when it says
+    # set:true and the child is not itself a configured entry. The Stopwatch is checked every 256 listed items and
+    # before each per-child read; past -MaxSeconds the listing stops and the remaining reads are skipped (HasChildren
+    # true, Synced false), both with Complete $false. Never throws on an IO error and never logs.
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Path,
+        [hashtable]$Index,
+        [string[]]$Skip = @(),
+        [int]$Limit = $script:TreeLevelLimit,
+        [int]$MaxSeconds = $script:TreeLevelSeconds
+    )
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $limitMs = [long]$MaxSeconds * 1000
+    $flag = [IO.FileAttributes]::ReparsePoint
+    $pathC = ConvertTo-MirrorPath $Path
+    $pathKey = ConvertTo-PrefixKey $pathC
+
+    $skipKeys = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal)
+    foreach ($s in @($Skip)) {
+        if ([string]::IsNullOrWhiteSpace($s)) { continue }
+        try { $null = $skipKeys.Add((ConvertTo-PrefixKey (ConvertTo-MirrorPath $s))) } catch { }
+    }
+
+    # Configured entries: exact keys, and the first segment below -Path of every entry strictly under it.
+    $entryKeys = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal)
+    $forcedSegs = @{}
+    foreach ($t in @(Get-TreeEntries -Config $Config)) {
+        $null = $entryKeys.Add($t.Key)
+        if ($t.Key.Length -le $pathKey.Length -or -not $t.Key.StartsWith($pathKey, [StringComparison]::Ordinal)) { continue }
+        $seg = $t.Local.Substring($pathKey.Length).Split('\')[0]
+        if ($seg.Length -eq 0) { continue }
+        $lk = $seg.ToLowerInvariant()
+        if (-not $forcedSegs.ContainsKey($lk)) { $forcedSegs[$lk] = $seg }
+    }
+
+    $complete = $true
+    $unreadable = $false
+    $missing = -not [IO.Directory]::Exists($pathC)
+    $forced = New-Object System.Collections.Generic.List[hashtable]
+    $plain = New-Object System.Collections.Generic.List[hashtable]
+    $forcedListed = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal)
+    if (-not $missing) {
+        try {
+            $en = (New-Object IO.DirectoryInfo $pathC).EnumerateDirectories().GetEnumerator()
+            try {
+                $n = 0
+                while ($true) {
+                    if (($n -band 255) -eq 0 -and $sw.ElapsedMilliseconds -ge $limitMs) { $complete = $false; break }
+                    if (-not $en.MoveNext()) { break }
+                    $n++
+                    $d = $en.Current
+                    $name = $d.Name
+                    $lk = $name.ToLowerInvariant()
+                    if ($skipKeys.Contains($pathKey + $lk + '\')) { continue }
+                    $link = $false
+                    try { $link = (($d.Attributes -band $flag) -ne 0) } catch { }
+                    $c = @{ Name = $name; Key = ($pathKey + $lk + '\'); Missing = $false; Link = $link }
+                    if ($forcedSegs.ContainsKey($lk)) { $forced.Add($c); $null = $forcedListed.Add($lk) } else { $plain.Add($c) }
+                }
+            }
+            finally { $en.Dispose() }
+        }
+        catch {
+            $unreadable = $true
+            $complete = $false
+            $forced.Clear()
+            $forcedListed.Clear()
+            $plain.Clear()
+        }
+    }
+
+    foreach ($lk in @($forcedSegs.Keys)) {
+        if ($forcedListed.Contains($lk)) { continue }
+        if ($skipKeys.Contains($pathKey + $lk + '\')) { continue }
+        # not listed (gone, unreadable path, or the listing gave up): a forced child all the same
+        $seg = $forcedSegs[$lk]
+        $cp = [IO.Path]::Combine($pathC, $seg)
+        $gone = -not [IO.Directory]::Exists($cp)
+        $link = $false
+        if (-not $gone) { try { $link = (((New-Object IO.DirectoryInfo $cp).Attributes -band $flag) -ne 0) } catch { } }
+        $forced.Add(@{ Name = $seg; Key = ($pathKey + $lk + '\'); Missing = $gone; Link = $link })
+    }
+
+    $cmp = [Comparison[hashtable]] { param($x, $y) [string]::Compare($x.Name, $y.Name, [StringComparison]::OrdinalIgnoreCase) }
+    $plain.Sort($cmp)
+    $keep = [Math]::Max(0, $Limit)
+    $more = 0
+    $all = New-Object System.Collections.Generic.List[hashtable]
+    $all.AddRange($forced)
+    for ($i = 0; $i -lt $plain.Count; $i++) {
+        if ($i -lt $keep) { $all.Add($plain[$i]) } else { $more++ }
+    }
+    $all.Sort($cmp)
+
+    $children = New-Object System.Collections.Generic.List[object]
+    foreach ($c in $all) {
+        $cp = [IO.Path]::Combine($pathC, $c.Name)
+        $row = @{ Name = $c.Name; Path = $cp; Missing = [bool]$c.Missing; Unreadable = $false; Link = [bool]$c.Link
+            HasChildren = $false; Synced = $false; RecordedKind = $null }
+        if (-not $row.Missing -and -not $row.Link) {
+            if ($sw.ElapsedMilliseconds -ge $limitMs) {
+                $complete = $false
+                $row.HasChildren = $true
+            }
+            else {
+                try {
+                    $e = (New-Object IO.DirectoryInfo $cp).EnumerateDirectories().GetEnumerator()
+                    try { $row.HasChildren = [bool]$e.MoveNext() } finally { $e.Dispose() }
+                }
+                catch { $row.Unreadable = $true; $row.HasChildren = $false }
+                $idf = Read-DirectoryId -Path $cp
+                if ($null -ne $idf) {
+                    if ($null -ne $Index -and $Index.ContainsKey($idf.Id)) {
+                        $ik = $null
+                        try { $ik = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$Index[$idf.Id]['Path'])) } catch { }
+                        $row.Synced = ($null -ne $ik -and $ik -ceq $c.Key)
+                    }
+                    if ($idf.Set -and $null -ne $idf.Kind -and -not $entryKeys.Contains($c.Key)) { $row.RecordedKind = [string]$idf.Kind }
+                }
+            }
+        }
+        $children.Add($row)
+    }
+
+    @{ Path = $pathC; Missing = $missing; Unreadable = $unreadable; Complete = $complete; More = $more; Children = $children.ToArray() }
+}
+
 function Get-RemoteMarker {
     # @{ Found; Marker; Failed } from 'rclone cat <RemotePath>/<marker name>': exit 0 found, 3 or 4 not found, else failed.
     param(

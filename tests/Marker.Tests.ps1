@@ -349,6 +349,205 @@ Describe 'Marker: Find-SetUpFolders' {
     }
 }
 
+Describe 'Marker: Get-FolderTreeLevel' {
+    BeforeAll {
+        function script:New-TreeCfg {
+            param([string[]]$Pairs = @(), [hashtable[]]$PairEntries = @(), [string[]]$Private = @())
+            $pl = New-Object System.Collections.Generic.List[hashtable]
+            foreach ($p in $Pairs) { $pl.Add(@{ Name = ('P' + $pl.Count); Local = $p }) }
+            foreach ($e in $PairEntries) { $pl.Add($e) }
+            $vl = New-Object System.Collections.Generic.List[hashtable]
+            foreach ($p in $Private) { $vl.Add(@{ Name = ('V' + $vl.Count); Path = $p }) }
+            @{ Pairs = $pl.ToArray(); PrivatePaths = $vl.ToArray() }
+        }
+        function script:New-Dirs {
+            param([string]$Base, [string[]]$Names)
+            foreach ($n in $Names) { New-Item -ItemType Directory -Path (Join-Path $Base $n) -Force | Out-Null }
+        }
+        function script:Get-Names { param($R) @($R.Children | ForEach-Object { $_.Name }) }
+        function script:Find-Child { param($R, [string]$Name) @($R.Children | Where-Object { $_.Name -eq $Name })[0] }
+    }
+
+    It 'lists directories only, sorted, never the ID file, markers or other files' {
+        $parent = Join-Path $TestDrive 'tl1'
+        New-Dirs $parent @('b', 'A', 'c')
+        foreach ($f in @('.pikpak-id', '.pikpak-sync.json', '.pikpak-encrypted.json', 'x.txt')) {
+            [IO.File]::WriteAllText((Join-Path $parent $f), 'x')
+        }
+        $r = Get-FolderTreeLevel -Config (New-TreeCfg) -Path $parent
+        Get-Names $r | Should -Be @('A', 'b', 'c')
+        $r.Complete | Should -BeTrue
+        $r.More | Should -Be 0
+        $r.Missing | Should -BeFalse
+        $r.Unreadable | Should -BeFalse
+        $r.Path | Should -Be $parent
+    }
+
+    It 'caps plain children at -Limit and counts the rest in More; set-up folders and folders holding one are always listed' {
+        $parent = Join-Path $TestDrive 'tl2'
+        $names = @(0..9 | ForEach-Object { 'd{0:000}' -f $_ })
+        New-Dirs $parent $names
+        New-Dirs $parent @('d008\Deep')
+        $cfg = New-TreeCfg -PairEntries @(@{ Name = 'Stopped'; Local = (Join-Path $parent 'd009'); Stopped = $true }) `
+            -Private @((Join-Path $parent 'd008\Deep'))
+        $r = Get-FolderTreeLevel -Config $cfg -Path $parent -Limit 3
+        Get-Names $r | Should -Be @('d000', 'd001', 'd002', 'd008', 'd009')
+        $r.More | Should -Be 5
+    }
+
+    It 'a configured folder whose directory is gone is listed Missing, also through a missing folder on the way' {
+        $parent = Join-Path $TestDrive 'tl3'
+        New-Dirs $parent @('Here')
+        $cfg = New-TreeCfg -Pairs @((Join-Path $parent 'Gone')) -Private @((Join-Path $parent 'Away\Lock'))
+        $r = Get-FolderTreeLevel -Config $cfg -Path $parent
+        Get-Names $r | Should -Be @('Away', 'Gone', 'Here')
+        (Find-Child $r 'Away').Missing | Should -BeTrue
+        (Find-Child $r 'Gone').Missing | Should -BeTrue
+        (Find-Child $r 'Gone').HasChildren | Should -BeFalse
+        (Find-Child $r 'Here').Missing | Should -BeFalse
+    }
+
+    It 'a missing path is Missing and lists only the forced children, spelled as in the config' {
+        $parent = Join-Path $TestDrive 'tl3b'
+        $cfg = New-TreeCfg -Private @((Join-Path $parent 'Sub\Lock'))
+        $r = Get-FolderTreeLevel -Config $cfg -Path $parent
+        $r.Missing | Should -BeTrue
+        $r.Unreadable | Should -BeFalse
+        Get-Names $r | Should -Be @('Sub')
+        (Find-Child $r 'Sub').Missing | Should -BeTrue
+    }
+
+    It 'a junction is listed as a link and never entered' {
+        $parent = Join-Path $TestDrive 'tl4'
+        New-Dirs $parent @('Real\Inner')
+        New-Item -ItemType Junction -Path (Join-Path $parent 'Loop') -Target $parent | Out-Null
+        $r = Get-FolderTreeLevel -Config (New-TreeCfg) -Path $parent
+        Get-Names $r | Should -Be @('Loop', 'Real')
+        $loop = Find-Child $r 'Loop'
+        $loop.Link | Should -BeTrue
+        $loop.HasChildren | Should -BeFalse
+        $loop.Missing | Should -BeFalse
+        $loop.Unreadable | Should -BeFalse
+        (Find-Child $r 'Real').Link | Should -BeFalse
+        (Find-Child $r 'Real').HasChildren | Should -BeTrue
+    }
+
+    It 'an unreadable child is listed Unreadable' {
+        $parent = Join-Path $TestDrive 'tl5'
+        New-Dirs $parent @('ok\x', 'locked\y')
+        $locked = Join-Path $parent 'locked'
+        $acl = Get-Acl -LiteralPath $locked
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'ListDirectory', 'Deny')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $locked -AclObject $acl
+        try {
+            $r = Get-FolderTreeLevel -Config (New-TreeCfg) -Path $parent
+            Get-Names $r | Should -Be @('locked', 'ok')
+            (Find-Child $r 'locked').Unreadable | Should -BeTrue
+            (Find-Child $r 'locked').HasChildren | Should -BeFalse
+            (Find-Child $r 'ok').Unreadable | Should -BeFalse
+            (Find-Child $r 'ok').HasChildren | Should -BeTrue
+            $r.Unreadable | Should -BeFalse
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $locked
+            $null = $acl.RemoveAccessRule($rule)
+            Set-Acl -LiteralPath $locked -AclObject $acl
+        }
+    }
+
+    It 'an unreadable path gives Unreadable and the forced children only' {
+        $parent = Join-Path $TestDrive 'tl5b'
+        New-Dirs $parent @('Plain', 'Docs')
+        $cfg = New-TreeCfg -Pairs @((Join-Path $parent 'Docs'), (Join-Path $parent 'Ghost'))
+        $acl = Get-Acl -LiteralPath $parent
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($me, 'ListDirectory', 'Deny')
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $parent -AclObject $acl
+        try {
+            $r = Get-FolderTreeLevel -Config $cfg -Path $parent
+            $r.Unreadable | Should -BeTrue
+            $r.Complete | Should -BeFalse
+            $r.Missing | Should -BeFalse
+            Get-Names $r | Should -Be @('Docs', 'Ghost')
+            (Find-Child $r 'Docs').Missing | Should -BeFalse
+            (Find-Child $r 'Ghost').Missing | Should -BeTrue
+        }
+        finally {
+            $acl = Get-Acl -LiteralPath $parent
+            $null = $acl.RemoveAccessRule($rule)
+            Set-Acl -LiteralPath $parent -AclObject $acl
+        }
+    }
+
+    It 'Synced is true only when the index has the ID at this path; RecordedKind only for set:true of a folder not configured' {
+        $parent = Join-Path $TestDrive 'tl6'
+        New-Dirs $parent @('A', 'B', 'C', 'D')
+        $a = Join-Path $parent 'A'; $b = Join-Path $parent 'B'; $c = Join-Path $parent 'C'
+        $idA = New-FolderId; $idB = New-FolderId; $idC = New-FolderId
+        Write-DirectoryId -Path $a -Id $idA -Kind 'pair' -Set $false | Out-Null
+        Write-DirectoryId -Path $b -Id $idB -Kind 'private' -Set $true | Out-Null
+        Write-DirectoryId -Path $c -Id $idC -Kind 'pair' -Set $true | Out-Null
+        $index = New-OrdinalTable
+        $index[$idA] = @{ Path = $a.ToUpperInvariant(); Flags = '00'; Kind = 'pair' }
+        $index[$idB] = @{ Path = (Join-Path $parent 'elsewhere'); Flags = '00'; Kind = 'private' }
+        $cfg = New-TreeCfg -Pairs @($c)
+        $r = Get-FolderTreeLevel -Config $cfg -Path $parent -Index $index
+        $ra = Find-Child $r 'A'; $rb = Find-Child $r 'B'; $rc = Find-Child $r 'C'; $rd = Find-Child $r 'D'
+        $ra.Synced | Should -BeTrue
+        $ra.RecordedKind | Should -BeNullOrEmpty
+        $rb.Synced | Should -BeFalse
+        $rb.RecordedKind | Should -Be 'private'
+        $rc.Synced | Should -BeFalse
+        $rc.RecordedKind | Should -BeNullOrEmpty
+        $rd.Synced | Should -BeFalse
+        $rd.RecordedKind | Should -BeNullOrEmpty
+        (Get-FolderTreeLevel -Config $cfg -Path $parent).Children | ForEach-Object { $_.Synced | Should -BeFalse }
+    }
+
+    It 'HasChildren tells a folder with subfolders from one without' {
+        $parent = Join-Path $TestDrive 'tl7'
+        New-Dirs $parent @('Full\Sub', 'Empty')
+        [IO.File]::WriteAllText((Join-Path $parent 'Empty\f.txt'), 'x')
+        $r = Get-FolderTreeLevel -Config (New-TreeCfg) -Path $parent
+        (Find-Child $r 'Full').HasChildren | Should -BeTrue
+        (Find-Child $r 'Empty').HasChildren | Should -BeFalse
+    }
+
+    It 'leaves out the -Skip folders' {
+        $parent = Join-Path $TestDrive 'tl8'
+        New-Dirs $parent @('Keep', 'Hold', 'State')
+        $r = Get-FolderTreeLevel -Config (New-TreeCfg) -Path $parent -Skip @(((Join-Path $parent 'hold') + '\'), (Join-Path $parent 'State'))
+        Get-Names $r | Should -Be @('Keep')
+    }
+
+    It 'past MaxSeconds it reports Complete false and still lists the forced children' {
+        $parent = Join-Path $TestDrive 'tl9'
+        New-Dirs $parent @('a', 'b', 'Docs')
+        $cfg = New-TreeCfg -Pairs @((Join-Path $parent 'Docs'), (Join-Path $parent 'Gone'))
+        $r = Get-FolderTreeLevel -Config $cfg -Path $parent -MaxSeconds 0
+        $r.Complete | Should -BeFalse
+        Get-Names $r | Should -Be @('Docs', 'Gone')
+        (Find-Child $r 'Docs').Missing | Should -BeFalse
+        (Find-Child $r 'Docs').HasChildren | Should -BeTrue
+        (Find-Child $r 'Docs').Synced | Should -BeFalse
+        (Find-Child $r 'Gone').Missing | Should -BeTrue
+    }
+
+    It 'keeps non-ASCII names intact, and matches a configured entry spelled with another case and a trailing backslash' {
+        $parent = Join-Path $TestDrive 'tl10'
+        $name = 'Nh' + [char]0x1EA1 + 'c'
+        New-Dirs $parent @($name, 'z')
+        $cfg = New-TreeCfg -Pairs @(((Join-Path $parent $name).ToUpperInvariant() + '\'))
+        $r = Get-FolderTreeLevel -Config $cfg -Path ($parent.ToLowerInvariant() + '\') -Limit 0
+        Get-Names $r | Should -Be @($name)
+        (Find-Child $r $name).Missing | Should -BeFalse
+        $r.More | Should -Be 1
+    }
+}
+
 Describe 'Get-RemoteMarker' {
     It 'maps exit <Code> to Found=<Found> Failed=<Failed>' -TestCases @(
         @{ Code = 0; Found = $true; Failed = $false }
