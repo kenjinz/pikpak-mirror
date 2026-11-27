@@ -1090,9 +1090,16 @@ function Invoke-GuiActionFoldersStopInside {
     }
     if ($inEnc) { Write-GuiLog $Ctx.Config ('Stopped a folder inside an encrypted folder: added to the list stopped (Id {0}).' -f $id) }
     else { Write-GuiLog $Ctx.Config ('Stopped {0}: added to the list as a stopped synced folder.' -f $local) }
-    if ($isPrivate) { Save-GuiPrivateConfirmation $Ctx }
-
     $warnings = New-Object System.Collections.Generic.List[string]
+    # The config is saved: from here nothing fails the action (never locked), a failure only warns.
+    if ($isPrivate) {
+        try { Save-GuiPrivateConfirmation $Ctx }
+        catch {
+            Write-GuiLog $Ctx.Config ('Confirming the encrypted folders after stopping the folder with Id {0} failed ({1})' -f $id, $_.Exception.GetType().Name)
+            # Syncs then stop at private-unconfirmed (Run.ps1), whose message names Confirm-PrivatePaths.ps1 too.
+            $warnings.Add("{0} was stopped, but your encrypted folders couldn't be confirmed (a sync may have started at the same moment). Syncs wait until they are: run Confirm-PrivatePaths.ps1." -f $name)
+        }
+    }
     $fail = {
         param([string]$FailId, [string]$FailName, $Err)
         # Logged by the folder's config Id and the error's type only: the message may hold its PC path.

@@ -122,8 +122,9 @@ function Get-TreePlaceSegments {
 }
 
 function Get-TreeSpelledSegments {
-    # Internal: the path's segments (the drive letter first) in the spelling the PikPak tree uses. rclone crypt names
-    # are case-sensitive, so one folder must always be spelled the same, whichever entry's path names it:
+    # The path's segments (the drive letter first) in the spelling the PikPak tree uses (folders.stopInside records a
+    # new entry in it). rclone crypt names are case-sensitive, so one folder must always be spelled the same, whichever
+    # entry's path names it:
     #   - a segment that is part of an enclosing entry's configured path (the path itself counts when it is an entry)
     #     takes the spelling of the outermost such entry: a folder is spelled by the entry it is the folder of, and
     #     everything above the top-level entry by that entry;

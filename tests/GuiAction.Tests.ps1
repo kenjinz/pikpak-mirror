@@ -6088,8 +6088,55 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
         $cfg = Get-MirrorConfig -Path $s.Path
         $docs = @(Get-SyncRegions -Config $cfg | Where-Object { $_.Kind -eq 'pair' -and $_.Name -eq 'Docs' })[0]
         @($docs.Excludes | ForEach-Object { $_.PcRel }) | Should -Contain 'Plain'
+        # the PikPak side: the bisync filter (applied to both paths) excludes it; same kind, so no encrypted-name rule
+        $x = @($docs.Excludes | Where-Object { $_.PcRel -eq 'Plain' })[0]
+        $x.Encrypted | Should -BeFalse
+        $x.EncLeaf | Should -BeNullOrEmpty
+        @(New-RegionFilterRules -Region $docs -GlobalRulesPath 'unused' -ExcludesOnly) | Should -Contain '- /Plain/**'
         # the stopped folder is no region of its own
         @(Get-SyncRegions -Config $cfg | Where-Object { $_.Name -eq 'Plain' }).Count | Should -Be 0
+    }
+    It 'an encrypted parent region leaves the stopped subfolder out on both sides' {
+        $s = New-NestedSetup
+        (Invoke-StopInside $s $s.Inner).ok | Should -BeTrue
+        $cfg = Get-MirrorConfig -Path $s.Path
+        $lock = @(Get-SyncRegions -Config $cfg | Where-Object { $_.Kind -eq 'private' -and $_.Name -eq 'Lock' })[0]
+        $null -eq $lock | Should -BeFalse
+        $lock.CryptError | Should -BeNullOrEmpty
+        @($lock.Excludes | ForEach-Object { $_.PcRel }) | Should -Be @('Inner')
+        # the crypt remote filters on decrypted names, so the one rule covers the PikPak side too
+        @(New-RegionFilterRules -Region $lock -GlobalRulesPath 'unused' -ExcludesOnly) | Should -Be @('- /Inner/**')
+        @(Get-SyncRegions -Config $cfg | Where-Object { $_.Name -eq 'Inner' }).Count | Should -Be 0
+        # the plain region around Lock still excludes Lock (with its encrypted name) and nothing under it on its own
+        $docs = @(Get-SyncRegions -Config $cfg | Where-Object { $_.Kind -eq 'pair' -and $_.Name -eq 'Docs' })[0]
+        @($docs.Excludes | ForEach-Object { $_.PcRel }) | Should -Be @('Lock')
+    }
+    It 'a confirmation that fails after the save is a warning: the entry stays saved and the ID file is still written' {
+        $s = New-NestedSetup
+        Mock Save-GuiPrivateConfirmation { throw (New-GuiException 'locked' "Your encrypted folders were saved, but a sync started at the same moment, so they couldn't be confirmed yet. Try again when it has finished.") }
+        $r = Invoke-StopInside $s $s.Inner
+        $r.ok | Should -BeTrue
+        $r.data.saved | Should -BeTrue
+        $r.data.name | Should -Be 'Inner'
+        $r.warning | Should -Be "Inner was stopped, but your encrypted folders couldn't be confirmed (a sync may have started at the same moment). Syncs wait until they are: run Confirm-PrivatePaths.ps1."
+        $e = Get-TestEntry $s 'Inner' -Private
+        $e.Stopped | Should -BeTrue
+        Read-IdFileText $s.Inner | Should -BeExactly (Get-IdText ([string]$e.Id) 'private' $true)
+        (Read-FolderMarker -Path $s.Inner).Id | Should -Be ([string]$e.Id)
+        $log = @($script:stopInsideLogs) -join "`n"
+        $log | Should -Match ([regex]::Escape(('Confirming the encrypted folders after stopping the folder with Id {0} failed' -f [string]$e.Id)))
+        $log | Should -Not -Match 'Inner'
+        $log | Should -Not -Match ([regex]::Escape($s.Root))
+        # a plain exception too
+        Mock Save-GuiPrivateConfirmation { throw ('state write failed in ' + $s.StateDir) }
+        $r = Invoke-StopInside $s (Join-Path $s.Lock 'Nope2')
+        $r.error.code | Should -Be 'not-found'
+        New-Item -ItemType Directory -Path (Join-Path $s.Lock 'Two') -Force | Out-Null
+        $r = Invoke-StopInside $s (Join-Path $s.Lock 'Two')
+        $r.ok | Should -BeTrue
+        $r.warning | Should -Match "^Two was stopped, but your encrypted folders couldn't be confirmed"
+        (Read-DirectoryId -Path (Join-Path $s.Lock 'Two')).Set | Should -BeTrue
+        (@($script:stopInsideLogs) -join "`n") | Should -Not -Match 'state write failed'
     }
     It 'stops the configured folders under it too, and names them in stopped' {
         $s = New-NestedSetup
