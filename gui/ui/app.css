@@ -218,3 +218,12 @@ details.adv summary { cursor:pointer; font-weight:600; color:var(--muted); }
 .mig-folder .check { margin:.35rem 0 0; padding:.35rem .5rem; }
 .mig-warn { color:var(--warn); margin:.35rem 0 0; }
 .modal-body h4.section { color:var(--ink); margin:.8rem 0 .35rem; }
+
+/* Home: the folder tree */
+.hrow.tchild { padding-left:calc(.9rem + var(--depth) * 1.25rem); }
+.kind { font-size:11px; font-weight:400; margin-left:.4rem; padding:0 .45rem; border:1px solid var(--field-line); border-radius:999px; color:var(--muted); white-space:nowrap; }
+.kind.enc { color:var(--teal); border-color:var(--teal-soft); }
+.twisty { display:inline-flex; align-items:center; justify-content:center; width:1.15rem; height:1.15rem; padding:0; margin:0 .25rem 0 -.15rem; font-size:11px; line-height:1; color:var(--muted); vertical-align:1px; }
+.twisty:hover { color:var(--ink); text-decoration:none; }
+.hrow.tnote { display:flex; align-items:center; gap:.5rem; padding-top:.35rem; padding-bottom:.35rem; padding-left:calc(.9rem + var(--depth) * 1.25rem + 1.25rem); }
+.hrow.tnote .btn { padding:.1rem .4rem; font-size:12px; }

@@ -5,7 +5,7 @@
 
 import { call, callFull, pickFolder } from './bridge.js';
 import { ELLIPSIS, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
-import { normPath } from './tree.js';
+import { normPath, isUnder, stopInsideText } from './tree.js';
 
 const HOME_MSG = 'foldersMsg';
 // Where this file's progress lines go: Home's line, or Settings' while its Add encrypted folder runs this flow.
@@ -156,6 +156,28 @@ export function stopFolder(f) {
     try {
       const r = await callFull('folders.stop', { name: f.Name, private: !!f.Private });
       doneWithWarning(r, f.Name + ' is stopped. Nothing was deleted.');
+      await hooks.refresh();
+    } catch (e) {
+      say(MSG, messageOf(e, "That folder couldn't be stopped. Try again."), 'problem');
+    }
+  });
+}
+
+/**
+ * Stop sync on a subfolder that is not set up (Home tree view; child: a folders.tree entry, view: its childView):
+ * a box first, then folders.stopInside adds it as a stopped folder of the kind it inherits. Nothing is deleted.
+ */
+export function stopInsideFolder(child, view) {
+  return locked(async () => {
+    say(MSG, '');
+    const n = hooks.rows().filter(x => isUnder(x.Local, child.path) && !x.Stopped).length;
+    const t = stopInsideText(child, view, n);
+    const ok = await hooks.confirmBox({ title: t.title, body: t.body.map(p), ok: 'Stop sync', danger: true });
+    if (!ok) return;
+    say(MSG, 'Stopping ' + child.name + ELLIPSIS, 'busy');
+    try {
+      const r = await callFull('folders.stopInside', { path: child.path });
+      doneWithWarning(r, t.done);
       await hooks.refresh();
     } catch (e) {
       say(MSG, messageOf(e, "That folder couldn't be stopped. Try again."), 'problem');

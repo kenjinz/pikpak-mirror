@@ -1,6 +1,7 @@
 // The Home tree view's pure model: which status rows are top level, which set-up folder owns a path, and what a listed
-// child (a folders.tree entry) shows: its kind, its state, whether Stop sync is offered and why not. No imports and no
-// DOM, so Node can test it (tests/js/tree.test.mjs). Nothing here asks the PC or PikPak anything.
+// child (a folders.tree entry) shows: its kind, its state, whether Stop sync is offered and why not; the words app.js and
+// folders.js put on the rows and the Stop box; and which levels are open. No imports and no DOM, so Node can test it
+// (tests/js/tree.test.mjs, tests/js/tree-view.test.mjs). Nothing here asks the PC or PikPak anything.
 
 /** A path as a comparison key: lower case, backslashes, no trailing backslash. */
 export function normPath(p) {
@@ -106,4 +107,97 @@ export function levelLines(level) {
   if (more > 0) lines.push(more === 1 ? '1 more folder is not shown.' : more + ' more folders are not shown.');
   if (lv.complete === false) lines.push('Not every folder inside could be listed in time.');
   return lines;
+}
+
+// ===== what a row says ===============================================================================
+
+/** A row's kind tag: Encrypted / Plain, with " - inherited" (a middle dot) when the kind comes from the folder it lies in. */
+export function kindText(kind, inherited) {
+  return (kind === 'encrypted' ? 'Encrypted' : 'Plain') + (inherited ? ' ' + String.fromCharCode(0x00B7) + ' inherited' : '');
+}
+
+/** The line under a collapsed row with rows needing attention inside it, or null when there are none. */
+export function attentionText(n) {
+  const k = Number(n) || 0;
+  if (k <= 0) return null;
+  return k === 1 ? '1 folder inside needs attention.' : k + ' folders inside need attention.';
+}
+
+/** The pill of a row that is not set up: its state, from the set-up folder it lies in. */
+export function subPill(state) {
+  if (state === 'stopped') return { text: 'Stopped', cls: 'pill wait' };
+  if (state === 'paused') return { text: 'Paused', cls: 'pill wait' };
+  return { text: 'Syncing', cls: 'pill' };
+}
+
+/**
+ * The lines under a row that is not set up: issue (view.stopWhy, only when the child is missing, unreadable, a link
+ * or set up as the other kind; a stopped or paused state shows in the pill instead) and notSynced ("Not synced yet.":
+ * its ID is not in the ID index, it is syncing, and it is neither missing nor a link).
+ */
+export function subLines(child, view) {
+  const c = child || {};
+  const v = view || {};
+  const issue = c.missing || c.unreadable || c.link || v.mismatch ? (v.stopWhy || null) : null;
+  const notSynced = c.synced === false && v.state === 'syncing' && !c.missing && !c.link;
+  return { issue, notSynced };
+}
+
+/** The Stop sync box for a subfolder that is not set up: title, paragraphs, and the done line. n: set-up folders inside it that stop too. */
+export function stopInsideText(child, view, n) {
+  const body = [
+    'Nothing is deleted: the folder stays on this PC, and its copy stays in PikPak.',
+    'It is added to your folders as ' + (view.kind === 'encrypted' ? 'an encrypted' : 'a synced') + ' folder, stopped, so ' +
+      (view.owner ? view.owner.Name : 'the folder it is in') + ' leaves it alone. Use Start sync on its row to sync it again.'
+  ];
+  if (n > 0) body.push('The ' + n + (n === 1 ? ' set-up folder inside it stops too.' : ' set-up folders inside it stop too.'));
+  return { title: 'Stop syncing ' + child.name + '?', body, done: child.name + ' is stopped. Nothing was deleted.' };
+}
+
+// ===== which levels are open ========================================================================
+
+/** The tree's state: open (normPath keys) and levels (normPath -> { path, loading, error, data, req }). */
+export function newTree() {
+  return { open: new Set(), levels: new Map(), seq: 0 };
+}
+
+export function isOpen(tree, path) {
+  return tree.open.has(normPath(path));
+}
+
+/** Opens path (if it is not) and marks its level loading, keeping the last answer meanwhile. Returns the request's number. */
+export function requestLevel(tree, path) {
+  const k = normPath(path);
+  const old = tree.levels.get(k);
+  const req = ++tree.seq;
+  tree.open.add(k);
+  tree.levels.set(k, { path, loading: true, error: null, data: old ? old.data : null, req });
+  return req;
+}
+
+/**
+ * Settles request req of path with { data } or { error }. Returns false (and changes nothing) when the level was
+ * closed meanwhile or a newer request for it is under way.
+ */
+export function settleLevel(tree, path, req, result) {
+  const k = normPath(path);
+  const lv = tree.levels.get(k);
+  if (!tree.open.has(k) || !lv || lv.req !== req) return false;
+  const r = result || {};
+  const failed = r.error !== undefined && r.error !== null;
+  tree.levels.set(k, { path: lv.path, loading: false, error: failed ? String(r.error) : null, data: failed ? null : (r.data || null), req });
+  return true;
+}
+
+/** Closes path and every level open under it; their answers are dropped, so opening again lists again. */
+export function closeLevel(tree, path) {
+  const k = normPath(path);
+  for (const o of [...tree.open]) {
+    if (o === k || isUnder(o, k)) { tree.open.delete(o); tree.levels.delete(o); }
+  }
+}
+
+/** The open levels' paths, as they were asked for. */
+export function openPaths(tree) {
+  return [...tree.open].map(k => (tree.levels.get(k) || { path: k }).path);
 }
