@@ -13,7 +13,7 @@ deferred minors are in the last section.
   "Stop syncing". A stopped folder keeps its row, is left alone on both sides, and its first sync after Start is a merge.
 - Settings > Encryption > Show lists a stopped encrypted folder (download, delete, no Reconnect).
 - `restoreArg` is a pure function with a Node test.
-- Engine pieces: `Find-SetUpFolders` (Marker.ps1), `Get-AddTreePlan` and the listing-name length helpers (Tree.ps1),
+- Engine pieces: `Find-SetUpFolders` (Marker.ps1), `Get-AddTreePlan` (Tree.ps1) and the listing-name length helpers (Convert.ps1),
   `Invoke-GuiActionFoldersStop` / `Start` / `Forget` and the add refusals (GuiActions.ps1), Home row fields `Stopped`,
   `StoppedBy`, `TopLevel`, `StoppedInside`, `Paused`, `Private` (Gui.ps1, Status.ps1).
 
@@ -146,10 +146,10 @@ Deferred minors (4a):
   directory in `PC-Private` on an unmigrated account counts as encrypted) are in `docs/HANDOFF.md`.
 
 
-## Final review of 4b (2026-11-26) — not yet fixed
+## Final review of 4b (2026-11-26) — fixed (fix wave 2026-11-27)
 
 Range d63539b..954c229. No critical findings; every data-safety requirement holds and is pinned by tests. Stopped
-by the owner after the review; the fix wave below has NOT been run yet.
+by the owner after the review; the fix wave then fixed every item (outcomes below).
 
 - **Important — Locate on a stopped folder.** The same-ID box's "Switch to B" on a stopped copy calls
   `folders.locate`, which keeps the entry stopped while the box and done line say it syncs and merges; active
@@ -157,10 +157,16 @@ by the owner after the review; the fix wave below has NOT been run yet.
   `Invoke-GuiActionFoldersLocate` refuses a stopped folder ("'{0}' is stopped. Start sync first."), and
   `addByCase` (folders.js) says "...is set up already and stopped. Use Start sync on its row." instead of opening
   the same-ID box; one test that the config is unchanged.
+  **Fixed:** Locate refuses a stopped folder before any change; `addByCase` says "'{name}' is set up already and
+  stopped. Use Start sync on its row." for a stopped copy at another path; Pester test (config byte-identical).
 - Minor — `folders.adopt` on a stopped folder sets AcceptRemoteId and writes the ID file before Repair's stopped
   refusal (bridge only); check stopped at the top.
+  **Fixed:** `folders.adopt` refuses a stopped folder first, with a Pester test (config and marker unchanged).
 - Minor — a stopped copy with the same Id holds back the active one (duplicate-Id check counts stopped folders);
   needs a hand-edited config.
+  **Fixed:** the run's duplicate-Id check (`$all` in Run.ps1) leaves out stopped entries; two entries that can sync
+  and share an Id are still both refused (existing test); new test for the stopped case.
 - Minor — this note said the listing-name helpers are in Tree.ps1; they are in `scripts/lib/Convert.ps1`.
+  **Fixed:** the engine-pieces line above now says Convert.ps1.
 - Open checks answered: (a) above; (b) `pollStatus` does not clear the Home warning line (`foldersMsg` is outside
   `#homeFolders`), so a warning stays until the next message.

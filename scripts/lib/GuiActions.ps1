@@ -2000,6 +2000,8 @@ function Invoke-GuiActionFoldersLocate {
     # folder's PikPak copy is moved to its new path-derived place first. One config save.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $sel = Get-GuiFolderSelection $Ctx
+    # A stopped folder is not synced, so a new path would keep it stopped while the caller says it syncs: Start it first.
+    if ([bool]$sel.Folder.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $sel.Name)) }
     $p = Get-GuiPathArg $Ctx
     if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
     Assert-GuiLocatePath -Ctx $Ctx -Sel $sel -Path $p
@@ -2081,6 +2083,8 @@ function Invoke-GuiActionFoldersAdopt {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $sel = Get-GuiFolderSelection $Ctx
     $f = $sel.Folder
+    # Checked before the ID is written: a stopped folder is refused by the repair too, but only after the changes.
+    if ([bool]$f.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $sel.Name)) }
     if (-not (Test-Path -LiteralPath ([string]$f.Local) -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $f.Local)) }
     if ([string]::IsNullOrEmpty([string]$f.Id)) { throw (New-GuiException 'refused' ("'{0}' has no ID yet. Open the app again, then try again." -f $sel.Name)) }
     Assert-GuiNotSyncing $Ctx

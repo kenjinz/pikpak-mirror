@@ -2508,6 +2508,16 @@ Describe 'Invoke-MirrorRun' {
             Read-DirectoryId -Path $cfg.Pairs[1].Local | Should -BeNullOrEmpty
             foreach ($n in @('Alpha', 'Beta')) { @(Get-Issue $cfg $n)[0].Kind | Should -Be 'folder-duplicate-id' }
         }
+
+        It 'a stopped entry sharing a config Id does not hold back the active one; two active ones still do' {
+            $id1 = '11111111-1111-4111-8111-111111111111'
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $id1 }, @{ Name = 'Beta'; Priority = 2; Id = $id1 })
+            $cfg.Pairs[1].Stopped = $true
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @(Get-Issue $cfg 'Alpha').Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Be @($cfg.Pairs[0].Local)
+        }
     }
 }
 

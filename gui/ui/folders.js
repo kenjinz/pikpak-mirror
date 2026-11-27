@@ -539,6 +539,11 @@ async function addByCase(id, size) {
   if (fromSettings && (id.kind !== 'encrypted' || ((id.case === 'copy' || id.case === 'moved') && c && !c.private))) {
     return addNewEncrypted(id, size);
   }
+  // A stopped copy (at another path) is not offered Switch or Merge: Locate refuses a stopped folder.
+  if (id.case === 'copy' && c && c.stopped) {
+    say(MSG, "'" + c.name + "' is set up already and stopped. Use Start sync on its row.", 'problem');
+    return;
+  }
   if (id.case === 'moved') return addMoved(id, size);
   if (id.case === 'copy') return sameIdBox({ a: fromConfigured(c), b: { path: id.path }, fromIssue: false, encrypted: fromSettings || id.kind === 'encrypted', notes: addNotes(id) });
   if (id.case === 'reconnect') return addReconnect(id);

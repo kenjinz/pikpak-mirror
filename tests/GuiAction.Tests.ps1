@@ -2129,6 +2129,18 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             [string]$e.Id | Should -Be $s.G
             Should -Invoke Invoke-GuiRclone -Times 0
         }
+        It 'locate refuses a stopped folder before any change' {
+            $s = New-MovedSetup
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            Set-TestRaw $s { param($raw) @($raw.Pairs | Where-Object { $_.Name -eq 'Gone' })[0]['Stopped'] = $true }
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; movePikpak = $false }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly "'Gone' is stopped. Start sync first."
+            [IO.File]::ReadAllText($s.Path) | Should -Be $before
+            Should -Invoke Invoke-GuiRclone -Times 0
+        }
         It 'locate (none): refused without force; with force saved and the marker written with the ID' {
             $s = New-MovedSetup
             $before = [IO.File]::ReadAllText($s.Path)
@@ -2259,6 +2271,22 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.data.started | Should -BeTrue
             (Read-FolderMarker -Path $s.Docs).Id | Should -Be $id
             Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-Resync Docs$' }
+        }
+        It 'adopt refuses a stopped folder before any change' {
+            $s = New-TestSetup
+            $id = New-FolderId
+            $other = New-FolderId
+            Set-TestRaw $s { param($raw) @($raw.Pairs)[0]['Id'] = $id; @($raw.Pairs)[0]['Stopped'] = $true }
+            Write-TestMarker -Path $s.Docs -Id $other -Name 'Someone'
+            $before = [IO.File]::ReadAllText($s.Path)
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'folders.adopt' @{ name = 'Docs'; private = $false }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly "'Docs' is stopped. Start sync first."
+            [IO.File]::ReadAllText($s.Path) | Should -Be $before
+            (Read-FolderMarker -Path $s.Docs).Id | Should -Be $other
+            Should -Invoke Start-GuiDetached -Times 0
         }
         It 'adopt refuses a missing folder and changes nothing in preview' {
             $s = New-TestSetup

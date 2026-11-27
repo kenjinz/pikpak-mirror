@@ -230,7 +230,7 @@ function Test-FolderIdReadOnly {
     # sync, else @{ Kind; Message } of the issue it is skipped with (a duplicate config Id, a marker of another ID
     # or an invalid one, a marker missing after MarkerWritten). The run checks this before its reconcile pass, so
     # a folder that fails it gets no ID files and no PikPak move.
-    # -AllFolders: every configured folder, paused or not (a duplicate Id is checked against all of them).
+    # -AllFolders: every configured folder that is not stopped, paused or not (a duplicate Id is checked against all of them).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Folder, [Parameter(Mandatory)][hashtable]$PairState,
@@ -264,7 +264,7 @@ function Test-FolderIdBeforeSync {
     # The PC-side ID check of a folder with an Id, just before its sync. $null when it may sync: its marker was
     # then written or refreshed (Write-FolderMarker never changes an id) and MarkerWritten set in -PairState.
     # Else @{ Kind; Message } of the issue it is skipped with (Test-FolderIdReadOnly), and nothing was written.
-    # -AllFolders: every configured folder, paused or not (a duplicate Id is checked against all of them).
+    # -AllFolders: every configured folder that is not stopped, paused or not (a duplicate Id is checked against all of them).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Folder, [Parameter(Mandatory)][hashtable]$PairState,
@@ -446,8 +446,10 @@ function Invoke-MirrorRun {
         #    budget), each in Get-SyncRegions order (TopPriority, top-level name, depth). A long seed so never
         #    holds back a region that is already in sync. An encrypted region is a synced folder whose PikPak side
         #    is the crypt remote: same flags, sentinel, resync, safety stops and state, under its own StateKey.
-        # -AllFolders of the ID check: every configured entry (a duplicate Id is checked against all of them).
-        $all = @(Get-SyncFolders -Config $Config)
+        # -AllFolders of the ID check: every configured entry that can sync, paused ones too (a duplicate Id is checked
+        # against all of them). A stopped entry never syncs, so a stopped copy with the same Id holds nothing back;
+        # two entries that can sync and share an Id are still both refused.
+        $all = @(Get-SyncFolders -Config $Config | Where-Object { -not $_.Stopped })
         $regions = @(Get-SyncRegions -Config $Config)
         $marker = Set-RegionEncryptedMarker -Config $Config -Regions $regions -Cached ([string]$state.EncryptedMarkerName)
         if (-not [string]::IsNullOrEmpty([string]$marker)) { $state.EncryptedMarkerName = [string]$marker }
