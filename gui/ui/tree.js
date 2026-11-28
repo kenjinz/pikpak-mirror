@@ -171,6 +171,35 @@ export function stopInsideText(child, view, n) {
   return { title: 'Stop syncing ' + child.name + '?', body, done: child.name + ' is stopped. Nothing was deleted.' };
 }
 
+// ===== changing a folder's kind =====================================================================
+
+const RUNNING_WHY = 'A sync is running. Try again when it has finished.';
+
+/**
+ * The change-of-kind item on a not-set-up subfolder's menu: Make encrypted (plain, inherited) or Remove encryption
+ * (encrypted, inherited). Off when Stop sync is (view.stopWhy says why) or while a sync runs.
+ */
+export function subKindChange(view, running) {
+  const v = view || {};
+  const toEnc = v.kind !== 'encrypted';
+  return {
+    text: toEnc ? 'Make encrypted' : 'Remove encryption', to: toEnc ? 'encrypted' : 'plain',
+    off: !v.stopOk || !!running, why: !v.stopOk && v.stopWhy ? v.stopWhy : running ? RUNNING_WHY : null
+  };
+}
+
+/**
+ * What Add an encrypted folder does with the chosen path: 'change' (the Make encrypted box) for a synced folder itself
+ * or a folder inside a plain one that is neither stopped nor paused, so its plain copy is deleted after the new one is
+ * checked; 'add' for anything else.
+ */
+export function encryptRoute(path, rows) {
+  const owner = ownerRow(path, rows);
+  if (!owner || owner.Private) return 'add';
+  if (normPath(owner.Local) === normPath(path)) return 'change';
+  return owner.Stopped || owner.Paused ? 'add' : 'change';
+}
+
 // ===== which levels are open ========================================================================
 
 /** The tree's state: open (normPath keys) and levels (normPath -> { path, loading, error, data, req }). */

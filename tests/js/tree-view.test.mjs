@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText, stopInsideCount,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths
+  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute
 } from '../../gui/ui/tree.js';
 
 const row = (Local, over = {}) => ({
@@ -153,3 +153,36 @@ test('stopInsideCount counts the set-up folders under the path without their own
   assert.equal(stopInsideCount(P, null), 0);
 });
 
+
+test('subKindChange: Make encrypted on a plain subfolder, Remove encryption on an encrypted one, off with the reason', () => {
+  const RUN = 'A sync is running. Try again when it has finished.';
+  const p = 'D:\\Parent\\Docs';
+  const plain = [row('D:\\Parent')];
+  const enc = [row('D:\\Parent', { Private: true })];
+  assert.deepEqual(subKindChange(childView(kid(p), plain), false), { text: 'Make encrypted', to: 'encrypted', off: false, why: null });
+  assert.deepEqual(subKindChange(childView(kid(p), enc), false), { text: 'Remove encryption', to: 'plain', off: false, why: null });
+  // while a sync runs
+  assert.deepEqual(subKindChange(childView(kid(p), plain), true), { text: 'Make encrypted', to: 'encrypted', off: true, why: RUN });
+  // not offered as Stop sync is not: the same reason
+  const paused = [row('D:\\Parent', { Paused: true })];
+  assert.deepEqual(subKindChange(childView(kid(p), paused), false),
+    { text: 'Make encrypted', to: 'encrypted', off: true, why: 'Resume Parent first.' });
+  assert.deepEqual(subKindChange(childView(kid(p, { missing: true }), enc), true),
+    { text: 'Remove encryption', to: 'plain', off: true, why: 'Not found on this PC.' });
+});
+
+test('encryptRoute: a synced folder, or a folder inside a plain syncing one, is changed; anything else is added', () => {
+  const rows = [
+    row('D:\\Parent'), row('D:\\Parent\\Lock', { Private: true, TopLevel: false }),
+    row('D:\\Halt', { Stopped: true }), row('D:\\Rest', { Paused: true })
+  ];
+  assert.equal(encryptRoute('D:\\Parent', rows), 'change');
+  assert.equal(encryptRoute('d:/parent/', rows), 'change');
+  assert.equal(encryptRoute('D:\\Parent\\Docs\\Sub', rows), 'change');
+  assert.equal(encryptRoute('D:\\Parent\\Lock', rows), 'add');
+  assert.equal(encryptRoute('D:\\Parent\\Lock\\In', rows), 'add');
+  assert.equal(encryptRoute('D:\\Halt\\Sub', rows), 'add');
+  assert.equal(encryptRoute('D:\\Rest\\Sub', rows), 'add');
+  assert.equal(encryptRoute('D:\\Elsewhere', rows), 'add');
+  assert.equal(encryptRoute('D:\\Parent', []), 'add');
+});

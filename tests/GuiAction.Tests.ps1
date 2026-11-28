@@ -497,14 +497,6 @@ Describe 'Invoke-GuiRequest' {
             $r.error.message | Should -BeExactly ('{0} is inside the synced folder Docs, so it is already in PikPak readable. Use Settings, Add encrypted folder: it shows that copy and what to do with it.' -f $sub)
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'M1: folders.convertReview says when the size is not complete' {
-            $s = New-TestSetup
-            Mock Measure-GuiFolder { @{ bytes = [long]5MB; complete = $false } }
-            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.sizeComplete | Should -BeFalse
-            [double]$r.data.sizeGB | Should -BeGreaterThan 0
-        }
         It 'folders.add without the flag still adds a pair' {
             $s = New-TestSetup
             $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; encrypted = $false }) $s.Path
@@ -520,143 +512,6 @@ Describe 'Invoke-GuiRequest' {
             $r.data.encrypted | Should -BeTrue
             @($r.data.preview)[0] | Should -Match 'encrypted'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
-        }
-        It 'folders.convert starts the job with the right arguments' {
-            $s = New-TestSetup
-            Mock Start-GuiDetached { }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true }) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.started | Should -BeTrue
-            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
-                $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and $Arguments -match 'Convert-Folder\.ps1' -and
-                $Arguments -match ('-Path ' + [regex]::Escape($s.Docs) + ' -To encrypted -DeleteOldCopy$')
-            }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $false }) $s.Path
-            $r.data.started | Should -BeTrue
-            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-To encrypted$' -and $Arguments -notmatch 'DeleteOldCopy' }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            Should -Invoke Start-GuiDetached -Times 2 -Exactly -ParameterFilter { $Arguments -match '-To encrypted$' -and $Arguments -notmatch 'DeleteOldCopy' }
-            # nothing in the config changed: the job does that
-            @((Get-MirrorConfig -Path $s.Path).PrivatePaths).Count | Should -Be 0
-        }
-        It 'folders.convert quotes a path with spaces, and goes the other way (plain)' {
-            $s = New-TestSetup -Private
-            $spaced = Join-Path $s.Root 'My Photos'
-            New-Item -ItemType Directory -Path $spaced -Force | Out-Null
-            $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.PrivatePaths = @(@{ Path = $spaced; Name = 'My Photos' })
-            Save-MirrorConfig -Path $s.Path -Config $raw | Should -BeNullOrEmpty
-            Mock Start-GuiDetached { }
-            # (without deleting the old copy: an encrypted folder's crypt place is not deleted until Part 4)
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $spaced; to = 'plain'; deleteOldCopy = $false }) $s.Path
-            $r.ok | Should -BeTrue
-            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
-                $Arguments.EndsWith('-Path "' + $spaced + '" -To plain')
-            }
-        }
-        It 'folders.convert refuses what the plan refuses, and starts nothing' {
-            $s = New-TestSetup -Private
-            Mock Start-GuiDetached { }
-            # not an encrypted folder / already encrypted / unknown kind
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'plain' }) $s.Path
-            $r.ok | Should -BeFalse; $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match 'is not an encrypted folder'
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Photos; to = 'encrypted' }) $s.Path
-            $r.error.code | Should -Be 'refused'
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'sideways' }) $s.Path
-            $r.error.code | Should -Be 'bad-request'
-            # a folder that holds an encrypted folder: refused with the plan's message
-            $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.PrivatePaths = @(@{ Path = (Join-Path $s.Docs 'Sub'); Name = 'Sub' })
-            Save-MirrorConfig -Path $s.Path -Config $raw | Should -BeNullOrEmpty
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match 'contains the encrypted folder'
-            # an old copy that cannot be deleted safely, when deleting was asked for (an encrypted folder's crypt
-            # place, until Part 4)
-            $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.PrivatePaths = @(@{ Path = $s.Photos; Name = 'Photos' })
-            Save-MirrorConfig -Path $s.Path -Config $raw | Should -BeNullOrEmpty
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Photos; to = 'plain'; deleteOldCopy = $true }) $s.Path
-            $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match 'cannot be deleted safely'
-            Should -Invoke Start-GuiDetached -Times 0 -Exactly
-        }
-        It 'folders.convert refuses without a recovery key (to encrypted) and starts nothing' {
-            $s = New-TestSetup
-            Mock Start-GuiDetached { }
-            Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match 'recovery key'
-            Should -Invoke Start-GuiDetached -Times 0 -Exactly
-        }
-        It 'folders.convert refuses while a sync runs and while syncing is paused by a limit' {
-            $s = New-TestSetup
-            Mock Start-GuiDetached { }
-            Mock Test-SyncRunning { $true }
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.error.code | Should -Be 'locked'
-            Mock Test-SyncRunning { $false }
-            $st = New-MirrorState; $st.DayStopped = '2026-10-25'
-            Save-MirrorState -StateDir $s.StateDir -State $st
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.ok | Should -BeFalse
-            $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match "transfer limit is reached"
-            $r.error.message | Should -Match 'change the folder then\.$'
-            Should -Invoke Start-GuiDetached -Times 0 -Exactly
-        }
-        It 'folders.convert in preview starts nothing and lists what it would do' {
-            $s = New-TestSetup
-            Mock Start-GuiDetached { }
-            $before = [IO.File]::ReadAllText($s.Path)
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true } -Preview) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.started | Should -BeFalse
-            $text = @($r.data.preview) -join "`n"
-            $text | Should -Match 'sync it one last time'
-            $text | Should -Match 'encrypted'
-            $text | Should -Match ([regex]::Escape('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs)))
-            $text | Should -Not -Match ([regex]::Escape('pikpak:'))
-            $text | Should -Match 'would be deleted'
-            $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $false } -Preview) $s.Path
-            (@($r.data.preview) -join "`n") | Should -Match 'would stay'
-            Should -Invoke Start-GuiDetached -Times 0 -Exactly
-            [IO.File]::ReadAllText($s.Path) | Should -Be $before
-        }
-        It 'folders.convertReview returns the old copy path and the size' {
-            $s = New-TestSetup
-            [IO.File]::WriteAllBytes((Join-Path $s.Docs 'a.bin'), (New-Object byte[] 1048576))
-            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.name | Should -Be 'Docs'
-            $r.data.path | Should -Be $s.Docs
-            # the old copy's place follows the folder's path
-            $r.data.oldRemote | Should -Be ('pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs))
-            $r.data.oldCopyPlace | Should -Be ('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs))
-            $r.data.sizeComplete | Should -BeTrue
-            [double]$r.data.sizeGB | Should -BeGreaterThan 0.0009
-            [double]$r.data.sizeGB | Should -BeLessThan 0.0011
-            $r.data.canDeleteOldCopy | Should -BeTrue
-            $r.data.note | Should -BeNullOrEmpty
-            # also in preview, and for an encrypted folder it names the private copy
-            $s2 = New-TestSetup -Private
-            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Photos; to = 'plain' } -Preview) $s2.Path
-            $r.ok | Should -BeTrue
-            $r.data.oldRemote | Should -Be ("private,remote='pikpak:PC-Mirror/" + (Get-PlainPlace -Path $s2.Root) + "':Photos")
-            $r.data.oldCopyPlace | Should -BeExactly ('in PikPak under PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s2.Root) + ', with a scrambled name (only PikPak Sync can read it)')
-            $r.data.oldCopyPlace | Should -Not -Match 'private:'
-            $r.data.oldCopyPlace | Should -Not -Match 'PC-Private'
-            (Invoke-Req (New-Req 'folders.convertReview' @{ path = $s2.Docs; to = 'plain' }) $s2.Path).error.code | Should -Be 'refused'
-        }
-        It 'folders.convertReview reports an old copy that cannot be deleted safely, with the reason' {
-            # an encrypted folder's crypt place is not deleted until Part 4
-            $s = New-TestSetup -Private
-            $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $s.Photos; to = 'plain' }) $s.Path
-            $r.ok | Should -BeTrue
-            $r.data.canDeleteOldCopy | Should -BeFalse
-            $r.data.purgeRefusal | Should -Match 'refusing to'
         }
         It 'the encrypted add names a new folder with the conversion naming rule (and (2) for a taken name)' {
             $s = New-TestSetup
@@ -3552,17 +3407,6 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
         }
     }
 
-    Context 'M1: a paused folder is not converted' {
-        It 'convertReview and convert refuse with Resume first' {
-            $s = New-TestSetup
-            Set-TestRaw $s { param($raw) @($raw.Pairs)[0]['Paused'] = $true }
-            foreach ($a in 'folders.convertReview', 'folders.convert') {
-                $r = Invoke-Req (New-Req $a @{ path = $s.Docs; to = 'encrypted' }) $s.Path
-                $r.error.code | Should -Be 'refused'
-                $r.error.message | Should -Be 'Resume Docs first, then change it.'
-            }
-        }
-    }
     Context 'A stale AcceptRemoteId is cleared' {
         BeforeAll {
             function Get-TestFlag { param($S, [string]$Key) $e = (Get-MirrorState -StateDir $S.StateDir).Pairs[$Key]; if ($null -eq $e) { return $null }; $e['AcceptRemoteId'] }
@@ -6440,5 +6284,238 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
         $st = Get-MirrorState -StateDir $s.StateDir
         $st.Pairs['Plain'].ContainsKey('ResyncPending') | Should -BeFalse
         $st.Pairs['private:Inner'].ContainsKey('ResyncPending') | Should -BeFalse
+    }
+}
+
+Describe 'Invoke-GuiRequest: change of kind' {
+    BeforeAll {
+        function Set-TestRaw {
+            param($S, [scriptblock]$Change)
+            $raw = Get-RawMirrorConfig -Path $S.Path
+            & $Change $raw
+            [IO.File]::WriteAllText($S.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        }
+        function New-ConvertSetup {
+            # Docs (pair, tree layout) > Docs\Sub (pair) and Docs\Lock (encrypted), each with an Id; Docs\Plain is not
+            # set up. Docs holds 1 MB, Sub 2 MB and Lock 3 MB. -NoIds: Docs alone, without an Id.
+            param([switch]$NoIds)
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'; $lock = Join-Path $s.Docs 'Lock'; $plain = Join-Path $s.Docs 'Plain'
+            New-Item -ItemType Directory -Path $lock, $plain -Force | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $s.Docs 'a.bin'), (New-Object byte[] 1MB))
+            [IO.File]::WriteAllBytes((Join-Path $sub 'b.bin'), (New-Object byte[] 2MB))
+            [IO.File]::WriteAllBytes((Join-Path $lock 'c.bin'), (New-Object byte[] 3MB))
+            if (-not $NoIds) {
+                Set-TestRaw $s {
+                    param($raw)
+                    @($raw.Pairs)[0].Id = (New-FolderId)
+                    $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Id = (New-FolderId) }))
+                    $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) }))
+                }
+            }
+            $s | Add-Member -NotePropertyName Sub -NotePropertyValue $sub
+            $s | Add-Member -NotePropertyName Lock -NotePropertyValue $lock
+            $s | Add-Member -NotePropertyName Plain -NotePropertyValue $plain
+            $s
+        }
+        function Invoke-Review { param($S, [string]$Path, [string]$To = 'encrypted', [switch]$Preview) Invoke-Req (New-Req 'folders.convertReview' @{ path = $Path; to = $To } -Preview:$Preview) $S.Path }
+    }
+    BeforeEach {
+        Mock Invoke-GuiRclone { throw 'rclone must not run in unit tests' }
+        Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:', 'private:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+        Mock Invoke-RcloneOutput { throw 'rclone must not run in unit tests' }
+        Mock Invoke-Rclone { throw 'rclone must not run in unit tests' }
+        Mock ConvertTo-EncryptedNames {
+            $t = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+            foreach ($n in $Names) { $t[$n] = 'enc' + $n }
+            $t
+        }
+        Mock Test-RcloneInstalled { $true }
+        Mock Test-SyncRunning { $false }
+        Mock Start-GuiDetached { throw 'process start in unit test' }
+        Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready'; NextRun = $null } }
+        Mock Get-GuiAccountBytes { @{ TotalBytes = [long]6GB; UsedBytes = [long]1GB; Error = $null; Detail = $null } }
+    }
+
+    It 'review gives upload size without the set-up folders inside, free space, days and the moved folders' {
+        $s = New-ConvertSetup
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Review $s $s.Docs
+        $r.ok | Should -BeTrue
+        $d = $r.data
+        $d.name | Should -Be 'Docs'
+        $d.path | Should -Be $s.Docs
+        $d.setUp | Should -BeTrue
+        $d.sizeComplete | Should -BeTrue
+        # 1 MB of Docs' own; Sub (2 MB) and Lock (3 MB) are moved, not uploaded
+        [double]$d.sizeGB | Should -Be ([math]::Round(1MB / 1GB, 6))
+        [double]$d.freeGB | Should -Be 5
+        [double]$d.needGB | Should -Be ([math]::Round((1MB + 128MB) / 1GB, 6))
+        $d.spaceOk | Should -BeTrue
+        $d.days | Should -Be 1
+        @($d.moved).Count | Should -Be 2
+        $d.moved[0].name | Should -Be 'Lock'; $d.moved[0].path | Should -Be $s.Lock; $d.moved[0].encrypted | Should -BeTrue
+        $d.moved[1].name | Should -Be 'Sub'; $d.moved[1].path | Should -Be $s.Sub; $d.moved[1].encrypted | Should -BeFalse
+        $d.oldCopyPlace | Should -Be ('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs))
+        $d.note | Should -BeNullOrEmpty
+        $d.canDeleteOldCopy | Should -BeTrue
+        $d.purgeRefusal | Should -BeNullOrEmpty
+        Should -Invoke Get-GuiAccountBytes -Times 1 -Exactly -ParameterFilter { $Remote -eq 'pikpak' }
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        # days at the daily limit (DailyBudgetGB 1): 2.5 GB - 2 x 0.25 GB = 2 GB is 2 days; none when the limit is off
+        Mock Measure-GuiFolder { if ($Path -eq $s.Docs) { @{ bytes = [long]2.5GB; complete = $true } } else { @{ bytes = [long]0.25GB; complete = $true } } }
+        $d = (Invoke-Review $s $s.Docs).data
+        [double]$d.sizeGB | Should -Be 2
+        $d.days | Should -Be 2
+        Set-TestRaw $s { param($raw) $raw.DailyBudgetGB = 0 }
+        (Invoke-Review $s $s.Docs).data.days | Should -BeNullOrEmpty
+        # the moved folders share the folder's 20 s: a size cut short says so
+        Mock Measure-GuiFolder { @{ bytes = [long]5MB; complete = ($Path -ne $s.Sub) } }
+        (Invoke-Review $s $s.Docs).data.sizeComplete | Should -BeFalse
+        Should -Invoke Measure-GuiFolder -ParameterFilter { $Path -eq $s.Docs -and $MaxSeconds -eq 20 }
+        Should -Invoke Measure-GuiFolder -ParameterFilter { $Path -eq $s.Sub -and $MaxSeconds -ge 1 -and $MaxSeconds -le 20 }
+    }
+    It 'review of a subfolder that is not set up works and says setUp false' {
+        $s = New-ConvertSetup
+        [IO.File]::WriteAllBytes((Join-Path $s.Plain 'p.bin'), (New-Object byte[] 1MB))
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Review $s $s.Plain
+        $r.ok | Should -BeTrue
+        $r.data.setUp | Should -BeFalse
+        $r.data.name | Should -Be 'Plain'
+        $r.data.path | Should -Be $s.Plain
+        [double]$r.data.sizeGB | Should -Be ([math]::Round(1MB / 1GB, 6))
+        @($r.data.moved).Count | Should -Be 0
+        $r.data.canDeleteOldCopy | Should -BeTrue
+        $r.data.oldCopyPlace | Should -Be ('in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Plain))
+        # in preview too, and nothing is written (no ID file, no config change)
+        (Invoke-Review $s $s.Plain -Preview).data.setUp | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $s.Plain '.pikpak-id') | Should -BeFalse
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'review with too little space says spaceOk false; with about failing spaceOk null' {
+        $s = New-ConvertSetup
+        Mock Get-GuiAccountBytes { @{ TotalBytes = [long]6GB; UsedBytes = ([long]6GB - [long]100MB); Error = $null; Detail = $null } }
+        $d = (Invoke-Review $s $s.Docs).data
+        $d.spaceOk | Should -BeFalse
+        [double]$d.freeGB | Should -Be ([math]::Round(100MB / 1GB, 6))
+        [double]$d.needGB | Should -Be ([math]::Round((1MB + 128MB) / 1GB, 6))
+        # used above total: no free space, not a negative number
+        Mock Get-GuiAccountBytes { @{ TotalBytes = [long]6GB; UsedBytes = [long]7GB; Error = $null; Detail = $null } }
+        $d = (Invoke-Review $s $s.Docs).data
+        [double]$d.freeGB | Should -Be 0
+        $d.spaceOk | Should -BeFalse
+        Mock Get-GuiAccountBytes { @{ TotalBytes = $null; UsedBytes = $null; Error = 'network'; Detail = 'rclone about exit 1: x' } }
+        $r = Invoke-Review $s $s.Docs
+        $r.ok | Should -BeTrue
+        $r.data.spaceOk | Should -BeNullOrEmpty
+        $r.data.freeGB | Should -BeNullOrEmpty
+        [double]$r.data.needGB | Should -BeGreaterThan 0
+        Mock Get-GuiAccountBytes { throw 'boom' }
+        $r = Invoke-Review $s $s.Docs
+        $r.ok | Should -BeTrue
+        $r.data.spaceOk | Should -BeNullOrEmpty
+    }
+    It 'review refuses with the plan''s messages (stopped, paused, old layout)' {
+        $s = New-ConvertSetup
+        Set-TestRaw $s { param($raw) @($raw.Pairs)[0].Stopped = $true }
+        foreach ($a in 'folders.convertReview', 'folders.convert') {
+            $r = Invoke-Req (New-Req $a @{ path = $s.Docs; to = 'encrypted' }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly 'Start Docs first, then change it.'
+        }
+        Set-TestRaw $s { param($raw) @($raw.Pairs)[0].Remove('Stopped'); @($raw.Pairs)[0].Paused = $true }
+        foreach ($a in 'folders.convertReview', 'folders.convert') {
+            $r = Invoke-Req (New-Req $a @{ path = $s.Plain; to = 'encrypted' }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            $r.error.message | Should -BeExactly 'Resume Docs first, then change it.'
+        }
+        $old = New-TestSetup
+        $r = Invoke-Req (New-Req 'folders.convertReview' @{ path = $old.Docs; to = 'encrypted' }) $old.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -BeExactly "Changing a folder's kind needs the folder tree in PikPak. Open PikPak Sync to reorganise PikPak first."
+        (Invoke-Review $s $s.Docs 'sideways').error.code | Should -Be 'bad-request'
+        $r = Invoke-Review $s $s.Sub 'plain'
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'is already a synced folder'
+        Should -Invoke Start-GuiDetached -Times 0 -Exactly
+    }
+    It 'review says an old copy cannot be deleted for a set-up folder without an ID; convert refuses deleting it' {
+        $s = New-ConvertSetup -NoIds
+        $r = Invoke-Review $s $s.Docs
+        $r.ok | Should -BeTrue
+        $r.data.canDeleteOldCopy | Should -BeFalse
+        $r.data.purgeRefusal | Should -BeExactly 'the folder has no ID yet'
+        # a folder that is not set up takes a new ID: its old copy can be deleted
+        (Invoke-Review $s $s.Plain).data.canDeleteOldCopy | Should -BeTrue
+        Mock Start-GuiDetached { }
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'the folder has no ID yet'
+        Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        (Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $false }) $s.Path).data.started | Should -BeTrue
+    }
+    It 'convert preview words the new order and starts nothing' {
+        $s = New-ConvertSetup
+        Mock Start-GuiDetached { }
+        $before = [IO.File]::ReadAllText($s.Path)
+        $place = 'in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $s.Docs)
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeFalse
+        $lines = @($r.data.preview)
+        $lines[0] | Should -BeExactly ("Would change 'Docs' ({0}) to encrypted (locked with your recovery key). Would check PikPak's free space and sync it one last time first; if either fails, nothing changes." -f $s.Docs)
+        $lines[1] | Should -Match '^Would start in the background: conhost\.exe --headless powershell\.exe .*Convert-Folder\.ps1.* -To encrypted -DeleteOldCopy$'
+        $lines[2] | Should -BeExactly ("The old copy {0} would be deleted once the new copy is complete and checked (it goes to PikPak's trash)." -f $place)
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $false } -Preview) $s.Path
+        @($r.data.preview)[2] | Should -BeExactly ('The old copy {0} would stay.' -f $place)
+        (@($r.data.preview) -join "`n") | Should -Not -Match ([regex]::Escape('pikpak:'))
+        # a subfolder that is not set up
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Plain; to = 'encrypted' } -Preview) $s.Path
+        @($r.data.preview)[0] | Should -Match "^Would change 'Plain'"
+        Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        [IO.File]::ReadAllText($s.Path) | Should -Be $before
+    }
+    It 'convert starts the job with the right arguments, quotes a path with spaces, and goes the other way' {
+        $s = New-ConvertSetup
+        Mock Start-GuiDetached { }
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted'; deleteOldCopy = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeTrue
+        Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
+            $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and $Arguments -match 'Convert-Folder\.ps1' -and
+            $Arguments -match ('-Path ' + [regex]::Escape($s.Docs) + ' -To encrypted -DeleteOldCopy$')
+        }
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
+        Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-To encrypted$' -and $Arguments -notmatch 'DeleteOldCopy' }
+        # a subfolder that is not set up is changed by the same job
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Plain; to = 'encrypted'; deleteOldCopy = $true }) $s.Path
+        $r.data.started | Should -BeTrue
+        $spaced = Join-Path $s.Root 'My Photos'
+        New-Item -ItemType Directory -Path $spaced -Force | Out-Null
+        Set-TestRaw $s { param($raw) $raw.PrivatePaths = @(@($raw.PrivatePaths) + @(@{ Path = $spaced; Name = 'My Photos'; Id = (New-FolderId) })) }
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $spaced; to = 'plain'; deleteOldCopy = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments.EndsWith('-Path "' + $spaced + '" -To plain -DeleteOldCopy') }
+        # nothing in the config changed: the job does that
+        @((Get-MirrorConfig -Path $s.Path).PrivatePaths).Count | Should -Be 2
+    }
+    It 'convert refuses without a recovery key (to encrypted), while a sync runs and while syncing is paused by a limit' {
+        $s = New-ConvertSetup
+        Mock Start-GuiDetached { }
+        Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'recovery key'
+        Mock Invoke-GuiRclone { New-RcloneResult -Output @('pikpak:', 'private:') } -ParameterFilter { $RcloneArgs[0] -eq 'listremotes' }
+        Mock Test-SyncRunning { $true }
+        (Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path).error.code | Should -Be 'locked'
+        Mock Test-SyncRunning { $false }
+        $st = New-MirrorState; $st.DayStopped = '2026-10-25'
+        Save-MirrorState -StateDir $s.StateDir -State $st
+        $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Match 'change the folder then\.$'
+        Should -Invoke Start-GuiDetached -Times 0 -Exactly
     }
 }

@@ -8,8 +8,9 @@ import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseN
 import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
 import {
   normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths
+  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute
 } from './tree.js';
+import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
 import { pikpakTip, copyPikpakName } from './pikpak-name.js';
@@ -403,6 +404,7 @@ function folderRow(f, depth, openable) {
       h('div', { class: 'fpath', text: f.Local || '', title: f.Local || '' }),
       insideStopped ? h('div', { class: 'fissue warn', text: 'Inside ' + f.StoppedBy + ', which is stopped.' }) : null,
       !insideStopped && f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
+      f.OldCopyPending ? h('div', { class: 'small', text: 'Its old copy in PikPak is deleted once the new copy is complete and checked.' }) : null,
       open ? null : attentionLine(attentionUnder(f.Local, statusRows())),
       rowButtons(f)),
     h('span', { class: pillClass(f.PillTone), text: f.Pill }),
@@ -549,11 +551,16 @@ function openFolderMenu(row, button, f) {
   showMenu(row, button, items);
 }
 
-/** A not-set-up subfolder's menu: Open folder (unless it is gone) and Stop sync (off, with the reason, when it can't). */
+/**
+ * A not-set-up subfolder's menu: Open folder (unless it is gone), Make encrypted / Remove encryption and Stop sync (off,
+ * with the reason, when they can't).
+ */
 function openSubMenu(row, button, child, view) {
   const running = isRunning();
   const items = [];
   if (!child.missing) items.push(['Open folder', () => openFolder(child.path)]);
+  const change = subKindChange(view, running);
+  items.push([change.text, () => changeKind(child.path, change.to), null, change.off, change.why]);
   const why = !view.stopOk ? view.stopWhy : null;
   items.push(['Stop sync', () => stopInsideFolder(child, view), 'danger', !view.stopOk || running, why || (running ? RUNNING_TIP : null)]);
   showMenu(row, button, items);
@@ -591,8 +598,8 @@ async function openFolder(path) {
 }
 
 /**
- * Add an encrypted folder: also a folder inside a synced folder, which Add a folder can't take. A folder that is
- * synced already is changed instead (the Make encrypted box).
+ * Add an encrypted folder. A folder that is synced already, or lies inside a plain folder that syncs (neither stopped
+ * nor paused), is changed instead (the Make encrypted box), so its plain copy is deleted once the new one is checked.
  */
 async function addEncrypted(btn) {
   if (home.configBusy) return;
@@ -601,11 +608,9 @@ async function addEncrypted(btn) {
   try { path = await pickFolder('Choose a folder to encrypt'); }
   catch (e) { say('foldersMsg', "The folder window didn't open. Try again.", 'problem'); return; }
   if (!path) return;
-  const same = p => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
   btn.disabled = true;
   try {
-    const synced = asList(home.status && home.status.Folders).find(f => !f.Private && same(f.Local) === same(path));
-    if (synced) await changeKind(path, 'encrypted');
+    if (encryptRoute(path, statusRows()) === 'change') await changeKind(path, 'encrypted');
     else await addEncryptedFolder(path, 'foldersMsg');
   } finally {
     btn.disabled = false;
@@ -627,34 +632,21 @@ async function changeKind(path, to, msgId = 'foldersMsg') {
     catch (e) { say(msgId, messageOf(e, "The folder couldn't be checked. Try again."), 'problem'); return false; }
     say(msgId, '');
     const name = r.name || baseName(path);
-    const toEnc = to === 'encrypted';
-    const canDelete = r.canDeleteOldCopy !== false;
-    const hasSize = r.sizeGB !== null && r.sizeGB !== undefined;
-    const sizeText = hasSize ? ' (' + (r.sizeComplete === false ? 'more than ' : '') + fmtSize(Number(r.sizeGB) * GIB) + ')' : '';
-    const del = h('input', { type: 'checkbox', checked: canDelete, disabled: !canDelete });
+    // The words, and whether OK and the delete box are on, come from convert.js (too little free space: OK is off).
+    const box = convertBox({ ...r, name, path: r.path || path }, to);
+    const del = h('input', { type: 'checkbox', checked: box.deleteChecked, disabled: box.deleteDisabled });
     const body = [
-      h('p', { text: toEnc
-        ? "PikPak can't read " + name + " afterwards. Another app needs your recovery key to open the files."
-        : 'PikPak can read the files in ' + name + ' afterwards. They are no longer locked with your recovery key.' }),
-      h('p', { text: 'The folder is uploaded again' + sizeText + ". That counts toward your daily transfer limit." }),
-      r.note ? h('p', { text: String(r.note) }) : null,
-      h('p', { text: 'The old copy is ' + (r.oldCopyPlace || 'in PikPak') + '.' }),
+      ...box.paragraphs.map(text => h('p', { text })),
       h('label', { class: 'check' }, del,
         h('span', {}, h('b', { text: 'Delete the old copy from PikPak' }), h('br'),
-          h('span', { class: 'small', text: canDelete
-            ? "It goes to PikPak's trash. Empty the trash there to remove it for good."
-            : "It can't be deleted safely, so it stays in PikPak." })))
+          h('span', { class: 'small', text: box.deleteNote })))
     ];
-    const ok = await confirmBox({
-      title: toEnc ? 'Make ' + name + ' encrypted?' : 'Remove encryption from ' + name + '?',
-      body,
-      ok: toEnc ? 'Make encrypted' : 'Remove encryption'
-    });
-    if (!ok) return false;
+    const key = await openBox({ title: box.title, body, choices: [{ key: 'ok', text: box.okText, disabled: box.okDisabled }] });
+    if (key !== 'ok') return false;
     say(msgId, 'Starting the change' + ELLIPSIS, 'busy');
     let started;
     try {
-      started = await call('folders.convert', { path, to, deleteOldCopy: canDelete && del.checked });
+      started = await call('folders.convert', { path, to, deleteOldCopy: !box.deleteDisabled && del.checked });
     } catch (e) {
       say(msgId, messageOf(e, "The change couldn't start. Try again."), 'problem');
       return false;

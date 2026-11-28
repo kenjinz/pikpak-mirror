@@ -1682,42 +1682,85 @@ function Invoke-GuiActionPrivateAdd {
 # ===== Actions: choose and change a folder's kind ===================================================
 
 function Get-GuiConvertPlan {
-    # The plan for changing the folder at -Path (refused with the plan's own message when not allowed).
-    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$To, [bool]$DeleteOldCopy = $false)
+    # The plan for changing the folder at -Path (refused with the plan's own message when not allowed: stopped, paused,
+    # the old layout and the rest are the plan's refusals).
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$To)
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    try { $plan = Get-FolderConversionPlan -Config $raw -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy }
+    try { $plan = Get-FolderConversionPlan -Config $raw -Path $Path -To $To }
     catch { throw (New-GuiException 'refused' $_.Exception.Message) }
-    # The job syncs the folder one last time first; a stopped or paused folder is not synced, so it can't be changed.
-    if ([bool]$plan.From.Stopped) { throw (New-GuiException 'refused' ('Start {0} first, then change it.' -f $plan.From.Name)) }
-    if ([bool]$plan.From.Paused) { throw (New-GuiException 'refused' ('Resume {0} first, then change it.' -f $plan.From.Name)) }
     $plan
 }
 
+function Get-GuiConvertPurgeRefusal {
+    # Why the old copy of the plan's folder can't be deleted, or $null when it can: a set-up folder without an Id has
+    # no ID in its old top marker, so the guards could never tell its old copy apart.
+    param([Parameter(Mandatory)][hashtable]$Plan)
+    if ([bool]$Plan.FromSetUp -and [string]::IsNullOrWhiteSpace([string]$Plan.From.Id)) { return 'the folder has no ID yet' }
+    $null
+}
+
 function Invoke-GuiActionFoldersConvertReview {
-    # What the confirm box needs before a change. Changes nothing; works in preview.
+    # What the confirm box needs before a change (D7): the bytes uploaded (the PC folder minus the set-up folders inside
+    # it, which are moved in PikPak; one 20 s budget for all the measuring), PikPak's free space and what the change
+    # needs, the days the upload takes at the daily limit, the folders moved, the old copy's place. Changes nothing;
+    # works in preview.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $p = Get-GuiPathArg $Ctx
     $to = [string](Get-GuiArg $Ctx 'to' '')
     if ($to -ne 'encrypted' -and $to -ne 'plain') { throw (New-GuiException 'bad-request' "The change must be to 'encrypted' or 'plain'.") }
     $plan = Get-GuiConvertPlan -Ctx $Ctx -Path $p -To $to
-    $size = $null
+    $moves = @(@($plan.Moves) | Where-Object { $_ })
+    $budget = 20
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $bytes = $null
     $complete = $true
     if (Test-Path -LiteralPath $p -PathType Container) {
-        $m = Measure-GuiFolder -Path $p -MaxSeconds 20
-        $size = [math]::Round(([double]$m.bytes) / 1GB, 6)
+        $m = Measure-GuiFolder -Path $p -MaxSeconds $budget
+        $bytes = [long]$m.bytes
         $complete = [bool]$m.complete
+        foreach ($mv in $moves) {
+            $mp = [string]$mv.Path
+            if (-not (Test-Path -LiteralPath $mp -PathType Container)) { continue }
+            $left = $budget - [int][math]::Floor($sw.Elapsed.TotalSeconds)
+            if ($left -lt 1) { $complete = $false; break }
+            $mm = Measure-GuiFolder -Path $mp -MaxSeconds $left
+            $bytes -= [long]$mm.bytes
+            if (-not [bool]$mm.complete) { $complete = $false }
+        }
+        if ($bytes -lt 0) { $bytes = [long]0 }
     }
+    $sizeGB = $null; $needGB = $null; $days = $null
+    if ($null -ne $bytes) {
+        $sizeGB = [math]::Round(([double]$bytes) / 1GB, 6)
+        $needGB = [math]::Round(([double]$bytes + [double]$script:ConversionSpaceMarginBytes) / 1GB, 6)
+        $daily = 0.0
+        try { $daily = [double](Get-DailyBudgetGB -Config (Get-RawMirrorConfig -Path $Ctx.ConfigPath)) } catch { $daily = 0.0 }
+        if ($daily -gt 0) { $days = [int][math]::Ceiling(([double]$bytes / 1GB) / $daily) }
+    }
+    # Free space (rclone about): unknown when it fails; the job checks it again before it starts.
+    $freeGB = $null; $spaceOk = $null
+    $acct = $null
+    try { $acct = Get-GuiAccountBytes -Remote ([string]$Ctx.Config.Remote) } catch { $acct = $null }
+    if ($null -ne $acct -and $null -eq $acct.Error -and $null -ne $acct.TotalBytes -and $null -ne $acct.UsedBytes) {
+        $free = [long]$acct.TotalBytes - [long]$acct.UsedBytes
+        if ($free -lt 0) { $free = [long]0 }
+        $freeGB = [math]::Round(([double]$free) / 1GB, 6)
+        if ($null -ne $bytes) { $spaceOk = ($free -ge ([long]$bytes + [long]$script:ConversionSpaceMarginBytes)) }
+    }
+    $moved = @(foreach ($mv in $moves) { @{ name = [string]$mv.Name; path = [string]$mv.Path; encrypted = ([string]$mv.Kind -eq 'private') } })
+    $refusal = Get-GuiConvertPurgeRefusal -Plan $plan
     @{
-        name = [string]$plan.From.Name; path = $p; sizeGB = $size; sizeComplete = $complete
-        oldRemote = [string]$plan.OldRemote; oldCopyPlace = [string]$plan.OldCopyPlace; note = $plan.Note
-        canDeleteOldCopy = ($null -eq $plan.PurgeRefusal); purgeRefusal = $plan.PurgeRefusal
+        name = [string]$plan.From.Name; path = $p; setUp = [bool]$plan.FromSetUp; sizeGB = $sizeGB; sizeComplete = $complete
+        freeGB = $freeGB; needGB = $needGB; spaceOk = $spaceOk; days = $days; moved = $moved
+        oldCopyPlace = [string]$plan.OldCopyPlace; note = $plan.Note
+        canDeleteOldCopy = ($null -eq $refusal); purgeRefusal = $refusal
     }
 }
 
 function Invoke-GuiActionFoldersConvert {
-    # Changes a synced folder to encrypted, or an encrypted folder to a normal synced one, as a detached job
-    # (scripts\Convert-Folder.ps1: last sync, switch, forget old state, delete the old copy when asked, first sync).
-    # The app never deletes anything itself.
+    # Changes a folder (set up, or a subfolder of one) to encrypted, or to a normal synced one, as a detached job
+    # (scripts\Convert-Folder.ps1: free space, last sync, move the set-up folders inside, switch, first sync; the old copy,
+    # when asked, is deleted once the new copy is complete and checked). The app never deletes anything itself.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $p = Get-GuiPathArg $Ctx
     $to = [string](Get-GuiArg $Ctx 'to' '')
@@ -1725,7 +1768,13 @@ function Invoke-GuiActionFoldersConvert {
     $del = $false
     $dv = Get-GuiArg $Ctx 'deleteOldCopy' $false
     if ($dv -is [bool] -and $dv) { $del = $true }
-    $plan = Get-GuiConvertPlan -Ctx $Ctx -Path $p -To $to -DeleteOldCopy $del
+    $plan = Get-GuiConvertPlan -Ctx $Ctx -Path $p -To $to
+    if ($del) {
+        $why = Get-GuiConvertPurgeRefusal -Plan $plan
+        if ($null -ne $why) {
+            throw (New-GuiException 'refused' ("The old copy of {0} can't be deleted safely ({1}). Change it without deleting the old copy." -f $plan.From.Name, $why))
+        }
+    }
     if ($to -eq 'encrypted') { Assert-GuiPrivateRemote $Ctx }
     Assert-GuiNotSyncing $Ctx
     Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'change the folder'
@@ -1737,10 +1786,10 @@ function Invoke-GuiActionFoldersConvert {
         $what = 'encrypted (locked with your recovery key)'
         if ($to -eq 'plain') { $what = 'a normal synced folder (readable in PikPak)' }
         $lines = @(
-            ("Would change '{0}' ({1}) to {2}. Would sync it one last time first; if that fails, nothing changes." -f $plan.From.Name, $p, $what),
+            ("Would change '{0}' ({1}) to {2}. Would check PikPak's free space and sync it one last time first; if either fails, nothing changes." -f $plan.From.Name, $p, $what),
             ('Would start in the background: conhost.exe {0}' -f $line)
         )
-        if ($del) { $lines += ("The old copy {0} would be deleted (it goes to PikPak's trash)." -f $plan.OldCopyPlace) }
+        if ($del) { $lines += ("The old copy {0} would be deleted once the new copy is complete and checked (it goes to PikPak's trash)." -f $plan.OldCopyPlace) }
         else { $lines += ('The old copy {0} would stay.' -f $plan.OldCopyPlace) }
         if ($plan.Note) { $lines += [string]$plan.Note }
         return @{ started = $false; preview = [string[]]$lines }

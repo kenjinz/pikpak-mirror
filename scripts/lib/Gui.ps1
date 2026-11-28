@@ -119,6 +119,14 @@ function Get-GuiStatus {
             $insideByKey[$ak] = [int]$insideByKey[$ak] + 1
         }
     }
+    # The Ids whose old copy in PikPak is still to be deleted after a change of kind (State.PendingOldCopies records).
+    $pendingIds = @{}
+    $pendingAll = $State.PendingOldCopies
+    if ($pendingAll -is [hashtable]) {
+        foreach ($rec in @($pendingAll.Values)) {
+            if ($rec -is [hashtable] -and -not [string]::IsNullOrWhiteSpace([string]$rec['Id'])) { $pendingIds[([string]$rec['Id']).ToLowerInvariant()] = $true }
+        }
+    }
     $rows = @(@($mstat.Pairs | Where-Object { -not $_.Private }) + @($mstat.Pairs | Where-Object { $_.Private }))
     foreach ($row in $rows) {
         $isPrivate = [bool]$row.Private
@@ -141,6 +149,9 @@ function Get-GuiStatus {
         $r | Add-Member -NotePropertyName StoppedBy -NotePropertyValue $stoppedBy
         $r | Add-Member -NotePropertyName TopLevel -NotePropertyValue $topLevel
         $r | Add-Member -NotePropertyName StoppedInside -NotePropertyValue $stoppedInside
+        # OldCopyPending: a change of kind left this folder's old copy in PikPak, deleted once the new copy is checked.
+        $rid = [string]$idByKey[$rk]
+        $r | Add-Member -NotePropertyName OldCopyPending -NotePropertyValue (-not [string]::IsNullOrWhiteSpace($rid) -and $pendingIds.ContainsKey($rid.ToLowerInvariant()))
         # InsidePair: an encrypted folder that sits inside a synced folder (that folder's filter excludes it).
         $inside = $false
         if ($isPrivate -and $r.Local) {

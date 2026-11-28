@@ -39,6 +39,22 @@ Describe 'Get-GuiStatus' {
         $script:facts = New-GuiFacts
     }
 
+    It 'a row whose Id has a pending old copy has OldCopyPending' {
+        $cfg.Pairs[0].Id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        $cfg.Pairs[1].Id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        $st = New-GuiState (Get-Ago 1)
+        # the record holds the Id as the job wrote it (lower case); a row matches it ignoring case
+        Add-PendingOldCopy -State $st -Raw 'D/Old/Alpha' -Id 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' -Name 'Alpha' -Kind 'private' -Now $Now
+        $r = Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts
+        @($r.Folders | Where-Object { $_.Name -eq 'Alpha' })[0].OldCopyPending | Should -BeTrue
+        @($r.Folders | Where-Object { $_.Name -eq 'Beta' })[0].OldCopyPending | Should -BeFalse
+        # no records (or a state without the field): false everywhere
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        @($r.Folders | Where-Object { $_.OldCopyPending }).Count | Should -Be 0
+        $cfg.Pairs[0].Remove('Id')
+        $r = Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts
+        @($r.Folders | Where-Object { $_.Name -eq 'Alpha' })[0].OldCopyPending | Should -BeFalse
+    }
     It 'C1: an encrypted folder row says whether it is inside a synced folder (InsidePair)' {
         $inner = Join-Path $cfg.Pairs[0].Local 'Secret'
         $apart = Join-Path (Split-Path -Parent $cfg.Pairs[0].Local) 'Apart'
