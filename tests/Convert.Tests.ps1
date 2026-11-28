@@ -802,7 +802,7 @@ Describe 'Old copies' {
         @($r.Dropped) | Should -Be @($c.Id)
         $c.State.PendingOldCopies.Count | Should -Be 0
         $script:toasts.Count | Should -Be 1
-        $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+        $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place, or it holds another folder''s ID file. Do not delete it as it is: see RECOVERY.md, "An old copy was not deleted".'
         $script:toasts[0].LogMessage | Should -Not -Match 'Docs'
         # a stopped configured folder at the place counts too (stopped ones included)
         $c = New-Case
@@ -814,7 +814,7 @@ Describe 'Old copies' {
         $script:purges.Count | Should -Be 0
         @($r.Dropped) | Should -Be @($c.Id)
         $c.State.PendingOldCopies.Count | Should -Be 0
-        $script:toasts[-1].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+        $script:toasts[-1].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place, or it holds another folder''s ID file. Do not delete it as it is: see RECOVERY.md, "An old copy was not deleted".'
         # the place spelled in other case is the same place
         $c = New-Case -Back
         $c.State.PendingOldCopies.Clear()
@@ -825,7 +825,7 @@ Describe 'Old copies' {
     }
 
     It 'never purges when a configured folder''s marker is inside, or the top marker carries another Id; drops the record and says so' {
-        $guard = 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+        $guard = 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place, or it holds another folder''s ID file. Do not delete it as it is: see RECOVERY.md, "An old copy was not deleted".'
         # a marker below the place belongs to Music (moved in there in PikPak)
         $c = New-Case
         $base = 'pikpak:PC-Mirror/' + $c.OldRaw
@@ -1436,7 +1436,15 @@ Describe 'Invoke-MirrorFolderConversion' {
                 Save-MirrorState -StateDir $c.StateDir -State $s
             }
         }
+        $script:deletedId = $j.Ids['Docs']
+        $script:runResult = {
+            param($keys)
+            $oc = $null
+            if ($script:runs.Count -eq 2) { $oc = @{ Deleted = [string[]]@($script:deletedId.ToLowerInvariant()); Waiting = [string[]]@(); Dropped = [string[]]@() } }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0; OldCopies = $oc }
+        }
         $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $script:runResult = $null
         $r.OldCopyDeleted | Should -BeTrue
         $r.OldCopyPending | Should -BeFalse
         $r.Message | Should -BeExactly ("Docs is now an encrypted folder. The old copy {0}{1} was deleted after the new copy was checked; it is in PikPak's trash. It was synced in its new form." -f $place, (Get-PlainPlace -Path $script:docs))
@@ -1456,6 +1464,79 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.OldCopyPending | Should -BeFalse
         $r.Message | Should -Match ([regex]::Escape(('The old copy is still {0}{1}.' -f $place, (Get-PlainPlace -Path $script:docs))))
         (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+    }
+
+    It 'M5: claims a deletion only for an Id the first sync deleted; a record a guard dropped is not "deleted"' {
+        $place = 'in PikPak at PikPak/PC-Mirror/'
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        # the first sync's step 5b dropped the record (a guard refused it): it is gone from the state, nothing deleted
+        $script:onRun = {
+            param($keys, $c)
+            if ($script:runs.Count -eq 2) {
+                $s = Get-MirrorState -StateDir $c.StateDir
+                $s.PendingOldCopies = @{}
+                Save-MirrorState -StateDir $c.StateDir -State $s
+            }
+        }
+        $script:droppedId = $j.Ids['Docs']
+        $script:runResult = {
+            param($keys)
+            $oc = $null
+            if ($script:runs.Count -eq 2) { $oc = @{ Deleted = [string[]]@(); Waiting = [string[]]@(); Dropped = [string[]]@($script:droppedId.ToLowerInvariant()) } }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0; OldCopies = $oc }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $r.OldCopyDeleted | Should -BeFalse
+        $r.OldCopyPending | Should -BeFalse
+        $r.Message | Should -Not -Match 'was deleted'
+        $r.Message | Should -Match ([regex]::Escape(('The old copy {0}{1} was not deleted: a check refused it or it was gone already. Check it in PikPak and delete it yourself if you don''t need it.' -f $place, (Get-PlainPlace -Path $script:docs))))
+        # the record gone but no result from the run (it threw after step 5b): no deletion claimed either
+        $script:root = New-TestRoot; $script:docs = Join-Path $script:root 'watch\Docs'
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $script:runs.Clear()
+        $script:runResult = {
+            param($keys)
+            if ($script:runs.Count -eq 2) { throw 'state.json is locked' }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0 }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.OldCopyDeleted | Should -BeFalse
+        $r.Message | Should -Not -Match 'was deleted'
+    }
+
+    It 'I2: encrypting a subfolder of a synced folder records the new excludes in its region state (no "delete any plain copy" toast next run)' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $sub = Join-Path $script:docs 'Sub'
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        $s = Get-MirrorState -StateDir $j.Cfg.StateDir
+        $s.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'h'; FilterExcludes = ''; Identity = 'i'; LastExit = 0; LastRun = $null }
+        Save-MirrorState -StateDir $j.Cfg.StateDir -State $s
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $sub -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $new = Get-MirrorConfig -Path $j.Path
+        $rg = @(Get-SyncRegions -Config $new | Where-Object { [string]$_.StateKey -ceq 'Docs' })[0]
+        $want = (@(New-RegionFilterRules -Region $rg -GlobalRulesPath $new.GlobalFiltersFile -ExcludesOnly) -join "`n")
+        $want | Should -Match ([regex]::Escape('- /Sub/**'))
+        $want | Should -Match ([regex]::Escape('- /enc-Sub/**'))
+        $ps = (Get-MirrorState -StateDir $j.Cfg.StateDir).Pairs['Docs']
+        $ps['FilterExcludes'] | Should -BeExactly $want
+        $ps['ResyncPending'] | Should -BeTrue
+    }
+
+    It 'M4: the job removes a stale AcceptRemoteId from every region state it touches' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $s = Get-MirrorState -StateDir $j.Cfg.StateDir
+        $s.Pairs['Kept'] = @{ Seeded = $true; FilterHash = 'h'; Identity = 'i'; LastExit = 0; LastRun = $null; AcceptRemoteId = $true }
+        $s.Pairs['private:Docs'] = @{ AcceptRemoteId = $true }
+        Save-MirrorState -StateDir $j.Cfg.StateDir -State $s
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $st = Get-MirrorState -StateDir $j.Cfg.StateDir
+        foreach ($k in @('private:Docs', 'Kept')) {
+            $st.Pairs[$k]['ResyncPending'] | Should -BeTrue -Because $k
+            $st.Pairs[$k].ContainsKey('AcceptRemoteId') | Should -BeFalse -Because $k
+        }
     }
 
     It 'logs only folder Ids, also for a subfolder of an encrypted folder; the toast still names the folder' {

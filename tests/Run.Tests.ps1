@@ -384,6 +384,22 @@ Describe 'Invoke-MirrorRun' {
         @($script:toasts | Where-Object { $_ -match 'mapping changed' }).Count | Should -Be 0
     }
 
+    It 'I3: the mapping-changed toast of an encrypted folder names it, its log copy only by Id' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $lock = Join-Path (Split-Path $cfg.Pairs[0].Local -Parent) 'Lock'
+        New-Item -ItemType Directory -Path $lock -Force | Out-Null
+        $lid = New-FolderId
+        $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = $lid })
+        Set-Confirmed $cfg { param($s) $s.Pairs['private:Lock'] = @{ Seeded = $true; FilterHash = 'h'; Identity = 'old'; LastExit = 0; LastRun = $null } }
+        $script:pairs = New-Object System.Collections.Generic.List[object]
+        Mock Send-MirrorToast { $script:pairs.Add(@{ Message = $Message; LogMessage = $LogMessage }) }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        $t = @($script:pairs | Where-Object { $_.Message -match 'mapping changed' })
+        $t.Count | Should -Be 1
+        $t[0].Message | Should -BeExactly 'Lock folder mapping changed: resyncing'
+        $t[0].LogMessage | Should -BeExactly ('encrypted folder (Id {0}) folder mapping changed: resyncing' -f $lid)
+    }
+
     It 'I6: a seeded pair without a stored identity migrates silently' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $f = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
@@ -436,6 +452,35 @@ Describe 'Invoke-MirrorRun' {
         Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
         @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 1
         (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be "- /Hidden/**`n- /enchid/**"
+    }
+
+    It 'I2: after a change of kind recorded the new excludes (Set-ConversionFilterExcludes), the next run sends no "delete any plain copy" toast' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $priv = Join-Path $cfg.Pairs[0].Local 'Hidden'
+        New-Item -ItemType Directory -Path $priv -Force | Out-Null
+        $cfg.PrivatePaths = @(@{ Path = $priv; Name = 'Hidden' })
+        $script:cryptResponder = { param($a) @{ ExitCode = 0; Output = [string[]]@("Hidden `t enchid", ".pikpak-encrypted.json `t encmarker") } }
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; FilterHash = 'old'; FilterExcludes = ''; LastExit = 0; LastRun = $null; ResyncPending = $true }
+            Set-ConversionFilterExcludes -Config $cfg -State $s -Keys @('alpha', 'private:Hidden')
+        }
+        (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].FilterExcludes | Should -Be "- /Hidden/**`n- /enchid/**"
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -eq (Get-TestPlace $cfg 'Alpha') })[0] | Should -Contain '--resync'
+        @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 0
+    }
+
+    It 'M5: the run returns what step 5b did with the old copies (OldCopies), $null when there were none' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        $null -eq $r.OldCopies | Should -BeTrue
+        $gone = [guid]::NewGuid().ToString()
+        Set-Confirmed $cfg { param($s) Add-PendingOldCopy -State $s -Raw 'D/watch/Gone' -Id $gone -Name 'Gone' -Kind 'pair' -Now $script:Now }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+        @($r.OldCopies.Dropped) | Should -Be @($gone.ToLowerInvariant())
+        @($r.OldCopies.Deleted).Count | Should -Be 0
     }
 
     It 'filter change from a PAUSED nested synced folder resyncs but sends no "delete the plain copy" toast' {
@@ -2190,6 +2235,81 @@ Describe 'Invoke-MirrorRun' {
             @($r.Errors).Count | Should -Be 2
             @($r.Ran) | Should -Be @('Gamma')
             $r.Moved | Should -Be 0
+        }
+
+        It 'I3: a failed move inside an encrypted folder keeps its paths and name out of the log; the toast text is unchanged' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $lock = Join-Path (Split-Path $cfg.Pairs[0].Local -Parent) 'Lock'
+            New-Item -ItemType Directory -Path (Join-Path $lock 'A\Sub'), (Join-Path $lock 'B') -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            Move-Item -LiteralPath (Join-Path $lock 'A\Sub') -Destination (Join-Path $lock 'B\Sub')
+            $script:calls.Clear(); $script:catCalls.Clear()
+            # PikPak: every source is there, every moveto fails
+            $script:catResponder = {
+                param($a)
+                if ($a[0] -eq 'lsf' -and @($a) -contains '--max-depth') {
+                    if ($a[1] -like '*/enc-A/enc-Sub' -or $a[1] -like '*/A/Sub') { return @{ ExitCode = 0; Output = [string[]]@() } }
+                    return @{ ExitCode = 3; Output = [string[]]@() }
+                }
+                if ($a[0] -eq 'moveto') { return @{ ExitCode = 1; Output = [string[]]@() } }
+                $null
+            }
+            $script:shown = New-Object System.Collections.Generic.List[string]
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Send-MirrorToast -MockWith {
+                param([string]$Title, [string]$Message, $Config, [string]$LogMessage)
+                $script:shown.Add($Message)
+                $t = $Message; if (-not [string]::IsNullOrEmpty($LogMessage)) { $t = $LogMessage }
+                $script:logged.Add('Notify: ' + $t)
+            }
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $i = @(Get-Issue $cfg 'Lock')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-failed'
+            # the toast still names the folders
+            @($script:shown | Where-Object { $_ -like 'PikPak could not move *' -and $_ -match 'Sub' }).Count | Should -Be 1
+            # the same problem again today: only logged, by Id and kind too
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(2)
+            @($script:logged | Where-Object { $_ -like 'Notify (already shown today): *' }).Count | Should -BeGreaterThan 0
+            $notes = @($script:logged | Where-Object { $_ -like 'Notify*' })
+            $notes.Count | Should -BeGreaterThan 1
+            foreach ($l in $script:logged) {
+                $l | Should -Not -Match 'Lock'
+                $l | Should -Not -Match 'Sub'
+                $l | Should -Not -Match ([regex]::Escape($lock))
+            }
+            @($notes | Where-Object { $_ -match ('encrypted folder \(Id {0}\): move-failed' -f [regex]::Escape([string]$cfg.PrivatePaths[0].Id)) }).Count | Should -Be 2
+        }
+
+        It 'I3: a move failure that touches an encrypted folder logs a synced region by its Name and kind only' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $a = $cfg.Pairs[0].Local
+            $lock = Join-Path $a 'Lock'
+            New-Item -ItemType Directory -Path $lock, (Join-Path $a 'Into') -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) })
+            Set-Confirmed $cfg
+            $script:lockPath = $lock; $script:alphaPath = $a
+            $script:shown = New-Object System.Collections.Generic.List[string]
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Send-MirrorToast -MockWith {
+                param([string]$Title, [string]$Message, $Config, [string]$LogMessage)
+                $script:shown.Add($Message)
+                $t = $Message; if (-not [string]::IsNullOrEmpty($LogMessage)) { $t = $LogMessage }
+                $script:logged.Add('Notify: ' + $t)
+            }
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            # a failed move of the encrypted folder Lock (into Alpha\Into): reported on the synced region Alpha
+            Mock Invoke-RunReconcile {
+                @{ Moved = 0; Forced = @(); Filters = @{}; Dirs = @{}
+                    Skips = @{ 'Alpha' = @{ Kind = 'move-failed'; Message = ('PikPak could not move {0} to {1}. See the log: x' -f $script:lockPath, (Join-Path $script:alphaPath 'Into\Lock')); Log = 'x'; Encrypted = $true } } }
+            }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:shown | Where-Object { $_ -like 'PikPak could not move *Lock*' }).Count | Should -Be 1
+            foreach ($l in $script:logged) { $l | Should -Not -Match 'Lock' }
+            @($script:logged | Where-Object { $_ -ceq 'Notify: Alpha: move-failed' }).Count | Should -Be 1
         }
 
         It 'moves after a failed one are deferred: the regions they touch are skipped with move-deferred' {

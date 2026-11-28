@@ -319,17 +319,20 @@ function Test-RemoteFolderIdBeforeSync {
 function Send-RunIssueToast {
     # Toasts a problem only when it was not already toasted today (State.Notified[Key] = day key of the last
     # toast), then remembers today. A suppressed toast is still logged so the problem stays findable.
+    # -LogMessage: what the log keeps instead of -Message (an encrypted folder's issue: its Id and kind, no path or name).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$State, [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][datetime]$Now,
-        [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Message
+        [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Message, [string]$LogMessage
     )
+    $logText = $Message
+    if (-not [string]::IsNullOrEmpty($LogMessage)) { $logText = $LogMessage }
     $today = Get-DayKey -Now $Now
     if ($State.Notified[$Key] -eq $today) {
-        try { Write-MirrorLog -Config $Config -Message ('Notify (already shown today): ' + $Message) } catch { }
+        try { Write-MirrorLog -Config $Config -Message ('Notify (already shown today): ' + $logText) } catch { }
         return
     }
-    Send-MirrorToast -Title $script:MirrorToastTitle -Message $Message -Config $Config
+    Send-MirrorToast -Title $script:MirrorToastTitle -Message $Message -Config $Config -LogMessage $LogMessage
     $State.Notified[$Key] = $today
 }
 
@@ -354,7 +357,9 @@ function Invoke-MirrorRun {
     $dayPaused = $false
     # Moved: folders moved in PikPak by the reconcile pass (5.) to match the PC.
     $movedCount = 0
-    $result = { [pscustomobject]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray(); Moved = $movedCount } }
+    # OldCopies: what step 5b did (Invoke-PendingOldCopyDeletes: @{ Deleted; Waiting; Dropped }), $null when it did not run.
+    $oldCopies = $null
+    $result = { [pscustomobject]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray(); Moved = $movedCount; OldCopies = $oldCopies } }
     # Notification memory: keys raised in this run, folders attempted, and global checks passed (see 9.).
     $raised = New-Object 'System.Collections.Generic.HashSet[string]'
     $attempted = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -362,11 +367,20 @@ function Invoke-MirrorRun {
     $crashed = $false
     $notify = {
         # The key may be finer than the issue Kind (KeyKind), so a different failure is not silenced by an earlier one.
-        param($Folder, $Kind, $Message, $KeyKind)
+        # A folder's issue whose text may name an encrypted folder (the folder is encrypted or inside one, or
+        # -Encrypted: the issue touches one) is logged as '<Get-FolderLogName>: <kind>' only; the toast keeps the text.
+        param($Folder, $Kind, $Message, $KeyKind, $Encrypted)
         if ([string]::IsNullOrEmpty($KeyKind)) { $KeyKind = $Kind }
         $key = '{0}|{1}' -f $Folder, $KeyKind
         $null = $raised.Add($key)
-        Send-RunIssueToast -State $state -Config $Config -Now $Now -Key $key -Message $Message
+        $logMsg = $null
+        if ([string]$Folder -ne 'global') {
+            $fo = $null
+            foreach ($rg in @($regions)) { if ($null -ne $rg -and [string]$rg.StateKey -ieq [string]$Folder) { $fo = $rg; break } }
+            if ($null -ne $fo -and ([bool]$Encrypted -or (Test-FolderLogEncrypted -Folder $fo))) { $logMsg = '{0}: {1}' -f (Get-FolderLogName -Folder $fo), $Kind }
+            elseif ($null -eq $fo -and [bool]$Encrypted) { $logMsg = 'encrypted folder: {0}' -f $Kind }
+        }
+        Send-RunIssueToast -State $state -Config $Config -Now $Now -Key $key -Message $Message -LogMessage $logMsg
     }
 
     # 1. Lock.
@@ -570,7 +584,7 @@ function Invoke-MirrorRun {
             if ($rec.Skips.ContainsKey($key)) {
                 $null = $attempted.Add($key)
                 $s = $rec.Skips[$key]
-                & $notify $key $s.Kind $s.Message
+                & $notify $key $s.Kind $s.Message $null ([bool]$s.Encrypted)
                 $skipped.Add($key)
                 if ($s.Kind -ne 'crypt-names-failed') {
                     if ([string]::IsNullOrEmpty([string]$s.Log)) { $errors.Add([string]$s.Message) }
@@ -637,7 +651,7 @@ function Invoke-MirrorRun {
                 # Each change toasts once (NotifiedIdentity/NotifiedFilterHash), not again on every run until the
                 # resync succeeds, which can take several nights of budget stops.
                 if ($identityChanged -and $ps['NotifiedIdentity'] -ne $identity) {
-                    Send-MirrorToast -Title $title -Message ('{0} folder mapping changed: resyncing' -f $name) -Config $Config
+                    Send-MirrorToast -Title $title -Message ('{0} folder mapping changed: resyncing' -f $name) -Config $Config -LogMessage ('{0} folder mapping changed: resyncing' -f (Get-FolderLogName -Folder $folder))
                     $ps['NotifiedIdentity'] = $identity
                 }
                 # Plain copies only exist on the plain remote: the warning is for pairs. An encrypted folder's
@@ -655,7 +669,9 @@ function Invoke-MirrorRun {
                     }
                     if ($added) {
                         $msg = 'Filters changed for {0}: delete any plain copy of newly encrypted folders under {1}' -f $name, $remotePath
-                        Send-MirrorToast -Title $title -Message $msg -Config $Config
+                        $fLog = $null
+                        if (Test-FolderLogEncrypted -Folder $folder) { $fLog = 'Filters changed for {0}: delete any plain copy of newly encrypted folders' -f (Get-FolderLogName -Folder $folder) }
+                        Send-MirrorToast -Title $title -Message $msg -Config $Config -LogMessage $fLog
                     }
                     $ps['NotifiedFilterHash'] = $filter.Hash
                 }
@@ -781,7 +797,7 @@ function Invoke-MirrorRun {
                 $filterFiles = @{}
                 foreach ($fk in @($rec.Filters.Keys)) { $filterFiles[[string]$fk] = [string]$rec.Filters[$fk].Path }
                 foreach ($fk in @($usedFilters.Keys)) { $filterFiles[[string]$fk] = [string]$usedFilters[$fk] }
-                $null = Invoke-PendingOldCopyDeletes -Config $Config -State $state -Ran $ran.ToArray() -Regions $regions -FilterFiles $filterFiles -Context $ctx -Now $Now
+                $oldCopies = Invoke-PendingOldCopyDeletes -Config $Config -State $state -Ran $ran.ToArray() -Regions $regions -FilterFiles $filterFiles -Context $ctx -Now $Now
             }
             catch {
                 try { Write-MirrorLog -Config $Config -Message ('deleting old copies failed ({0}); tried again at the next sync' -f $_.Exception.GetType().Name) } catch { }

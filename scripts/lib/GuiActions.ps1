@@ -2402,7 +2402,9 @@ function Clear-GuiAcceptRemoteId {
     # Forgets AcceptRemoteId of these state keys (after Give a new ID, Locate or Stop syncing), so a flag left from
     # an earlier "Use this folder anyway" can't skip a later PikPak ID check. Best effort, under the sync lock: when
     # a run holds it, or the state can't be read, it is logged and left.
+    # A nested folder's flag lives on its region root (Set-GuiAcceptRemoteId): that key is cleared too.
     param([Parameter(Mandatory)][hashtable]$Ctx, [string[]]$StateKeys)
+    $StateKeys = [string[]]@(@($StateKeys | Where-Object { $_ }) + @($StateKeys | Where-Object { $_ } | ForEach-Object { Get-GuiRegionStateKey -Ctx $Ctx -StateKey ([string]$_) }) | Select-Object -Unique)
     $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
     if ($null -eq $lock) { Write-GuiLog $Ctx.Config 'AcceptRemoteId not cleared: a sync holds the lock'; return }
     try {
@@ -2418,17 +2420,37 @@ function Clear-GuiAcceptRemoteId {
     finally { Exit-MirrorLock -Handle $lock }
 }
 
+function Get-GuiRegionStateKey {
+    # The StateKey of the region that syncs the folder whose StateKey is -StateKey (ignoring case): its region root
+    # (Get-TreeRegionRoot) in the saved config (read again: the caller may just have saved it). -StateKey itself when
+    # no entry has it, the folder is stopped, or the config cannot be read.
+    param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$StateKey)
+    try {
+        $cfg = $Ctx.Config
+        if (-not [string]::IsNullOrEmpty([string]$Ctx.ConfigPath) -and (Test-Path -LiteralPath ([string]$Ctx.ConfigPath))) { $cfg = Get-MirrorConfig -Path ([string]$Ctx.ConfigPath) }
+        $tree = @(Get-TreeEntries -Config $cfg | Where-Object { (Get-GuiTreeStateKey -TreeEntry $_) -ieq $StateKey }) | Select-Object -First 1
+        if ($null -eq $tree) { return $StateKey }
+        $root = Get-TreeRegionRoot -TreeEntry $tree
+        if ($null -eq $root) { return $StateKey }
+        return (Get-GuiTreeStateKey -TreeEntry $root)
+    }
+    catch { return $StateKey }
+}
+
 function Set-GuiAcceptRemoteId {
     # "Use this folder anyway" also clears a mismatch of the ID file in PikPak: the folder's state gets
     # AcceptRemoteId, so its next resync skips the PikPak ID check once and (path1 wins) writes the PC ID file there.
     # Load, set and save under the sync lock, as Save-PrivateConfirmation does; locked when a run holds it.
+    # The flag goes on the state of the folder's region root (Get-GuiRegionStateKey): a folder nested in one of the
+    # same kind is synced, and its PikPak ID checked, by that region, which reads only its own state.
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$StateKey)
+    $key = Get-GuiRegionStateKey -Ctx $Ctx -StateKey $StateKey
     $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
     if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
     try {
         $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
-        $ps = $state.Pairs[$StateKey]
-        if ($null -eq $ps) { $ps = @{}; $state.Pairs[$StateKey] = $ps }
+        $ps = $state.Pairs[$key]
+        if ($null -eq $ps) { $ps = @{}; $state.Pairs[$key] = $ps }
         $ps['AcceptRemoteId'] = $true
         Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state
     }

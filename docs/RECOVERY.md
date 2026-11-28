@@ -272,15 +272,28 @@ What to do:
 After a change between synced and encrypted (README, *Changing a folder between synced and encrypted*) the old copy of
 the folder in PikPak is deleted only when the new copy is complete and checked. Where the old copy is, the
 notification and the change box said: for a synced folder `PikPak/PC-Mirror/<its place>`, for an encrypted folder the
-same place with a scrambled name. If the notification says it was not deleted, the old copy is still there and is safe
-to delete by hand, because:
+same place with a scrambled name. What to do depends on why it was not deleted.
 
-- you unticked **Delete the old copy from PikPak**, or the folder had no ID yet, or its marker file could not be
-  written (the notification names the file to fix); or
-- a folder you sync is inside the old copy or uses its place (the app refuses to delete anything that holds a folder
-  you still sync), or the folder is no longer set up; or
-- the new copy was not finished (a big folder uploads over several days within the daily limit, and a stopped or
-  paused folder keeps both copies until it syncs again).
+**Safe to delete by hand** (once the new copy is synced, see below), when the notification or the change box says:
+
+- you unticked **Delete the old copy from PikPak**, or the folder had no ID yet (the box could not offer it);
+- its marker or ID file could not be written: fix that file first (the notification names it) and let the new copy
+  sync, then delete the old copy;
+- the old sync state could not be cleared: the new copy is uploaded from the next sync on; wait for it;
+- the folder is no longer set up (you removed it before its old copy went): delete the old copy if you don't need it.
+
+**Do not delete it** when the notification says *a folder you sync is inside it or uses its place, or it holds another
+folder's ID file*. The app found, inside the old copy or at its place, the PikPak copy of a folder you still have set up
+(a stopped folder counts too), or the ID file at the top of the old copy belongs to another folder. Deleting it by hand
+would delete that folder's copy as well. Do not delete it: first check in PikPak which folder you sync is inside it, and
+move or stop that folder. Stopping alone keeps that folder's copy where it is, so delete the old copy only once nothing
+you have set up (stopped folders included) is inside it or uses its place; when the ID file at its top is another
+folder's, leave it alone. The app does not try this old copy again.
+
+**Nothing to do yet** when there was no notification about the old copy: the new copy is not finished (a big folder
+uploads over several days within the daily limit, and a stopped or paused folder keeps both copies until it syncs
+again), or PikPak could not be checked. The old copy is deleted by a later sync once the new copy is complete. An old
+copy that is already gone from PikPak is simply forgotten, without a notification.
 
 Delete it by hand only once the new copy is on Home as synced and **Up to date** (for a big folder, after the last
 day's upload). Then delete the old copy in the PikPak app or web page; it goes to PikPak's trash, and emptying the

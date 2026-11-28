@@ -1048,8 +1048,9 @@ function Invoke-RunReconcile {
         [void]$syncing.Add([string]$r.StateKey)
     }
     $skip = {
-        param($Key, $Kind, $Message, $Log)
-        if (-not $skips.ContainsKey([string]$Key)) { $skips[[string]$Key] = @{ Kind = $Kind; Message = $Message; Log = $Log } }
+        # -Encrypted: the message may name an encrypted folder (a move that touches one), so the run logs it by kind only.
+        param($Key, $Kind, $Message, $Log, $Encrypted)
+        if (-not $skips.ContainsKey([string]$Key)) { $skips[[string]$Key] = @{ Kind = $Kind; Message = $Message; Log = $Log; Encrypted = [bool]$Encrypted } }
     }
     $newLog = {
         param($Label)
@@ -1198,9 +1199,12 @@ function Invoke-RunReconcile {
                 $res = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $run } -Index $Index -LogFile $mlog -Entries $treeEntries
                 $changed = $true
                 foreach ($f in @($res.Failed)) {
+                    $fKind = ''
+                    if ($Index.ContainsKey([string]$f.Move.Id)) { $fKind = [string]$Index[[string]$f.Move.Id].Kind }
+                    $fEnc = Test-ReconcileEncryptedMove -FromFlags ([string]$f.Move.FromFlags) -ToFlags ([string]$f.Move.ToFlags) -Kind $fKind
                     foreach ($p in @([string]$f.Move.FromPath, [string]$f.Move.ToPath)) {
                         $o = & $ownerOf $p
-                        if ($null -ne $o) { & $skip ([string]$o.StateKey) ([string]$f.Kind) ([string]$f.Message) $mlog }
+                        if ($null -ne $o) { & $skip ([string]$o.StateKey) ([string]$f.Kind) ([string]$f.Message) $mlog $fEnc }
                     }
                 }
                 foreach ($m in @($res.Deferred)) {

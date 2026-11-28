@@ -3282,6 +3282,28 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
             $r.ok | Should -BeTrue
             (Get-MirrorState -StateDir $s.StateDir).Pairs['private:Photos']['AcceptRemoteId'] | Should -BeTrue
         }
+        It 'M4: adopt of a folder nested in a same-kind folder sets the flag on the region root the run reads' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            New-Item -ItemType Directory -Path $sub -Force | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                @($raw.Pairs)[0].Id = (New-FolderId)
+                $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Id = (New-FolderId) }))
+            }
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'folders.adopt' @{ name = 'Sub'; private = $false }) $s.Path
+            $r.ok | Should -BeTrue
+            $st = Get-MirrorState -StateDir $s.StateDir
+            $st.Pairs['Docs']['AcceptRemoteId'] | Should -BeTrue
+            ($null -eq $st.Pairs['Sub'] -or -not $st.Pairs['Sub'].ContainsKey('AcceptRemoteId')) | Should -BeTrue
+            # a region root itself keeps its own key
+            Set-TestState $s { param($x) $x.Pairs.Clear() }
+            $r = Invoke-Req (New-Req 'folders.adopt' @{ name = 'Docs'; private = $false }) $s.Path
+            $r.ok | Should -BeTrue
+            (Get-MirrorState -StateDir $s.StateDir).Pairs['Docs']['AcceptRemoteId'] | Should -BeTrue
+        }
+
         It 'adopt refuses (and writes nothing) when the sync lock is held' {
             $s = New-TestSetup
             $id = New-FolderId

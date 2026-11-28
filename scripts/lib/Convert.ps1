@@ -574,6 +574,29 @@ function Move-ConversionInsideFolders {
     @{ Ok = $false; Moved = $done.Count; Message = $msg; Done = @(); MovedBack = [bool]$back }
 }
 
+function Set-ConversionFilterExcludes {
+    # After a change of kind: each synced (plain) region among -Keys (StateKeys, ignoring case) that has a state entry
+    # gets FilterExcludes = its exclude lines under -Config (New-RegionFilterRules -ExcludesOnly, the same lines a run
+    # stores), so its next run finds no "newly encrypted" exclude and sends no "delete any plain copy" toast: the
+    # change deletes that old copy itself once verified (D10). Best effort: a region whose rules cannot be had
+    # (crypt-names-failed) or a failed region list leaves the state as it is.
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)]$State, [string[]]$Keys = @())
+    $want = @(@($Keys) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+    if ($want.Count -eq 0) { return }
+    $regions = @()
+    try { $regions = @(Get-SyncRegions -Config $Config) } catch { return }
+    foreach ($rg in $regions) {
+        if ($null -eq $rg -or [string]$rg.Kind -ne 'pair') { continue }
+        $rk = [string]$rg.StateKey
+        if (@($want | Where-Object { [string]$_ -ieq $rk }).Count -eq 0) { continue }
+        $ps = $State.Pairs[$rk]
+        if ($null -eq $ps) { continue }
+        try { $ps['FilterExcludes'] = (@(New-RegionFilterRules -Region $rg -GlobalRulesPath ([string]$Config.GlobalFiltersFile) -ExcludesOnly) -join "`n") }
+        catch { }
+    }
+}
+
 function Invoke-MirrorFolderConversion {
     # Changes the folder at -Path to -To ('encrypted' | 'plain'); see the top of this file for the steps.
     # -DeleteOldCopy: record the old copy so that a run deletes it once the new copy is verified.
@@ -765,9 +788,13 @@ function Invoke-MirrorFolderConversion {
                 $ps = $state.Pairs[$sk]
                 if ($null -eq $ps) { $ps = @{ Seeded = $false; FilterHash = $null; Identity = $null; LastExit = $null; LastRun = $null }; $state.Pairs[$sk] = $ps }
                 $ps['ResyncPending'] = $true
+                # A "Use this folder anyway" flag from before the change is stale: the next resync checks PikPak again.
+                if ($ps.ContainsKey('AcceptRemoteId')) { $ps.Remove('AcceptRemoteId') }
                 # The new mapping is the one expected: no "mapping changed" toast at the first sync.
                 if ($null -ne $it) { try { $ps['Identity'] = Get-FolderIdentity -Folder $it } catch { } }
             }
+            # The new excludes are the change's own: no "delete any plain copy" toast (this job deletes it, D10).
+            Set-ConversionFilterExcludes -Config $newCfg -State $state -Keys ([string[]]@($plan.NewSyncKeys))
             # A pending old copy at the new place is the folder's live copy now (changed back): never delete it.
             Remove-PendingOldCopy -State $state -Raw ([string]$places.NewRaw)
             if ($DeleteOldCopy -and $null -eq $markerProblem -and [string]$places.OldRaw -ine [string]$places.NewRaw) {
@@ -805,6 +832,8 @@ function Invoke-MirrorFolderConversion {
     $kindWord = 'normal'
     if ($plan.NewKind -eq 'private') { $kindWord = 'encrypted' }
     $newKeys = [string[]]@(@($plan.NewSyncKeys) | Where-Object { $_ })
+    # what the first sync's step 5b did with the old copies (Invoke-PendingOldCopyDeletes result; $null: unknown)
+    $oldCopies = $null
     if (-not $cleaned) {
         # The old state was not cleared: a run now could treat the folder with stale state. It waits for the next sync.
         $syncText = 'The first {0} sync did not run because the old sync state could not be cleared; it runs at the next sync.' -f $kindWord
@@ -815,6 +844,7 @@ function Invoke-MirrorFolderConversion {
             $syncText = 'It was synced in its new form.'
             if ($newKeys.Count -gt 0) {
                 $r2 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders $newKeys
+                if ($null -ne $r2 -and $null -ne $r2.PSObject.Properties['OldCopies']) { $oldCopies = $r2.OldCopies }
                 $probs = @(@(foreach ($k in $newKeys) { Get-ConversionRunProblem -Result $r2 -Key $k }) | Where-Object { $null -ne $_ })
                 $noErr = @(@($r2.Errors) | Where-Object { $_ }).Count -eq 0
                 if ($probs.Count -eq 0) { $syncText = 'It was synced in its new form.' }
@@ -829,15 +859,22 @@ function Invoke-MirrorFolderConversion {
         }
     }
 
-    # The old copy, from the state after the first sync.
+    # The old copy, from the state after the first sync: still recorded = pending; gone = deleted only when the first
+    # sync's step 5b says it deleted this folder's old copy (a guard or a missing place drops a record unpurged).
     $deleted = $false
     $pending = $false
+    $gone = $false
     if ($recorded) {
         $pending = $true
         try {
             $st = Get-MirrorState -StateDir $cfg.StateDir
             $pending = ($null -ne $st.PendingOldCopies -and $st.PendingOldCopies.ContainsKey(([string]$places.OldRaw).ToLowerInvariant()))
-            $deleted = -not $pending
+            if (-not $pending) {
+                $deletedIds = @()
+                if ($null -ne $oldCopies) { $deletedIds = @(@($oldCopies.Deleted) | Where-Object { $_ }) }
+                $deleted = @($deletedIds | Where-Object { [string]$_ -ieq [string]$plan.Id }).Count -gt 0
+                $gone = -not $deleted
+            }
         }
         catch { $pending = $true }
     }
@@ -845,6 +882,7 @@ function Invoke-MirrorFolderConversion {
         $copyText = "The old copy {0} was not deleted because {1} couldn't be written ({2}); fix that file, then delete the old copy in PikPak yourself." -f $place, $markerProblem.File, $markerProblem.Type
     }
     elseif ($deleted) { $copyText = "The old copy {0} was deleted after the new copy was checked; it is in PikPak's trash." -f $place }
+    elseif ($gone) { $copyText = "The old copy {0} was not deleted: a check refused it or it was gone already. Check it in PikPak and delete it yourself if you don't need it." -f $place }
     elseif ($pending) { $copyText = 'The old copy {0} is deleted once the new copy is complete and checked; the upload continues at the next syncs.' -f $place }
     elseif ($DeleteOldCopy -and -not $cleaned) { $copyText = 'The old copy {0} was not deleted because the old sync state could not be cleared; delete it in PikPak yourself.' -f $place }
     else { $copyText = 'The old copy is still {0}.' -f $place }
@@ -1086,7 +1124,7 @@ function Invoke-PendingOldCopyDeletes {
         Send-MirrorToast -Title $title -Message ($Text -f $Name) -LogMessage ($Text -f $Who) -Config $Config
     }
     $goneText = 'The old copy of {0} in PikPak was not deleted: the folder is no longer set up. Delete it in PikPak yourself if you don''t need it.'
-    $guardText = 'The old copy of {0} in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
+    $guardText = 'The old copy of {0} in PikPak was not deleted: a folder you sync is inside it or uses its place, or it holds another folder''s ID file. Do not delete it as it is: see RECOVERY.md, "An old copy was not deleted".'
     $doneText = 'The old copy of {0} was deleted from PikPak after its new copy was checked. It is in PikPak''s trash.'
     $side = {
         param($Size)

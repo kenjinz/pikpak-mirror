@@ -82,6 +82,7 @@ local folders only, and the owner's live checks (V30-V35 in `docs/OPEN-REQUIREME
 - Ruling R3: Id-only log mode (-LogAsId) for Invoke-ReconcileMoves, used by the conversion job only; normal run logging unchanged — global constraint — cost: less readable conversion move logs.
 - Ruling R4: add a Focus-3 integration It (stopped + never-synced inner folder) — constraints say Focus 3 pinned in Task 4 — cost: ~1 min test time.
 - Ruling R5: fix them now in Task 6's fix round (per-move encrypted test → Id-only text; listing failure → Get-FolderLogName + type) — binding global constraint, small — cost: none.
+- Ruling R6: the final review's five findings (I1-I3, M4, M5) are fixed in one fix wave before the merge, nothing deferred; the run-issue toasts of encrypted folders now keep only '<encrypted folder (Id ..)>: <kind>' in the log (I3), which settles the earlier owner question for those toasts — cost: a less detailed log line for an encrypted folder's run issue (the toast and Home still give the full text).
 
 Context for the rulings: R2's items were I1 (the measure now passes `--ignore-case`, as bisync does, otherwise a
 `THUMBS.DB` or `X.TMP` counted on the PC side only kept the old copy waiting forever) and two minors (tests for a
@@ -131,8 +132,8 @@ Accepted, with the reason:
 - Part 3's migration minors (the one-time migration is done on the live account and never offered on the tree).
 - 4a's code-and-test polish minors, the `pikpakNames` all-or-nothing tooltip, and the flaky cargo test
   `read_actions_run_side_by_side` (a timing test).
-- Toasts about encrypted folders (run issues such as "Encrypted folder missing, skipped: <path>") are still copied into the
-  log by `Send-MirrorToast`. Owner decision whether to change the issue texts later; `-LogMessage` is the tool for it.
+- Toasts about encrypted folders (run issues such as "Encrypted folder missing, skipped: <path>"): fixed in the final-review
+  fix wave (I3, R6). The log copy names the folder by Id and the issue kind only; the toast text is unchanged.
 - Owner decisions after the look check (V29): stay open in `docs/OPEN-REQUIREMENTS.md`.
 
 ## Accepted limits
@@ -140,15 +141,12 @@ Accepted, with the reason:
 - The old copy is deleted only by a run that syncs the folder's region: a stopped or paused folder keeps both copies
   until it syncs again.
 - A change needs free space for the whole new upload plus 128 MB: there is no "delete first" mode.
-- Toasts about encrypted folders are still copied into the log (owner decision, above).
 - The integration test runs on local folders only (a local alias stands in for PikPak, and the move proof is on the local
   backend); nobody has changed a folder's kind on the tree against the live account (V30-V35).
 - A configured folder whose place cannot be worked out (names missing) makes every old-copy check fail: the record waits,
   with a log line each run, until that is fixed (4a's delete behaves the same).
 - `state.json` keeps a pending record's Name (an encrypted folder's decrypted name) for the toast; `Pairs` keys already hold
   `private:<Name>`; the file is not a log.
-- `OldCopyDeleted` in the job's message means "the record was asked for and is gone": a record that a guard dropped
-  without purging counts too (the guard sends its own toast).
 - The job's rclone log files name places (the purge log, the move log); they are rclone's own logs, not the app's log.
 
 ## Open owner decision
@@ -184,5 +182,28 @@ From the task reports (not in the ledger as minors):
 - Task 4: the integration test needs a free drive letter (Z..U) or 8.3 names, otherwise it skips with the reason.
   Filtering a single `ConvertIntegration` or `StopStartIntegration` test by name fails in isolation (order-dependent
   tests); the whole files pass.
+
+## Final review of 4d
+
+Verdict: one fix wave needed before the merge (I1-I3 important, M4-M5 minor); all five fixed in it (Ruling R6), suite
+green.
+
+- I1 (RECOVERY.md "An old copy was not deleted" advised deleting an old copy that holds a synced folder): fixed. The
+  section now splits safe-to-delete cases from the guard case ("Do not delete it: first check in PikPak which folder you
+  sync is inside it, and move or stop that folder") and a nothing-to-do-yet case, checked against
+  `Invoke-PendingOldCopyDeletes`; the guard toast no longer says "delete it yourself" and points to that section.
+- I2 (the old "Filters changed ... delete any plain copy" toast after a change that encrypts a subfolder): fixed. The job
+  writes each touched plain region's new exclude lines into its state `FilterExcludes`
+  (`Set-ConversionFilterExcludes`), so the run sees nothing newly encrypted; a hand-added encrypted folder still toasts.
+- I3 (run-issue toasts copied encrypted PC paths and names into the log): fixed. `Send-RunIssueToast -LogMessage` and
+  `` log '<Get-FolderLogName>: <kind>' for an encrypted region, a folder inside one, or a reconcile skip that
+  touches one (`Skips[..].Encrypted`), also on the "already shown today" path; the mapping-changed and filter toasts
+  got a log copy too.
+- M4 (stale / unread AcceptRemoteId): fixed. The job removes it from every region state it touches;
+  `Set-GuiAcceptRemoteId` keys it by the folder's region root (`Get-GuiRegionStateKey`), and
+  `Clear-GuiAcceptRemoteId` clears that key too.
+- M5 (the job claimed "deleted" for a record a guard dropped): fixed. `Invoke-MirrorRun` returns `OldCopies` (the
+  `Invoke-PendingOldCopyDeletes` result); the job claims a deletion only for its Id in `Deleted`, otherwise says the
+  old copy was not deleted and should be checked in PikPak.
 
 Part 4 is complete: nothing is carried further.
