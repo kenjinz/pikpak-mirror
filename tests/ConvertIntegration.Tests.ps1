@@ -19,9 +19,10 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
 
-        # Save every RCLONE_CONFIG* variable (RCLONE_CONFIG_<REMOTE>_<KEY> could redefine a remote), then clear them.
+        # Save every RCLONE_CONFIG* variable (RCLONE_CONFIG_<REMOTE>_<KEY> could redefine a remote; RCLONE_CONFIG_PASS is
+        # one) and RCLONE_PASSWORD_COMMAND, then clear them. AfterAll puts them back.
         $script:SavedEnv = @{}
-        foreach ($v in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'RCLONE_CONFIG*' })) {
+        foreach ($v in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'RCLONE_CONFIG*' -or $_.Name -eq 'RCLONE_PASSWORD_COMMAND' })) {
             $script:SavedEnv[$v.Name] = $v.Value
             Remove-Item -LiteralPath ('Env:' + $v.Name)
         }
@@ -88,12 +89,6 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
             @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*bisync-*' | ForEach-Object { $_.FullName })
         }
 
-        function Get-TransferLines {
-            # The lines of bisync log lines that say a file was copied or deleted (either side).
-            param([string[]]$Lines)
-            @($Lines | Where-Object { $_ -match '"Copied \(|"Deleted"|Queue (copy|delete)|- Path[12]\s+(Deleting|File was deleted)' })
-        }
-
         function Set-CloudCreationTime {
             param([string]$File)
             (Get-Item -LiteralPath $File).CreationTimeUtc = [datetime]::new(2001, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
@@ -150,10 +145,14 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
         # longest listing name the tests are skipped instead of failing opaquely inside bisync.
         $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder([string]$TestDrive).ShortPath
         $script:Subst = $null
+        $inUse = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() })
         foreach ($l in @('Z', 'Y', 'X', 'W', 'V', 'U')) {
-            if (Test-Path -LiteralPath ($l + ':\')) { continue }
-            $null = & subst ($l + ':') $short 2>&1
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath ($l + ':\'))) { $script:Subst = $l + ':'; break }
+            if ($inUse -contains $l) { continue }   # never touch a letter that exists
+            try {
+                $null = & subst ($l + ':') $short 2>&1
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath ($l + ':\'))) { $script:Subst = $l + ':'; break }
+            }
+            catch { }   # this letter did not work: the next one, then the 8.3 spelling
         }
         $script:Root = $short
         if ($null -ne $script:Subst) { $script:Root = $script:Subst + '\' }
@@ -171,78 +170,81 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
             }
         }
 
-        # The throwaway remotes.
-        $script:Cloud = Join-Path $script:Root 'cloud'
-        New-Item -ItemType Directory -Path $script:Cloud -Force | Out-Null
-        $r = Invoke-TestRclone @('config', 'create', 'pikpak', 'alias', ('remote=' + $script:Cloud), '--non-interactive')
-        $r.ExitCode | Should -Be 0
-        $r = Invoke-TestRclone @('config', 'create', 'private', 'crypt', 'remote=pikpak:PC-Private',
-            'filename_encryption=standard', 'directory_name_encryption=true', 'password=testpw', 'password2=testsalt',
-            '--obscure', '--non-interactive')
-        $r.ExitCode | Should -Be 0
-        $r = Invoke-TestRclone @('listremotes')
-        @($r.Output | Where-Object { $_ } | Sort-Object) | Should -Be @('pikpak:', 'private:')
+        if (-not $script:SkipReason) {
+            # The throwaway remotes.
+            $script:Cloud = Join-Path $script:Root 'cloud'
+            New-Item -ItemType Directory -Path $script:Cloud -Force | Out-Null
+            $r = Invoke-TestRclone @('config', 'create', 'pikpak', 'alias', ('remote=' + $script:Cloud), '--non-interactive')
+            $r.ExitCode | Should -Be 0
+            $r = Invoke-TestRclone @('config', 'create', 'private', 'crypt', 'remote=pikpak:PC-Private',
+                'filename_encryption=standard', 'directory_name_encryption=true', 'password=testpw', 'password2=testsalt',
+                '--obscure', '--non-interactive')
+            $r.ExitCode | Should -Be 0
+            $r = Invoke-TestRclone @('listremotes')
+            @($r.Output | Where-Object { $_ } | Sort-Object) | Should -Be @('pikpak:', 'private:')
 
-        # The tree: Top (pair) > Lock (encrypted), Kept (pair) and Plain (not set up).
-        $script:Pc = Join-Path $script:Root 'pc'
-        $script:Top = Join-Path $script:Pc 'Top'
-        $script:Kept = Join-Path $script:Top 'Kept'
-        $script:Lock = Join-Path $script:Top 'Lock'
-        $script:Plain = Join-Path $script:Top 'Plain'
-        foreach ($d in @($script:Kept, $script:Lock, $script:Plain)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
-        Write-TestFile (Join-Path $script:Top 't.txt') 'top'
-        Write-TestFile (Join-Path $script:Kept 'k.txt') 'kept'
-        Write-TestFile (Join-Path $script:Lock 'l.txt') 'lock'
-        Write-TestFile (Join-Path $script:Plain 'p.txt') 'plain'
+            # The tree: Top (pair) > Lock (encrypted), Kept (pair) and Plain (not set up).
+            $script:Pc = Join-Path $script:Root 'pc'
+            $script:Top = Join-Path $script:Pc 'Top'
+            $script:Kept = Join-Path $script:Top 'Kept'
+            $script:Lock = Join-Path $script:Top 'Lock'
+            $script:Plain = Join-Path $script:Top 'Plain'
+            foreach ($d in @($script:Kept, $script:Lock, $script:Plain)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+            Write-TestFile (Join-Path $script:Top 't.txt') 'top'
+            Write-TestFile (Join-Path $script:Kept 'k.txt') 'kept'
+            Write-TestFile (Join-Path $script:Lock 'l.txt') 'lock'
+            Write-TestFile (Join-Path $script:Plain 'p.txt') 'plain'
 
-        $script:Ids = @{
-            Top = 'aaaaaaaa-1111-4111-8111-000000000001'
-            Kept = 'bbbbbbbb-2222-4222-8222-000000000002'
-            Lock = 'cccccccc-3333-4333-8333-000000000003'
+            $script:Ids = @{
+                Top = 'aaaaaaaa-1111-4111-8111-000000000001'
+                Kept = 'bbbbbbbb-2222-4222-8222-000000000002'
+                Lock = 'cccccccc-3333-4333-8333-000000000003'
+            }
+            $global = Join-Path $TestDrive 'filters.txt'
+            [IO.File]::WriteAllLines($global, [string[]]@('# global', '- Thumbs.db'), (New-Object Text.UTF8Encoding $false))
+            $script:StateDir = Join-Path $TestDrive 'state'
+            $script:CfgPath = Join-Path $TestDrive 'mirror.config.psd1'
+            $raw = @{
+                Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+                LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = $script:StateDir
+                GlobalFiltersFile = $global
+                HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
+                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+                Pairs = @(
+                    @{ Name = 'Top'; Local = $script:Top; Remote = (Get-PlainPlace -Path $script:Top); Priority = 1; Id = $script:Ids.Top },
+                    @{ Name = 'Kept'; Local = $script:Kept; Remote = (Get-PlainPlace -Path $script:Kept); Priority = 2; Id = $script:Ids.Kept }
+                )
+                PrivatePaths = @(
+                    @{ Path = $script:Lock; Name = 'Lock'; Id = $script:Ids.Lock }
+                )
+            }
+            @(Test-MirrorConfig -Config $raw) | Should -BeNullOrEmpty
+            [IO.File]::WriteAllText($script:CfgPath, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            # Confirm the encrypted folders the way the app does (Confirm-PrivatePaths -> Save-PrivateConfirmation).
+            Save-PrivateConfirmation -Config (Get-MirrorConfig -Path $script:CfgPath) | Should -BeTrue
+
+            # Where things land in PikPak (the alias root), before the change (plain Top) and after it (encrypted Top).
+            $mirror = Join-Path $script:Cloud 'PC-Mirror'
+            $script:PcPlace = Join-Path $mirror ((Get-PlainPlace -Path $script:Pc).Replace('/', '\'))
+            $script:TopPlace = Join-Path $script:PcPlace 'Top'
+            $script:EncTopPlace = Join-Path $script:PcPlace (Get-EncName 'Top')
+            $script:EncLock = Get-EncName 'Lock'
+            $script:EncPlain = Get-EncName 'Plain'
+            $script:BackupFile = Join-Path $mirror '.pikpak-sync-backup.json'
+            $script:TopOver = "private,remote='pikpak:PC-Mirror/{0}':Top" -f (Get-PlainPlace -Path $script:Pc)
+            $script:Now = Get-Date
+            $script:Big = New-Object string ([char]'x'), 20000
         }
-        $global = Join-Path $TestDrive 'filters.txt'
-        [IO.File]::WriteAllLines($global, [string[]]@('# global', '- Thumbs.db'), (New-Object Text.UTF8Encoding $false))
-        $script:StateDir = Join-Path $TestDrive 'state'
-        $script:CfgPath = Join-Path $TestDrive 'mirror.config.psd1'
-        $raw = @{
-            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
-            LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = $script:StateDir
-            GlobalFiltersFile = $global
-            HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
-            Pairs = @(
-                @{ Name = 'Top'; Local = $script:Top; Remote = (Get-PlainPlace -Path $script:Top); Priority = 1; Id = $script:Ids.Top },
-                @{ Name = 'Kept'; Local = $script:Kept; Remote = (Get-PlainPlace -Path $script:Kept); Priority = 2; Id = $script:Ids.Kept }
-            )
-            PrivatePaths = @(
-                @{ Path = $script:Lock; Name = 'Lock'; Id = $script:Ids.Lock }
-            )
-        }
-        @(Test-MirrorConfig -Config $raw) | Should -BeNullOrEmpty
-        [IO.File]::WriteAllText($script:CfgPath, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
-        # Confirm the encrypted folders the way the app does (Confirm-PrivatePaths -> Save-PrivateConfirmation).
-        Save-PrivateConfirmation -Config (Get-MirrorConfig -Path $script:CfgPath) | Should -BeTrue
-
-        # Where things land in PikPak (the alias root), before the change (plain Top) and after it (encrypted Top).
-        $mirror = Join-Path $script:Cloud 'PC-Mirror'
-        $script:PcPlace = Join-Path $mirror ((Get-PlainPlace -Path $script:Pc).Replace('/', '\'))
-        $script:TopPlace = Join-Path $script:PcPlace 'Top'
-        $script:EncTopPlace = Join-Path $script:PcPlace (Get-EncName 'Top')
-        $script:EncLock = Get-EncName 'Lock'
-        $script:EncPlain = Get-EncName 'Plain'
-        $script:BackupFile = Join-Path $mirror '.pikpak-sync-backup.json'
-        $script:TopOver = "private,remote='pikpak:PC-Mirror/{0}':Top" -f (Get-PlainPlace -Path $script:Pc)
-        $script:Now = Get-Date
-        $script:Big = New-Object string ([char]'x'), 20000
     }
 
     AfterAll {
         $script:TreeCryptCache = $null
-        if ($script:Subst) { $null = & subst $script:Subst /D 2>&1 }
+        # The environment first, so a failing cleanup below can never skip the restore.
         Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
         if ($script:SavedEnv) {
             foreach ($k in @($script:SavedEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedEnv[$k] }
         }
+        if ($script:Subst) { try { $null = & subst $script:Subst /D 2>&1 } catch { } }
     }
 
     It 'run 1 syncs everything' {
@@ -452,5 +454,76 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
         @((Get-MirrorState -StateDir $script:StateDir).PendingOldCopies.Keys) | Should -BeNullOrEmpty
         Assert-MovedToEncryptedTop
         Assert-RegionsMeasureEqual -Config (Get-MirrorConfig -Path $script:CfgPath) -Expect @('private:Top', 'Kept')
+    }
+
+    It 'a stopped and a never-synced set-up folder inside the converted folder: moved or skipped, never uploaded, never in the purged place' {
+        if ($script:SkipReason) { Set-ItResult -Skipped -Because $script:SkipReason; return }
+        Assert-ThrowawayConfig
+        # Top2 (pair) > Stopped (pair, synced, then stopped) and Fresh (pair, configured, never on the PC nor in PikPak).
+        $top2 = Join-Path $script:Pc 'Top2'
+        $stopped = Join-Path $top2 'Stopped'
+        $fresh = Join-Path $top2 'Fresh'
+        New-Item -ItemType Directory -Path $stopped -Force | Out-Null
+        Write-TestFile (Join-Path $top2 't2.txt') 'top two'
+        Write-TestFile (Join-Path $stopped 's.txt') 'stopped'
+        $raw = Get-RawMirrorConfig -Path $script:CfgPath
+        $raw.Pairs = @(@($raw.Pairs) + @(
+                @{ Name = 'Top2'; Local = $top2; Remote = (Get-PlainPlace -Path $top2); Priority = 1; Id = 'dddddddd-4444-4444-8444-000000000004' },
+                @{ Name = 'Stopped'; Local = $stopped; Remote = (Get-PlainPlace -Path $stopped); Priority = 2; Id = 'eeeeeeee-5555-4555-8555-000000000005' }))
+        [IO.File]::WriteAllText($script:CfgPath, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        # two days on: the budget test left today's and tomorrow's budget used up
+        $now = (Get-Date).AddDays(2)
+        $r0 = Invoke-MirrorRun -Config (Get-MirrorConfig -Path $script:CfgPath) -Now $now
+        @($r0.Errors) | Should -BeNullOrEmpty
+        @($r0.Ran) | Should -Contain 'Top2'
+        $place2 = Join-Path $script:PcPlace 'Top2'
+        $encPlace2 = Join-Path $script:PcPlace (Get-EncName 'Top2')
+        $cloudStopped = Join-Path $place2 'Stopped\s.txt'
+        [IO.File]::ReadAllText($cloudStopped) | Should -BeExactly 'stopped'
+        Set-CloudCreationTime $cloudStopped
+
+        # Stop it (own flag, as folders.stop sets it), add Fresh, and change the PC folder of the stopped one.
+        $raw = Get-RawMirrorConfig -Path $script:CfgPath
+        @($raw.Pairs | Where-Object { $_.Name -eq 'Stopped' })[0]['Stopped'] = $true
+        $raw.Pairs = @(@($raw.Pairs) + @(@{ Name = 'Fresh'; Local = $fresh; Remote = (Get-PlainPlace -Path $fresh); Priority = 3; Id = 'ffffffff-6666-4666-8666-000000000006' }))
+        [IO.File]::WriteAllText($script:CfgPath, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        Write-TestFile (Join-Path $stopped 'pc-new.txt') 'only on the PC'
+        Test-Path -LiteralPath $fresh | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $place2 'Fresh') | Should -BeFalse
+
+        $r = Invoke-MirrorFolderConversion -ConfigPath $script:CfgPath -Path $top2 -To encrypted -DeleteOldCopy -Now $now
+        $r.Changed | Should -BeTrue -Because $r.Message
+        $r.OldCopyDeleted | Should -BeTrue -Because $r.Message
+        # The only problem the first sync reports is Fresh's own: its PC folder is missing (a region of its own below the
+        # encrypted Top2, skipped as in every run). It is not an error of the change, which went through.
+        $r.Message | Should -BeLike '*reported a problem: the folder was not found on this PC*'
+
+        # Stopped moved server-side below the encrypted Top2: same bytes, creation time kept, nothing new uploaded
+        $movedStopped = Join-Path $encPlace2 'Stopped\s.txt'
+        [IO.File]::ReadAllText($movedStopped) | Should -BeExactly 'stopped'
+        (Get-Item -LiteralPath $movedStopped).CreationTimeUtc.Year | Should -Be 2001
+        Test-Path -LiteralPath (Join-Path $encPlace2 'Stopped\pc-new.txt') | Should -BeFalse
+        # the purged old place is gone and Stopped is not in it; Top2 itself was uploaded encrypted
+        Test-Path -LiteralPath $place2 | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $encPlace2 (Get-EncName 't2.txt')) -PathType Leaf | Should -BeTrue
+        # Fresh: no error, nothing of it in PikPak (old or new place), the PC has none either
+        Test-Path -LiteralPath (Join-Path $encPlace2 'Fresh') | Should -BeFalse
+        Test-Path -LiteralPath $fresh | Should -BeFalse
+        # kinds and flags: Top2 encrypted; Stopped still a stopped pair; Fresh still a pair with its Id
+        $after = Get-RawMirrorConfig -Path $script:CfgPath
+        @($after.PrivatePaths | ForEach-Object { $_.Path }) | Should -Contain $top2
+        $st = @($after.Pairs | Where-Object { $_.Name -eq 'Stopped' })
+        $st.Count | Should -Be 1
+        [bool]$st[0]['Stopped'] | Should -BeTrue
+        $st[0]['Id'] | Should -BeExactly 'eeeeeeee-5555-4555-8555-000000000005'
+        $fr = @($after.Pairs | Where-Object { $_.Name -eq 'Fresh' })
+        $fr.Count | Should -Be 1
+        $fr[0]['Id'] | Should -BeExactly 'ffffffff-6666-4666-8666-000000000006'
+        [bool]$fr[0]['Stopped'] | Should -BeFalse
+        @($after.Pairs | Where-Object { $_.Name -eq 'Top2' }) | Should -BeNullOrEmpty
+        # the PC folders are unchanged
+        [IO.File]::ReadAllText((Join-Path $stopped 'pc-new.txt')) | Should -BeExactly 'only on the PC'
+        [IO.File]::ReadAllText((Join-Path $stopped 's.txt')) | Should -BeExactly 'stopped'
+        @((Get-MirrorState -StateDir $script:StateDir).PendingOldCopies.Keys) | Should -BeNullOrEmpty
     }
 }
