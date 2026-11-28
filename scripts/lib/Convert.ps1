@@ -2,18 +2,23 @@
 # Windows PowerShell 5.1 compatible. Requires Config, RcloneArgs, State, Runtime, Run, Status, ConfigWriter.
 # This file is kept ASCII; non-ASCII characters are built with [char].
 #
-# The job (Invoke-MirrorFolderConversion), for one folder:
-#   1. sync it a last time in its old form (Invoke-MirrorRun -OnlyFolders); anything but a clean success stops
-#      the job with nothing changed;
-#   2. save the new config and record the encrypted-folder confirmation for it; an encrypted folder that becomes
-#      part of its synced folder again loses its .pikpak-encrypted.json (else no old copy is deleted);
-#   3. forget the old form's sync state (state entry, notification memory, filter file, bisync listings);
-#   4. when asked, delete the old copy in PikPak with `rclone purge` (exactly that folder, never a root);
-#   5. sync the new form (Invoke-MirrorRun -OnlyFolders).
-# Steps 2 to 4 hold the sync lock, so no run can start between the switch and the forgetting.
+# The job (Invoke-MirrorFolderConversion), for one folder (D2; nothing is deleted before the new copy is verified):
+#   1. plan (Get-FolderConversionPlan, no PikPak request), the new settings checked, the old and new raw places;
+#   2. PikPak's free space must hold the upload (the folder without the set-up folders inside, which are moved) plus
+#      $script:ConversionSpaceMarginBytes;
+#   3. the last sync of every region the change touches (LastSyncKeys); anything but a clean run changes nothing;
+#   4.-8. under the sync lock: the set-up folders inside are moved server-side to their new places (moved back on
+#      any failure), the new config is saved, the new kind's marker and ID file are written, the sync state is
+#      updated and the old copy recorded as pending (State.PendingOldCopies);
+#   9. the folder-list backup is published;
+#  10. the first sync of the touched regions (NewSyncKeys); a run deletes the old copy once it is verified
+#      (Invoke-PendingOldCopyDeletes, step 5b of Invoke-MirrorRun), this one or a later one.
+# Log lines name the folder by its config Id only.
 
 # Seconds the job waits for the sync lock after the last sync (a scheduled run may start in between).
 $script:ConversionLockWaitSeconds = 30
+# Free space PikPak must keep beyond the bytes a change of kind uploads (D7).
+$script:ConversionSpaceMarginBytes = 128MB
 
 function Get-BisyncSessionName {
     # The base name rclone bisync gives a folder pair's files in its workdir (<base>.path1.lst, .path2.lst,
@@ -421,9 +426,10 @@ function Clear-FolderSyncState {
         Remove-Item -LiteralPath $filter -Force -ErrorAction Stop
         $done.Add('filter ' + $filter)
     }
-    $session = Get-BisyncSessionName -Local ([string]$Folder.Local) -RemotePath ([string]$Folder.RemotePath)
-    $keepSessions = @(@($KeepFolders | Where-Object { $_ }) | ForEach-Object { Get-BisyncSessionName -Local ([string]$_.Local) -RemotePath ([string]$_.RemotePath) })
-    if (@($keepSessions | Where-Object { $_ -ieq $session }).Count -eq 0) {
+    # rclone's own session name (an encrypted folder's is named after the crypt remote, Get-FolderSessionName).
+    $session = Get-FolderSessionName -Config $Config -Folder $Folder
+    $keepSessions = @(@($KeepFolders | Where-Object { $_ }) | ForEach-Object { Get-FolderSessionName -Config $Config -Folder $_ } | Where-Object { $_ })
+    if ($null -ne $session -and @($keepSessions | Where-Object { $_ -ieq $session }).Count -eq 0) {
         foreach ($n in @(Remove-BisyncListings -WorkDir (Join-Path $Config.StateDir 'bisync') -Session $session)) { $done.Add('listing ' + $n) }
     }
     $done.ToArray()
@@ -444,11 +450,125 @@ function Get-ConversionRunProblem {
     'the sync did not finish'
 }
 
+function Format-ConversionSize {
+    # A size for the owner: '{0:0.0} GB' (invariant culture) from 1 GB up, else whole MB ('{0} MB', at least 1).
+    param([Parameter(Mandatory)][long]$Bytes)
+    if ($Bytes -ge 1GB) { return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0} GB', ($Bytes / 1GB)) }
+    $mb = [long][math]::Round($Bytes / 1MB)
+    if ($mb -lt 1) { $mb = 1 }
+    [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} MB', $mb)
+}
+
+function Get-ConversionUploadBytes {
+    # The bytes a change of kind uploads (D7): `rclone size --json <Path>` through the global filters
+    # (--filter-from <GlobalFiltersFile>, matched ignoring case as the sync matches them), leaving out each PC path of
+    # -Exclude below -Path (--exclude /<rel>/**, first, so no global rule takes it back in: the set-up folders inside
+    # are moved, not uploaded). Throws 'size-failed: ...' (no path in the text).
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path, [string[]]$Exclude = @())
+    $base = (ConvertTo-MirrorPath $Path).TrimEnd('\')
+    $place = $base
+    if ($place -match '\A[A-Za-z]:\z') { $place += '\' }
+    $a = New-Object System.Collections.Generic.List[string]
+    foreach ($x in @('size', $place, '--json')) { $a.Add($x) }
+    foreach ($e in @(@($Exclude) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })) {
+        $p = (ConvertTo-MirrorPath ([string]$e)).TrimEnd('\')
+        if ($p.Length -le $base.Length + 1 -or -not $p.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $a.Add('--exclude'); $a.Add((ConvertTo-RcloneFilterPath -RelativePath $p.Substring($base.Length + 1)) + '/**')
+    }
+    $g = [string]$Config['GlobalFiltersFile']
+    if (-not [string]::IsNullOrWhiteSpace($g) -and [IO.File]::Exists($g)) { $a.Add('--filter-from'); $a.Add($g) }
+    $a.Add('--ignore-case')
+    $r = Invoke-RcloneOutput -Arguments $a.ToArray()
+    if ([int]$r.ExitCode -ne 0) { throw ('size-failed: exit {0}' -f $r.ExitCode) }
+    $o = $null
+    try { $o = ConvertFrom-Json -InputObject (@($r.Output) -join "`n") -ErrorAction Stop } catch { $o = $null }
+    $bytes = [long]0
+    if ($null -eq $o -or $null -eq $o.bytes -or -not [long]::TryParse([string]$o.bytes, [ref]$bytes)) { throw 'size-failed: unreadable rclone size output' }
+    $bytes
+}
+
+function Get-RemoteFreeBytes {
+    # PikPak's free space: `rclone about --json <Remote>:`, total - used. Throws 'about-failed: exit <n>' (or
+    # 'about-failed: unreadable output').
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $r = Invoke-RcloneOutput -Arguments @('about', '--json', ([string]$Config.Remote + ':'))
+    if ([int]$r.ExitCode -ne 0) { throw ('about-failed: exit {0}' -f $r.ExitCode) }
+    $json = (@($r.Output) -join "`n")
+    $i = $json.IndexOf('{'); $k = $json.LastIndexOf('}')
+    $o = $null
+    if ($i -ge 0 -and $k -gt $i) { try { $o = ConvertFrom-Json -InputObject $json.Substring($i, $k - $i + 1) -ErrorAction Stop } catch { $o = $null } }
+    $total = [long]0; $used = [long]0
+    if ($null -eq $o -or $null -eq $o.PSObject.Properties['total'] -or $null -eq $o.PSObject.Properties['used'] -or
+        -not [long]::TryParse([string]$o.total, [ref]$total) -or -not [long]::TryParse([string]$o.used, [ref]$used)) {
+        throw 'about-failed: unreadable output'
+    }
+    [long]($total - $used)
+}
+
+function Undo-ConversionInsideMoves {
+    # Internal: moves the set-up folders -Moved (moves Invoke-ReconcileMoves returned as Moved) back to where they were,
+    # in reverse order (flags swapped, the To spelled by the tree entries of -Config, the config before the change).
+    # The index is read and saved here. $true when every one went back.
+    param([Parameter(Mandatory)][hashtable]$Config, [object[]]$Moved = @(), [Parameter(Mandatory)][string]$LogFile)
+    $list = @(@($Moved) | Where-Object { $null -ne $_ })
+    if ($list.Count -eq 0) { return $true }
+    $back = @(for ($i = $list.Count - 1; $i -ge 0; $i--) {
+            $m = $list[$i]
+            @{ Id = [string]$m.Id; FromPath = [string]$m.ToPath; FromFlags = [string]$m.ToFlags; ToPath = [string]$m.ToPath; ToFlags = [string]$m.FromFlags; CaseOnly = $false }
+        })
+    $index = Get-IdIndex -Config $Config
+    $ok = $false
+    try {
+        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $back } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Config)
+        $ok = (@($r.Failed).Count -eq 0 -and @($r.Deferred).Count -eq 0 -and @($r.Dropped).Count -eq 0)
+    }
+    catch { $ok = $false }
+    finally { Save-IdIndex -Config $Config -Index $index }
+    $ok
+}
+
+function Move-ConversionInsideFolders {
+    # Moves the set-up folders inside the changed folder (-Plan's Moves, D8) server-side to their places under the new
+    # kind: Invoke-ReconcileMoves (FromPath = ToPath = Path, CaseOnly $false, To spelled by the tree entries of
+    # Plan.NewConfig) on the ID index. A source missing in PikPak (never synced) is dropped, no failure. On any Failed or
+    # Deferred move, the ones moved are moved back (Undo-ConversionInsideMoves). The index is saved in every case.
+    # -Config: the loaded config before the change. Returns @{ Ok [bool]; Moved [int]; Message (why not Ok, may name
+    # PC paths: for the toast, never the log); Done (the moves made, for an undo) }.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Plan, [Parameter(Mandatory)][string]$LogFile)
+    $moves = @(foreach ($p in @($Plan.Moves)) {
+            if ($null -eq $p) { continue }
+            @{ Id = [string]$p.Id; FromPath = [string]$p.Path; FromFlags = [string]$p.FromFlags; ToPath = [string]$p.Path; ToFlags = [string]$p.ToFlags; CaseOnly = $false }
+        })
+    if ($moves.Count -eq 0) { return @{ Ok = $true; Moved = 0; Message = $null; Done = @() } }
+    $index = Get-IdIndex -Config $Config
+    $r = $null
+    $err = $null
+    try {
+        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $moves } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Plan.NewConfig)
+    }
+    catch { $err = $_.Exception.GetType().Name }
+    finally { Save-IdIndex -Config $Config -Index $index }
+    if ($null -ne $err) { return @{ Ok = $false; Moved = 0; Message = ('the move failed ({0})' -f $err); Done = @() } }
+    $done = @(@($r.Moved) | Where-Object { $null -ne $_ })
+    if (@($r.Failed).Count -eq 0 -and @($r.Deferred).Count -eq 0) { return @{ Ok = $true; Moved = $done.Count; Message = $null; Done = $done } }
+    $msg = 'not every folder could be moved'
+    $f = @($r.Failed) | Select-Object -First 1
+    if ($null -ne $f -and -not [string]::IsNullOrEmpty([string]$f.Message)) { $msg = ([string]$f.Message).TrimEnd('.') }
+    if (-not (Undo-ConversionInsideMoves -Config $Config -Moved $done -LogFile $LogFile)) {
+        $msg += '; some of them could not be moved back, open PikPak Sync to sort it out'
+    }
+    @{ Ok = $false; Moved = $done.Count; Message = $msg; Done = @() }
+}
+
 function Invoke-MirrorFolderConversion {
     # Changes the folder at -Path to -To ('encrypted' | 'plain'); see the top of this file for the steps.
-    # Returns [pscustomobject]@{ Changed; OldCopyDeleted; Message } and sends one toast with Message.
-    # Before the config switch, an exception propagates (nothing was changed). After it, every outcome returns
-    # Changed = $true with a message that says what happened to the old copy and what failed, if anything.
+    # -DeleteOldCopy: record the old copy so that a run deletes it once the new copy is verified.
+    # Returns [pscustomobject]@{ Changed; OldCopyDeleted; OldCopyPending; Message } and sends one toast with Message
+    # (its log copy: 'Change of kind of folder Id <id>: changed|not changed'). Before the config switch, a refusal
+    # returns Changed = $false ('<Name> was not changed: <why>') and an unexpected exception propagates. After it, every
+    # outcome returns Changed = $true with a message that says what happened to the old copy and what failed.
     # -Now is the job's start time; each step runs at -Now plus the time elapsed since the start.
     [CmdletBinding()]
     param(
@@ -468,33 +588,69 @@ function Invoke-MirrorFolderConversion {
     $cfg = Get-MirrorConfig -Path $file
     $raw = Get-RawMirrorConfig -Path $file
     $sameFile = { [Convert]::ToBase64String($fileBefore) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) }
+    # Logs name the folder by its Id only (D12); a type, never an exception's text (it may hold a path).
+    $idText = 'unknown'
+    $log = { param($m) try { Write-MirrorLog -Config $cfg -Message ('Change of kind: folder Id {0} {1}' -f $idText, $m) } catch { } }
     $finish = {
-        param([bool]$Changed, [bool]$Deleted, [string]$Message)
-        Send-MirrorToast -Title $title -Message $Message -Config $cfg
-        [pscustomobject]@{ Changed = $Changed; OldCopyDeleted = $Deleted; Message = $Message }
+        param([bool]$Changed, [string]$Message, [bool]$Deleted, [bool]$Pending)
+        $word = 'not changed'
+        if ($Changed) { $word = 'changed' }
+        Send-MirrorToast -Title $title -Message $Message -Config $cfg -LogMessage ('Change of kind of folder Id {0}: {1}' -f $idText, $word)
+        [pscustomobject]@{ Changed = $Changed; OldCopyDeleted = $Deleted; OldCopyPending = $Pending; Message = $Message }
     }
-    $log = { param($m) try { Write-MirrorLog -Config $cfg -Message ('Change of kind: ' + $m) } catch { } }
-    if (-not (& $sameFile)) { return (& $finish $false $false ('{0} was not changed: the settings were being changed. Try again.' -f $Path)) }
-    try { $plan = Get-FolderConversionPlan -Config $raw -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy }
-    catch { return (& $finish $false $false ('{0} was not changed. {1}' -f $Path, $_.Exception.Message)) }
+    $name = $Path
+    $notChanged = { param($why) & $finish $false ('{0} was not changed: {1}' -f $name, $why) $false $false }
+
+    # 1. Plan, settings check, places.
+    if (-not (& $sameFile)) { return (& $notChanged 'the settings were being changed. Try again.') }
+    try { $plan = Get-FolderConversionPlan -Config $raw -Path $Path -To $To }
+    catch { return (& $notChanged $_.Exception.Message) }
+    $idText = [string]$plan.Id
     $name = [string]$plan.From.Name
-    $oldKey = [string]$plan.From.StateKey
-    $newKey = [string]$plan.NewStateKey
-    $target = [string]$plan.OldRemote
     $place = [string]$plan.OldCopyPlace
-    $notChanged = { param($why) & $finish $false $false ('{0} was not changed: {1}' -f $name, $why) }
-
+    $oldKind = [string]$plan.From.Kind
     $errs = @(Test-ConversionConfig -Config $plan.NewConfig)
-    if ($errs.Count -gt 0) { return (& $notChanged ('the new settings would not be valid ({0}).' -f ($errs -join ' '))) }
-    $oldFolder = @(Get-SyncFolders -Config $cfg | Where-Object { [string]$_.StateKey -ceq $oldKey }) | Select-Object -First 1
-    if ($null -eq $oldFolder) { return (& $notChanged 'it is not in the settings.') }
+    if ($errs.Count -gt 0) {
+        & $log 'not changed: the new settings would not be valid'
+        return (& $notChanged ('the new settings would not be valid ({0}).' -f ($errs -join ' ')))
+    }
+    try { $places = Resolve-ConversionPlaces -Config $cfg -Plan $plan }
+    catch {
+        & $log ('not changed: its places in PikPak could not be worked out ({0})' -f $_.Exception.GetType().Name)
+        return (& $notChanged "its place in PikPak couldn't be worked out. Try again later.")
+    }
 
-    # 1. Last sync in the old form.
-    $r1 = Invoke-MirrorRun -Config $cfg -Now (& $at) -OnlyFolders @($oldKey)
-    $why = Get-ConversionRunProblem -Result $r1 -Key $oldKey
-    if ($null -ne $why) { return (& $notChanged ('it could not be synced one last time ({0}).' -f $why)) }
+    # 2. Free space (D7): the new copy is uploaded before the old one is deleted.
+    $exclude = [string[]]@(@($plan.Moves) | Where-Object { $_ } | ForEach-Object { [string]$_.Path })
+    try {
+        $upload = Get-ConversionUploadBytes -Config $cfg -Path ([string]$plan.From.Local) -Exclude $exclude
+        $free = Get-RemoteFreeBytes -Config $cfg
+    }
+    catch {
+        & $log ('not changed: the free space check failed ({0})' -f $_.Exception.GetType().Name)
+        return (& $notChanged "PikPak's free space couldn't be checked. Try again.")
+    }
+    $need = [long]$upload + [long]$script:ConversionSpaceMarginBytes
+    if ([long]$free -lt $need) {
+        & $log ('not changed: not enough free space in PikPak ({0} bytes free, {1} needed)' -f $free, $need)
+        return (& $notChanged ('there is not enough free space in PikPak ({0} free, {1} needed: the new copy is uploaded before the old one is deleted). Free up space in PikPak first.' -f
+                (Format-ConversionSize -Bytes $free), (Format-ConversionSize -Bytes $need)))
+    }
 
-    # 2.-4. under the sync lock: no run can start between the switch and the forgetting.
+    # 3. Last sync of every region the change touches (D11).
+    $lastKeys = [string[]]@(@($plan.LastSyncKeys) | Where-Object { $_ })
+    if ($lastKeys.Count -gt 0) {
+        $r1 = Invoke-MirrorRun -Config $cfg -Now (& $at) -OnlyFolders $lastKeys
+        foreach ($k in $lastKeys) {
+            $why = Get-ConversionRunProblem -Result $r1 -Key $k
+            if ($null -ne $why) {
+                & $log 'not changed: the last sync did not finish cleanly'
+                return (& $notChanged ('it could not be synced one last time ({0}).' -f $why))
+            }
+        }
+    }
+
+    # 4.-8. Under the sync lock: no run can start between the moves, the switch and the state.
     $lock = $null
     $deadline = (Get-Date).AddSeconds([int]$script:ConversionLockWaitSeconds)
     while ($true) {
@@ -502,142 +658,185 @@ function Invoke-MirrorFolderConversion {
         if ($null -ne $lock -or (Get-Date) -ge $deadline) { break }
         Start-Sleep -Milliseconds 500
     }
-    if ($null -eq $lock) { return (& $notChanged 'a sync started in the meantime. Try again when it has finished.') }
+    if ($null -eq $lock) {
+        & $log 'not changed: a sync started in the meantime'
+        return (& $notChanged 'a sync started in the meantime. Try again when it has finished.')
+    }
     $switched = $false
-    $deleted = $false
-    $copyText = $null
+    $moved = 0
+    $markerProblem = $null
+    $cleaned = $false
+    $recorded = $false
     $problems = New-Object System.Collections.Generic.List[string]
     $newCfg = $null
-    $cleaned = $false
-    $markerLeft = $null
     try {
-        if (-not (& $sameFile)) { return (& $notChanged 'the settings were changed in the meantime. Try again.') }
-        # 2. Switch the config.
-        $errs = @(Save-MirrorConfig -Path $ConfigPath -Config $plan.NewConfig)
-        if ($errs.Count -gt 0) { return (& $notChanged ('the new settings could not be saved ({0}).' -f ($errs -join ' '))) }
-        $switched = $true
-        & $log ('{0} switched from {1} to {2} ({3})' -f $name, $oldKey, $newKey, $Path)
-
-        # 2. (cont.) An encrypted folder that becomes part of its synced folder again loses its encrypted ID file
-        # now: that synced folder leaves out every folder that has one (--exclude-if-present), so with the file
-        # its files would never reach PikPak readable, and the old copy must not be deleted then.
-        if ($plan.NewIsExisting) {
-            $encFile = Join-Path ([string]$plan.From.Local) (Get-FolderMarkerName -Kind 'private')
-            try {
-                if (Remove-FolderMarkerFile -Path ([string]$plan.From.Local) -Kind 'private') { & $log ('{0} removed {1}' -f $name, $encFile) }
+        if (-not (& $sameFile)) {
+            & $log 'not changed: the settings were changed in the meantime'
+            return (& $notChanged 'the settings were changed in the meantime. Try again.')
+        }
+        # 5. The set-up folders inside keep their kind and are moved in PikPak (D8), not uploaded again.
+        $done = @()
+        $mlog = $null
+        if (@($plan.Moves | Where-Object { $_ }).Count -gt 0) {
+            $mlog = New-RunLogFile -Context @{ StateDir = $cfg.StateDir; Now = (& $at); LogCounter = 0 } -Label 'convert-moves'
+            $mv = Move-ConversionInsideFolders -Config $cfg -Plan $plan -LogFile $mlog
+            if (-not $mv.Ok) {
+                & $log ('not changed: the folders set up inside it could not be moved in PikPak (log {0})' -f $mlog)
+                return (& $notChanged ("the folders set up inside it couldn't be moved in PikPak ({0}). Nothing was changed." -f $mv.Message))
             }
-            catch {
-                $markerLeft = $_.Exception.Message
-                & $log ('{0} removing {1} failed: {2}' -f $name, $encFile, $markerLeft)
-                $problems.Add(("The file {0} couldn't be deleted ({1}); delete it yourself, or '{2}' keeps leaving this folder out." -f $encFile, $markerLeft, $plan.NewName))
-            }
+            $moved = [int]$mv.Moved
+            $done = @($mv.Done)
+            & $log ('moved {0} set-up folder(s) inside it in PikPak' -f $moved)
         }
 
-        # 2. (cont.) Confirm the encrypted folders of the new config; 3. forget the old form's sync state (and any
-        # leftover state under the new form's key when the new entry is new).
+        # 6. Switch the config.
+        $saveErr = $null
         try {
-            $newCfg = Get-MirrorConfig -Path $ConfigPath
+            $errs = @(Save-MirrorConfig -Path $ConfigPath -Config $plan.NewConfig)
+            if ($errs.Count -gt 0) { $saveErr = ($errs -join ' ') }
+        }
+        catch { $saveErr = $_.Exception.Message }
+        if ($null -ne $saveErr) {
+            & $log 'not changed: the new settings could not be saved'
+            if ($done.Count -gt 0 -and -not (Undo-ConversionInsideMoves -Config $cfg -Moved $done -LogFile $mlog)) {
+                & $log ('moving the set-up folders inside it back failed (log {0})' -f $mlog)
+                $saveErr += '; the folders set up inside it could not all be moved back in PikPak, open PikPak Sync to sort it out'
+            }
+            return (& $notChanged ('the new settings could not be saved ({0}).' -f $saveErr))
+        }
+        $switched = $true
+        $newKindWord = 'synced'
+        if ($plan.NewKind -eq 'private') { $newKindWord = 'encrypted' }
+        & $log ('switched to {0}' -f $newKindWord)
+
+        $newCfg = Get-MirrorConfig -Path $ConfigPath
+        $newFolders = @(Get-SyncFolders -Config $newCfg)
+        $newPath = [string]$plan.NewEntry['Local']
+        if ($plan.NewKind -eq 'private') { $newPath = [string]$plan.NewEntry['Path'] }
+        $newKey = Get-ConversionPathKey $newPath
+        $newItem = @($newFolders | Where-Object { [string]$_.Kind -eq $plan.NewKind -and (Get-ConversionPathKey ([string]$_.Local)) -ceq $newKey }) | Select-Object -First 1
+
+        # 7. The new kind's top marker (the other kind's deleted) and the ID file, before the first sync (D13).
+        $mfile = $newPath
+        try {
+            if ($null -eq $newItem) { throw 'the changed folder is not in the new settings' }
+            $mfile = Join-Path ([string]$newItem.Local) (Get-FolderMarkerName -Kind $plan.NewKind)
+            $null = Write-FolderMarker -Folder $newItem -Now (& $at)
+            $mfile = Join-Path ([string]$newItem.Local) (Get-DirectoryIdFileName)
+            $null = Write-DirectoryId -Path ([string]$newItem.Local) -Id ([string]$plan.Id) -Kind $plan.NewKind -Set $true
+        }
+        catch {
+            $markerProblem = @{ File = $mfile; Type = $_.Exception.GetType().Name }
+            & $log ('writing its marker or ID file failed ({0})' -f $markerProblem.Type)
+        }
+
+        # 8. State: confirmation, the old state forgotten, every touched region resynced, the pending old copy.
+        try {
             $state = Get-MirrorState -StateDir $newCfg.StateDir
             $state.PrivateConfirmedHash = Get-PrivatePathsHash -Config $newCfg
-            Save-MirrorState -StateDir $newCfg.StateDir -State $state
-            $newFolders = @(Get-SyncFolders -Config $newCfg)
-            $forget = @($oldFolder)
-            if (-not $plan.NewIsExisting) {
-                $f = @($newFolders | Where-Object { [string]$_.StateKey -ceq $newKey }) | Select-Object -First 1
-                if ($null -ne $f) { $forget += $f }
-            }
-            $done = New-Object System.Collections.Generic.List[string]
+            $forget = New-Object System.Collections.Generic.List[object]
+            if ([string]$plan.OldRegionKey -ieq [string]$plan.From.StateKey) { $forget.Add($plan.From) }
+            if ($null -ne $newItem -and [string]$plan.NewRegionKey -ieq [string]$newItem.StateKey) { $forget.Add($newItem) }
+            $forgot = 0
             foreach ($f in $forget) {
                 $keep = @($newFolders | Where-Object { [string]$_.StateKey -cne [string]$f.StateKey })
-                foreach ($d in @(Clear-FolderSyncState -Config $newCfg -State $state -Folder $f -KeepFolders $keep)) { $done.Add($d) }
+                $forgot += @(Clear-FolderSyncState -Config $newCfg -State $state -Folder $f -KeepFolders $keep).Count
+            }
+            foreach ($k in @($plan.NewSyncKeys)) {
+                $it = @($newFolders | Where-Object { [string]$_.StateKey -ieq [string]$k }) | Select-Object -First 1
+                $sk = [string]$k
+                if ($null -ne $it) { $sk = [string]$it.StateKey }
+                $ps = $state.Pairs[$sk]
+                if ($null -eq $ps) { $ps = @{ Seeded = $false; FilterHash = $null; Identity = $null; LastExit = $null; LastRun = $null }; $state.Pairs[$sk] = $ps }
+                $ps['ResyncPending'] = $true
+                # The new mapping is the one expected: no "mapping changed" toast at the first sync.
+                if ($null -ne $it) { try { $ps['Identity'] = Get-FolderIdentity -Folder $it } catch { } }
+            }
+            # A pending old copy at the new place is the folder's live copy now (changed back): never delete it.
+            Remove-PendingOldCopy -State $state -Raw ([string]$places.NewRaw)
+            if ($DeleteOldCopy -and $null -eq $markerProblem -and [string]$places.OldRaw -ine [string]$places.NewRaw) {
+                Add-PendingOldCopy -State $state -Raw ([string]$places.OldRaw) -Id ([string]$plan.Id) -Name ([string]$plan.NewName) -Kind $oldKind -Now (& $at)
+                $recorded = $true
             }
             Save-MirrorState -StateDir $newCfg.StateDir -State $state
-            if ($done.Count -gt 0) { & $log ('{0} forgot {1}' -f $name, ($done.ToArray() -join ', ')) }
+            if ($forgot -gt 0) { & $log ('forgot {0} item(s) of its old sync state' -f $forgot) }
+            if ($recorded) { & $log 'old copy recorded: deleted once the new copy is verified' }
             $cleaned = $true
         }
         catch {
-            & $log ('{0} clearing the old sync state failed: {1}' -f $name, $_.Exception.Message)
+            $recorded = $false
+            & $log ('updating the sync state failed ({0})' -f $_.Exception.GetType().Name)
             $problems.Add(('Clearing the old sync state failed ({0}).' -f $_.Exception.Message))
-        }
-
-        # 4. Delete the old copy when asked: only after a clean switch, and only the folder step 1 synced.
-        if ($DeleteOldCopy) {
-            $refused = $null
-            if (-not $cleaned) { $refused = 'the old sync state could not be cleared' }
-            elseif ($null -ne $markerLeft) { $refused = 'its encrypted ID file could not be deleted, so the synced folder would not upload it' }
-            else {
-                try {
-                    if ([string]$oldFolder.RemotePath -cne $target) { throw 'the last sync used another PikPak folder' }
-                    $checked = Assert-ConversionPurgeTarget -Config $newCfg -Folder $plan.From -KeepFolders $newFolders
-                    if ($checked -cne $target) { throw 'the old copy is not the folder the last sync used' }
-                }
-                catch { $refused = $_.Exception.Message }
-            }
-            if ($null -ne $refused) {
-                & $log ('{0} old copy {1} not deleted: {2}' -f $name, $target, $refused)
-                $copyText = 'The old copy {0} was not deleted because {1}; delete it in PikPak yourself.' -f $place, $refused
-            }
-            else {
-                try {
-                    $ctx = @{ StateDir = $newCfg.StateDir; Now = (& $at); LogCounter = 0 }
-                    $plog = New-RunLogFile -Context $ctx -Label ('purge-' + ($oldKey -replace ':', '-'))
-                    & $log ('{0} deleting the old copy {1} (rclone purge, log {2})' -f $name, $target, $plog)
-                    $p = Invoke-Rclone -Arguments @(New-PurgeArgs -Target $target -LogFile $plog)
-                    & $log ('{0} delete of {1} ended with exit {2}' -f $name, $target, $p.ExitCode)
-                    if ($p.ExitCode -eq 0) {
-                        $deleted = $true
-                        $copyText = "The old copy {0} was deleted; it is in PikPak's trash." -f $place
-                    }
-                    elseif ($p.ExitCode -eq 3) {
-                        $deleted = $true
-                        $copyText = 'There was no old copy {0} to delete.' -f $place
-                    }
-                    else {
-                        $copyText = 'The old copy {0} could not be deleted (rclone exit {1}, see {2}); delete it in PikPak yourself.' -f $place, $p.ExitCode, $plog
-                    }
-                }
-                catch {
-                    & $log ('{0} delete of {1} failed: {2}' -f $name, $target, $_.Exception.Message)
-                    $copyText = 'The old copy {0} may not have been deleted: the delete failed ({1}). Check PikPak and delete it yourself if it is still there.' -f $place, $_.Exception.Message
-                }
-            }
         }
     }
     catch {
         if (-not $switched) { throw }
-        & $log ('{0} failed after the switch: {1}' -f $name, $_.Exception.Message)
+        & $log ('failed after the switch ({0})' -f $_.Exception.GetType().Name)
         $problems.Add(('Something failed after the switch ({0}).' -f $_.Exception.Message))
     }
     finally { Exit-MirrorLock -Handle $lock }
-    if ($null -eq $copyText) {
-        if ($DeleteOldCopy) { $copyText = 'The old copy {0} was not deleted; delete it in PikPak yourself.' -f $place }
-        else { $copyText = 'The old copy is still {0}.' -f $place }
-    }
 
-    # 5. First sync in the new form.
+    # 9. The folder-list backup (D14): it must not keep the path of a folder that is now encrypted.
+    $bcfg = $newCfg
+    if ($null -eq $bcfg) { $bcfg = $cfg }
+    try {
+        $b = Publish-ConfigBackup -ConfigPath $ConfigPath -Config $bcfg -Now (& $at)
+        if ($null -ne $b -and -not [string]::IsNullOrEmpty([string]$b.Error)) { & $log 'folder list backup not uploaded; it is tried again later' }
+    }
+    catch { & $log ('folder list backup failed ({0})' -f $_.Exception.GetType().Name) }
+
+    # 10. First sync of the touched regions; its step 5b deletes the old copy once verified.
     $kindWord = 'normal'
     if ($plan.NewKind -eq 'private') { $kindWord = 'encrypted' }
+    $newKeys = [string[]]@(@($plan.NewSyncKeys) | Where-Object { $_ })
     if (-not $cleaned) {
         # The old state was not cleared: a run now could treat the folder with stale state. It waits for the next sync.
         $syncText = 'The first {0} sync did not run because the old sync state could not be cleared; it runs at the next sync.' -f $kindWord
     }
-    else { try {
-        if ($null -eq $newCfg) { $newCfg = Get-MirrorConfig -Path $ConfigPath }
-        $r5 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders @($newKey)
-        $ranIt = @(@($r5.Ran) | Where-Object { [string]$_ -ieq $newKey }).Count -gt 0
-        $noErr = @(@($r5.Errors) | Where-Object { $_ }).Count -eq 0
-        if ($ranIt -and $noErr) { $syncText = 'It was synced in its new form.' }
-        elseif (@($r5.Skipped) -contains 'locked') { $syncText = ('The first {0} sync did not run (a sync is running); it runs at the next sync.' -f $kindWord) }
-        elseif (@($r5.Skipped) -contains 'budget' -and $noErr) { $syncText = 'Its upload continues at the next syncs (transfer limit).' }
-        else { $syncText = 'The first {0} sync reported a problem: {1}' -f $kindWord, (Get-ConversionRunProblem -Result $r5 -Key $newKey) }
+    else {
+        try {
+            if ($null -eq $newCfg) { $newCfg = Get-MirrorConfig -Path $ConfigPath }
+            $syncText = 'It was synced in its new form.'
+            if ($newKeys.Count -gt 0) {
+                $r2 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders $newKeys
+                $probs = @(@(foreach ($k in $newKeys) { Get-ConversionRunProblem -Result $r2 -Key $k }) | Where-Object { $null -ne $_ })
+                $noErr = @(@($r2.Errors) | Where-Object { $_ }).Count -eq 0
+                if ($probs.Count -eq 0) { $syncText = 'It was synced in its new form.' }
+                elseif (@($r2.Skipped) -contains 'locked') { $syncText = ('The first {0} sync did not run (a sync is running); it runs at the next sync.' -f $kindWord) }
+                elseif (@($r2.Skipped) -contains 'budget' -and $noErr) { $syncText = 'Its upload continues at the next syncs (transfer limit).' }
+                else { $syncText = 'The first {0} sync reported a problem: {1}' -f $kindWord, $probs[0] }
+            }
+        }
+        catch {
+            & $log ('first sync in the new form failed ({0})' -f $_.Exception.GetType().Name)
+            $syncText = 'The first {0} sync did not run ({1}); it runs at the next sync.' -f $kindWord, $_.Exception.Message
+        }
     }
-    catch {
-        & $log ('{0} first sync in the new form failed: {1}' -f $name, $_.Exception.Message)
-        $syncText = 'The first {0} sync did not run ({1}); it runs at the next sync.' -f $kindWord, $_.Exception.Message
-    } }
 
-    if ($plan.NewIsExisting) { $kindText = "{0} is no longer encrypted; it is part of the synced folder '{1}' again." -f $name, $plan.NewName }
-    elseif ($plan.NewKind -eq 'private') {
+    # The old copy, from the state after the first sync.
+    $deleted = $false
+    $pending = $false
+    if ($recorded) {
+        $pending = $true
+        try {
+            $st = Get-MirrorState -StateDir $cfg.StateDir
+            $pending = ($null -ne $st.PendingOldCopies -and $st.PendingOldCopies.ContainsKey(([string]$places.OldRaw).ToLowerInvariant()))
+            $deleted = -not $pending
+        }
+        catch { $pending = $true }
+    }
+    if ($null -ne $markerProblem -and $DeleteOldCopy) {
+        $copyText = "The old copy {0} was not deleted because {1} couldn't be written ({2}); fix that file, then delete the old copy in PikPak yourself." -f $place, $markerProblem.File, $markerProblem.Type
+    }
+    elseif ($deleted) { $copyText = "The old copy {0} was deleted after the new copy was checked; it is in PikPak's trash." -f $place }
+    elseif ($pending) { $copyText = 'The old copy {0} is deleted once the new copy is complete and checked; the upload continues at the next syncs.' -f $place }
+    elseif ($DeleteOldCopy -and -not $cleaned) { $copyText = 'The old copy {0} was not deleted because the old sync state could not be cleared; delete it in PikPak yourself.' -f $place }
+    else { $copyText = 'The old copy is still {0}.' -f $place }
+    if ($null -ne $markerProblem -and -not $DeleteOldCopy) {
+        $problems.Add(("{0} couldn't be written ({1}); fix that file." -f $markerProblem.File, $markerProblem.Type))
+    }
+
+    if ($plan.NewKind -eq 'private') {
         $kindText = '{0} is now an encrypted folder.' -f $name
         if ($plan.NewName -cne $name) { $kindText = "{0} is now an encrypted folder (named '{1}')." -f $name, $plan.NewName }
     }
@@ -645,7 +844,14 @@ function Invoke-MirrorFolderConversion {
         $kindText = '{0} is now a synced folder, readable in PikPak.' -f $name
         if ($plan.NewName -cne $name) { $kindText = "{0} is now a synced folder (named '{1}'), readable in PikPak." -f $name, $plan.NewName }
     }
-    & $finish $true $deleted ((@($kindText, $copyText) + @($problems.ToArray()) + @($syncText)) -join ' ')
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add($kindText)
+    if (-not [string]::IsNullOrEmpty([string]$plan.Note)) { $parts.Add([string]$plan.Note) }
+    if ($moved -gt 0) { $parts.Add(('{0} folder(s) set up inside it kept their kind and were moved in PikPak, not uploaded again.' -f $moved)) }
+    $parts.Add($copyText)
+    foreach ($p in $problems) { $parts.Add($p) }
+    $parts.Add($syncText)
+    & $finish $true ($parts.ToArray() -join ' ') $deleted $pending
 }
 
 # ----- Old copies: deleted once the new copy is verified ------------------------------------------------------------

@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$Path,
     # 'encrypted' makes a synced folder encrypted; 'plain' makes an encrypted folder a normal synced folder.
     [Parameter(Mandatory)][ValidateSet('encrypted', 'plain')][string]$To,
-    # Delete the old copy in PikPak (it goes to PikPak's trash) once the change is saved.
+    # Delete the old copy in PikPak (it goes to PikPak's trash) once the new copy is complete and checked.
     [switch]$DeleteOldCopy
 )
 
@@ -24,14 +24,17 @@ try {
     $result = Invoke-MirrorFolderConversion -ConfigPath $ConfigPath -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy -Now (Get-Date)
 }
 catch {
+    # The toast names the folder; the log keeps only the exception's type (an encrypted folder's path or name must
+    # never reach the log).
     $text = 'Changing {0} stopped: {1}' -f $Path, $_.Exception.Message
-    try { if ($null -ne $config) { Write-MirrorLog -Config $config -Message $text } } catch { }
-    try { Send-MirrorToast -Title $script:MirrorToastTitle -Message $text -Config $config } catch { }
+    $logText = 'Change of kind stopped ({0})' -f $_.Exception.GetType().Name
+    try { if ($null -ne $config) { Write-MirrorLog -Config $config -Message $logText } } catch { }
+    try { Send-MirrorToast -Title $script:MirrorToastTitle -Message $text -Config $config -LogMessage $logText } catch { }
     Write-Error $text -ErrorAction Continue
     exit 1
 }
 
-try { Write-MirrorLog -Config $config -Message ('Change of kind finished: ' + $result.Message) } catch { }
+# The job's toast already logged its outcome by folder Id.
 Write-Output $result.Message
 if ($result.Changed) { exit 0 }
 exit 1

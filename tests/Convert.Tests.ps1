@@ -316,6 +316,24 @@ Describe 'Get-FolderConversionPlan' {
         (@($p.NewConfig.Pairs | Where-Object { $_.Name -eq 'Kept' })[0]).Stopped | Should -BeTrue
     }
 
+    It 'moves a set-up folder inside that is missing on the PC too (Review Focus 3)' {
+        $root = New-TestRoot
+        $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Gone'; Dir = 'Docs\Gone' }) `
+            -PrivatePaths @(@{ Name = 'Lost'; Dir = 'Docs\Lost' })
+        $ids = Add-Ids $raw
+        Remove-Item -LiteralPath (Join-Path $root 'watch\Docs\Gone') -Recurse -Force
+        Remove-Item -LiteralPath (Join-Path $root 'watch\Docs\Lost') -Recurse -Force
+        $p = Get-FolderConversionPlan -Config $raw -Path (Join-Path $root 'watch\Docs') -To 'encrypted'
+        $m = @($p.Moves)
+        @($m | ForEach-Object { $_.Path }) | Should -Be @((Join-Path $root 'watch\Docs\Gone'), (Join-Path $root 'watch\Docs\Lost'))
+        @($m | ForEach-Object { $_.Id }) | Should -Be @($ids['Gone'], $ids['Lost'])
+        $base = '0' * ((Get-PlainPlace -Path (Join-Path $root 'watch\Docs')).Split('/').Count - 2)
+        $m[0].FromFlags | Should -BeExactly ($base + '00')
+        $m[0].ToFlags | Should -BeExactly ($base + '10')
+        $m[1].FromFlags | Should -BeExactly ($base + '01')
+        $m[1].ToFlags | Should -BeExactly ($base + '11')
+    }
+
     It 'keeps a folder that becomes nested in a folder of the same kind as an entry of its own (D9)' {
         $root = New-TestRoot
         $raw = New-RawConfig -Root $root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
@@ -999,524 +1017,518 @@ Describe 'Old copies' {
 }
 
 Describe 'Invoke-MirrorFolderConversion' {
-    AfterEach { $script:TreeCryptCache = $null }
-    BeforeEach {
-        # encrypted names from a fake cryptdecode (never real rclone): '<name>' -> 'enc-<name>'
-        Mock Invoke-RcloneOutput {
-            $i = [array]::IndexOf([string[]]$Arguments, '--')
-            [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
-        } -ParameterFilter { $Arguments[0] -eq 'cryptdecode' }
-        $script:TreeCryptCache = $null
-        $script:calls = New-Object System.Collections.Generic.List[object]
-        $script:toasts = New-Object System.Collections.Generic.List[string]
-        $script:responder = $null
-        Mock Invoke-Rclone {
-            $script:calls.Add([string[]]$Arguments)
-            $r = $null
-            if ($script:responder) { $r = & $script:responder ([string[]]$Arguments) }
-            if ($null -eq $r) { $r = @{} }
-            $exit = 0; $bh = $false
-            if ($r.ContainsKey('ExitCode')) { $exit = $r.ExitCode }
-            if ($r.ContainsKey('BudgetHit')) { $bh = $r.BudgetHit }
-            [pscustomobject]@{ ExitCode = $exit; Bytes = [long]0; LogFile = (Get-ArgValue $Arguments '--log-file'); NeedsResync = $false; EmptyListing = $null; BudgetHit = $bh; StuckUploads = [string[]]@(); TooManyDeletes = [bool]$r['TooManyDeletes'] }
+    # The job in its new order (D2): plan, free space, last sync of the touched regions, under the lock the moves of
+    # the set-up folders inside, the config switch, markers, state (and the pending old copy), then the backup and
+    # the first sync. Invoke-MirrorRun is mocked (its step 5b deletes the old copy; Run.Tests pins that).
+    BeforeAll {
+        function New-Job {
+            # Writes the config (every entry with an Id) and returns @{ Path; Raw; Ids (Name -> Id); Cfg }.
+            param([object[]]$Pairs = @(), [object[]]$PrivatePaths = @())
+            $raw = New-RawConfig -Root $script:root -Pairs $Pairs -PrivatePaths $PrivatePaths
+            $ids = @{}
+            foreach ($e in @(@($raw.Pairs) + @($raw.PrivatePaths) | Where-Object { $_ })) {
+                $e.Id = [guid]::NewGuid().ToString(); $ids[[string]$e.Name] = $e.Id
+            }
+            $path = New-ConfigFile -Root $script:root -Raw $raw
+            $script:jobPath = $path
+            @{ Path = $path; Raw = $raw; Ids = $ids; Cfg = (Get-MirrorConfig -Path $path) }
         }
-        Mock Send-MirrorToast { $script:toasts.Add($Message) }
-        # never a real rclone call to PikPak from the sync's reconcile pass: the region listing is faked, a PikPak
-        # listing, read or move is "not found"
-        Mock Invoke-RcloneOutput { Get-FakeDirListing ([string[]]$Arguments) } -ParameterFilter { Test-DirListing ([string[]]$Arguments) }
-        Mock Invoke-RcloneOutput { @{ ExitCode = 3; Output = [string[]]@() } } -ParameterFilter { $Arguments[0] -ne 'cryptdecode' -and -not (Test-DirListing ([string[]]$Arguments)) }
+        function Get-Place { param([string]$Local) 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $Local) }
+        function Get-WatchPlace { 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path (Join-Path $script:root 'watch')) }
+        function Get-Moves { @($script:outCalls | Where-Object { $_[0] -eq 'moveto' }) }
+        function Get-Item { param($Config, [string]$Key) @(Get-SyncFolders -Config $Config | Where-Object { [string]$_.StateKey -ceq $Key })[0] }
+    }
+    BeforeEach {
+        $script:TreeCryptCache = $null
+        $script:events = New-Object System.Collections.Generic.List[string]
+        $script:outCalls = New-Object System.Collections.Generic.List[object]
+        # PikPak as far as the moves see it: the raw places that exist (lsf exit 0), changed by every moveto.
+        $script:pk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $script:moveFail = $null
+        $script:sizeR = @{ Code = 0; Bytes = 100MB }
+        $script:aboutR = @{ Code = 0; Total = 6GB; Used = 1GB }
+        $script:jobPath = $null
+        $script:privAtMove = $null
+        Mock Invoke-RcloneOutput {
+            $a = [string[]]$Arguments
+            if ($a[0] -eq 'cryptdecode') {
+                $i = [array]::IndexOf($a, '--')
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@($a | Select-Object -Skip ($i + 1) | ForEach-Object { "$_`tenc-$_" }) }
+            }
+            $script:outCalls.Add($a)
+            if ($a[0] -eq 'size') {
+                $script:events.Add('size')
+                if ($script:sizeR.Code -ne 0) { return [pscustomobject]@{ ExitCode = $script:sizeR.Code; Output = [string[]]@() } }
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@(('{"count":3,"bytes":' + $script:sizeR.Bytes + '}')) }
+            }
+            if ($a[0] -eq 'about') {
+                $script:events.Add('about')
+                if ($script:aboutR.Code -ne 0) { return [pscustomobject]@{ ExitCode = $script:aboutR.Code; Output = [string[]]@() } }
+                $free = [long]$script:aboutR.Total - [long]$script:aboutR.Used
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@(('{"total":' + $script:aboutR.Total + ',"used":' + $script:aboutR.Used + ',"free":' + $free + '}')) }
+            }
+            if ($a[0] -eq 'lsf') {
+                if ($script:pk.Contains($a[1])) { return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@('x.txt') } }
+                return [pscustomobject]@{ ExitCode = 3; Output = [string[]]@() }
+            }
+            if ($a[0] -eq 'moveto') {
+                $script:events.Add('moveto')
+                if ($script:jobPath) { $script:privAtMove = @(@((Get-RawMirrorConfig -Path $script:jobPath).PrivatePaths) | Where-Object { $_ }).Count }
+                if ($null -ne $script:moveFail -and (& $script:moveFail $a[1] $a[2])) { return [pscustomobject]@{ ExitCode = 1; Output = [string[]]@() } }
+                [void]$script:pk.Remove($a[1]); [void]$script:pk.Add($a[2])
+                return [pscustomobject]@{ ExitCode = 0; Output = [string[]]@() }
+            }
+            throw ('unexpected rclone call: ' + ($a -join ' '))
+        }
+        Mock Invoke-Rclone {
+            $script:events.Add('rclone:' + $Arguments[0])
+            [pscustomobject]@{ ExitCode = 0; Bytes = [long]0; LogFile = $null; BudgetHit = $false }
+        }
+        $script:runs = New-Object System.Collections.Generic.List[object]
+        $script:onRun = $null
+        $script:runResult = $null
+        Mock Invoke-MirrorRun {
+            $keys = [string[]]@($OnlyFolders)
+            $script:runs.Add($keys)
+            $script:events.Add('run:' + ($keys -join ','))
+            if ($null -ne $script:onRun) { $null = & $script:onRun $keys $Config }
+            if ($null -ne $script:runResult) { return (& $script:runResult $keys) }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0 }
+        }
+        $script:toasts = New-Object System.Collections.Generic.List[object]
+        Mock Send-MirrorToast { $script:toasts.Add(@{ Message = $Message; LogMessage = $LogMessage }) }
+        $script:logs = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:logs.Add($Message) }
+        Mock Publish-ConfigBackup { $script:events.Add('backup'); @{ Uploaded = $true; Skipped = $false; Error = $null } }
         $script:root = New-TestRoot
         $script:docs = Join-Path $script:root 'watch\Docs'
     }
+    AfterEach { $script:TreeCryptCache = $null }
 
-    It 'changes nothing when the last sync fails' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 1 } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.OldCopyDeleted | Should -BeFalse
-        $r.Message | Should -Match '^Docs was not changed: it could not be synced one last time \('
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
-        @(Get-Purges).Count | Should -Be 0
-        @(Get-Bisyncs).Count | Should -Be 1
-        (Get-MirrorState -StateDir $raw.StateDir).Pairs.ContainsKey('Docs') | Should -BeTrue
-        $script:toasts | Should -Contain $r.Message
-    }
-
-    It 'changes nothing when a sync is already running (lock held)' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $h = Enter-MirrorLock -StateDir $raw.StateDir
-        try { $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now }
-        finally { Exit-MirrorLock -Handle $h }
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'a sync is already running'
-        $script:calls.Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
+    It 'runs in order: space, last sync of LastSyncKeys, moves, save, markers, state, backup, first sync of NewSyncKeys; nothing purged by the job itself' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' }, @{ Name = 'Music'; Dir = 'Music' })
+        $kept = Join-Path $script:docs 'Kept'
+        $keptFrom = Get-Place $kept
+        $keptTo = (Get-WatchPlace) + '/enc-Docs/Kept'
+        [void]$script:pk.Add($keptFrom)
+        $script:seen = @{}
+        $script:onRun = {
+            param($keys, $c)
+            $raw = Get-RawMirrorConfig -Path $script:jobPath
+            $script:seen[$script:runs.Count] = @{
+                Priv = @(@($raw.PrivatePaths) | Where-Object { $_ }).Count
+                Marker = [IO.File]::Exists((Join-Path $script:docs '.pikpak-encrypted.json'))
+                State = (Get-MirrorState -StateDir $c.StateDir)
+            }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        @($script:events) | Should -Be @('size', 'about', 'run:Docs', 'moveto', 'backup', 'run:private:Docs,Kept')
+        # the last sync ran on the old config, the move before the save, the first sync after markers and state
+        $script:seen[1].Priv | Should -Be 0
+        $script:privAtMove | Should -Be 0
+        $script:seen[2].Priv | Should -Be 1
+        $script:seen[2].Marker | Should -BeTrue
+        $script:seen[2].State.PendingOldCopies.ContainsKey((Get-PlainPlace -Path $script:docs).ToLowerInvariant()) | Should -BeTrue
+        $script:seen[2].State.Pairs['Kept']['ResyncPending'] | Should -BeTrue
+        # the set-up folder inside is moved server-side to its place inside the now encrypted folder
+        $m = @(Get-Moves)
+        $m.Count | Should -Be 1
+        $m[0][1] | Should -BeExactly $keptFrom
+        $m[0][2] | Should -BeExactly $keptTo
+        [IO.File]::Exists((Join-Path $j.Cfg.StateDir 'id-index.json')) | Should -BeTrue
+        $r.Message | Should -Match ([regex]::Escape('1 folder(s) set up inside it kept their kind and were moved in PikPak, not uploaded again.'))
+        # the job deletes nothing itself: no rclone purge (the run's step 5b does it once verified)
+        Should -Invoke Invoke-Rclone -Times 0 -Exactly
         $script:toasts.Count | Should -Be 1
+        $script:toasts[0].Message | Should -BeExactly $r.Message
+        $script:toasts[0].LogMessage | Should -BeExactly ('Change of kind of folder Id {0}: changed' -f $j.Ids['Docs'])
     }
 
-    It 'changes nothing when today''s transfer limit is reached' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $s = Get-MirrorState -StateDir $raw.StateDir
-        $s.DayStopped = '2026-10-24'
-        Save-MirrorState -StateDir $raw.StateDir -State $s
-        $before = [IO.File]::ReadAllBytes($path)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+    It 'not enough free space: nothing synced, moved or saved; the message gives both sizes' {
+        Format-ConversionSize -Bytes 1610612736 | Should -BeExactly '1.5 GB'
+        Format-ConversionSize -Bytes 1GB | Should -BeExactly '1.0 GB'
+        Format-ConversionSize -Bytes (300MB) | Should -BeExactly '300 MB'
+        Format-ConversionSize -Bytes 1 | Should -BeExactly '1 MB'
+        Format-ConversionSize -Bytes 0 | Should -BeExactly '1 MB'
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        [void]$script:pk.Add((Get-Place (Join-Path $script:docs 'Kept')))
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $script:sizeR = @{ Code = 0; Bytes = 1GB }
+        $script:aboutR = @{ Code = 0; Total = 2GB; Used = 1536MB }   # 512 MB free; 1 GB + 128 MB needed
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'transfer limit'
-        $script:calls.Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
+        $r.OldCopyPending | Should -BeFalse
+        $r.Message | Should -BeExactly 'Docs was not changed: there is not enough free space in PikPak (512 MB free, 1.1 GB needed: the new copy is uploaded before the old one is deleted). Free up space in PikPak first.'
+        $script:runs.Count | Should -Be 0
+        @(Get-Moves).Count | Should -Be 0
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        Should -Invoke Publish-ConfigBackup -Times 0 -Exactly
+        # measured: the PC folder through the global filters, without the set-up folder inside (it is moved)
+        $sz = @($script:outCalls | Where-Object { $_[0] -eq 'size' })
+        $sz.Count | Should -Be 1
+        $sz[0][1] | Should -BeExactly $script:docs
+        $sz[0] | Should -Contain '--json'
+        (Get-ArgValue $sz[0] '--filter-from') | Should -BeExactly $j.Cfg.GlobalFiltersFile
+        (Get-ArgValue $sz[0] '--exclude') | Should -BeExactly '/Kept/**'
+        $ab = @($script:outCalls | Where-Object { $_[0] -eq 'about' })
+        $ab[0] | Should -Contain 'pikpak:'
+        $ab[0] | Should -Contain '--json'
+        $script:toasts[0].LogMessage | Should -BeExactly ('Change of kind of folder Id {0}: not changed' -f $j.Ids['Docs'])
     }
 
-    It 'changes nothing when the last sync is cut off by the transfer limit' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 7; BudgetHit = $true } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+    It 'rclone about failing: nothing changed' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $script:aboutR = @{ Code = 1 }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
-        @(Get-Purges).Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
+        $r.Message | Should -BeExactly "Docs was not changed: PikPak's free space couldn't be checked. Try again."
+        $script:runs.Count | Should -Be 0
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        { Get-RemoteFreeBytes -Config $j.Cfg } | Should -Throw 'about-failed: exit 1'
+        # the size measure failing too
+        $script:aboutR = @{ Code = 0; Total = 6GB; Used = 1GB }
+        $script:sizeR = @{ Code = 1 }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -BeExactly "Docs was not changed: PikPak's free space couldn't be checked. Try again."
+        $script:runs.Count | Should -Be 0
+        { Get-ConversionUploadBytes -Config $j.Cfg -Path $script:docs -Exclude @() } | Should -Throw 'size-failed*'
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
     }
 
-    It 'changes nothing when the folder is missing or the encrypted folders are not confirmed' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'S'; Dir = 'S' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        Remove-Item -LiteralPath $script:docs -Recurse -Force
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+    It 'a failed move of a set-up folder inside: the moves made are moved back and the config is unchanged' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' }, @{ Name = 'Sub'; Dir = 'Docs\x\Sub' }) `
+            -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
+        $keptFrom = Get-Place (Join-Path $script:docs 'Kept')
+        $keptTo = (Get-WatchPlace) + '/enc-Docs/Kept'
+        $lockFrom = (Get-Place $script:docs) + '/enc-Lock'
+        $subFrom = Get-Place (Join-Path $script:docs 'x\Sub')
+        foreach ($p in @($keptFrom, $lockFrom, $subFrom)) { [void]$script:pk.Add($p) }
+        $script:moveFail = { param($f, $t) $f -ceq $lockFrom }
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'not found'
-        New-Item -ItemType Directory -Path $script:docs -Force | Out-Null
-        $s = Get-MirrorState -StateDir $raw.StateDir
-        $s.PrivateConfirmedHash = 'other'
-        Save-MirrorState -StateDir $raw.StateDir -State $s
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Message | Should -Match "^Docs was not changed: the folders set up inside it couldn't be moved in PikPak \(.+\)\. Nothing was changed\.$"
+        $m = @(Get-Moves)
+        $m.Count | Should -Be 3
+        @($m[0][1], $m[0][2]) | Should -Be @($keptFrom, $keptTo)
+        $m[1][1] | Should -BeExactly $lockFrom
+        @($m[2][1], $m[2][2]) | Should -Be @($keptTo, $keptFrom)   # moved back; Sub never moved (deferred)
+        @($script:pk | Sort-Object) | Should -Be @(@($keptFrom, $lockFrom, $subFrom) | Sort-Object)
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        $script:runs.Count | Should -Be 1
+        Should -Invoke Publish-ConfigBackup -Times 0 -Exactly
+        (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+        [IO.File]::Exists((Join-Path $script:docs '.pikpak-encrypted.json')) | Should -BeFalse
+        [IO.File]::Exists((Join-Path $j.Cfg.StateDir 'id-index.json')) | Should -BeTrue
+    }
+
+    It 'a failed save of the new settings moves the set-up folders inside back' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $keptFrom = Get-Place (Join-Path $script:docs 'Kept')
+        $keptTo = (Get-WatchPlace) + '/enc-Docs/Kept'
+        [void]$script:pk.Add($keptFrom)
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        Mock Save-MirrorConfig { @('disk full') }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'not confirmed'
-        @(Get-Bisyncs).Count | Should -Be 0
-        @(Get-Purges).Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
+        $r.Message | Should -BeExactly 'Docs was not changed: the new settings could not be saved (disk full).'
+        $m = @(Get-Moves)
+        $m.Count | Should -Be 2
+        @($m[1][1], $m[1][2]) | Should -Be @($keptTo, $keptFrom)
+        $script:pk.Contains($keptFrom) | Should -BeTrue
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        $script:runs.Count | Should -Be 1
+    }
+
+    It 'a missing source in PikPak (never synced) is no failure' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        @(Get-Moves).Count | Should -Be 0
+        $r.Message | Should -Not -Match 'set up inside it kept'
+        $script:runs.Count | Should -Be 2
+        @((Get-MirrorConfig -Path $j.Path).PrivatePaths).Count | Should -Be 1
+    }
+
+    It 'writes the new marker and the ID file before the first sync (no .pikpak-sync.json left in an encrypted root)' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $null = Write-FolderMarker -Folder (Get-Item $j.Cfg 'Docs') -Now $script:Now
+        $null = Write-DirectoryId -Path $script:docs -Id $j.Ids['Docs'] -Kind 'pair' -Set $true
+        [IO.File]::Exists((Join-Path $script:docs '.pikpak-sync.json')) | Should -BeTrue
+        $script:seen = $null
+        $script:onRun = {
+            param($keys, $c)
+            if ($script:runs.Count -eq 2) {
+                $script:seen = @{
+                    Enc = [IO.File]::Exists((Join-Path $script:docs '.pikpak-encrypted.json'))
+                    Sync = [IO.File]::Exists((Join-Path $script:docs '.pikpak-sync.json'))
+                    Id = (Read-DirectoryId -Path $script:docs)
+                    Marker = (Read-FolderMarker -Path $script:docs)
+                }
+            }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $script:seen.Enc | Should -BeTrue
+        $script:seen.Sync | Should -BeFalse
+        $script:seen.Id.Id | Should -BeExactly $j.Ids['Docs'].ToLowerInvariant()
+        $script:seen.Id.Kind | Should -BeExactly 'private'
+        $script:seen.Id.Set | Should -BeTrue
+        $script:seen.Marker.Id | Should -BeExactly $j.Ids['Docs'].ToLowerInvariant()
+    }
+
+    It 'a failed marker write: changed, but no pending old copy, and the message names the file' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        Mock Write-FolderMarker { throw (New-Object UnauthorizedAccessException 'denied') }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $r.OldCopyPending | Should -BeFalse
+        $r.OldCopyDeleted | Should -BeFalse
+        (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+        $file = Join-Path $script:docs '.pikpak-encrypted.json'
+        $r.Message | Should -Match ([regex]::Escape(("The old copy in PikPak at PikPak/PC-Mirror/{0} was not deleted because {1} couldn't be written (UnauthorizedAccessException); fix that file, then delete the old copy in PikPak yourself." -f (Get-PlainPlace -Path $script:docs), $file)))
+        ($script:logs -join "`n") | Should -Match 'UnauthorizedAccessException'
+        ($script:logs -join "`n") | Should -Not -Match ([regex]::Escape($script:root))
+        $script:runs.Count | Should -Be 2
+    }
+
+    It 'records the pending old copy with the old raw place, and drops one at the new place (changed back)' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $oldRaw = Get-PlainPlace -Path $script:docs
+        $newRaw = (Get-PlainPlace -Path (Join-Path $script:root 'watch')) + '/enc-Docs'
+        $s = Get-MirrorState -StateDir $j.Cfg.StateDir
+        # Docs was encrypted before and made plain; its encrypted old copy still waits (it is the new place now)
+        Add-PendingOldCopy -State $s -Raw $newRaw -Id $j.Ids['Docs'] -Name 'Docs' -Kind 'private' -Now $script:Now
+        Add-PendingOldCopy -State $s -Raw 'X/Other' -Id ([guid]::NewGuid().ToString()) -Name 'Other' -Kind 'pair' -Now $script:Now
+        Save-MirrorState -StateDir $j.Cfg.StateDir -State $s
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $st = Get-MirrorState -StateDir $j.Cfg.StateDir
+        @($st.PendingOldCopies.Keys | Sort-Object) | Should -Be @(@($oldRaw.ToLowerInvariant(), 'x/other') | Sort-Object)
+        $rec = $st.PendingOldCopies[$oldRaw.ToLowerInvariant()]
+        $rec.Raw | Should -BeExactly $oldRaw
+        $rec.Id | Should -BeExactly $j.Ids['Docs'].ToLowerInvariant()
+        $rec.Name | Should -BeExactly 'Docs'
+        $rec.Kind | Should -BeExactly 'pair'
+        $r.OldCopyPending | Should -BeTrue
+        $r.OldCopyDeleted | Should -BeFalse
+        # changed back before that old copy went, without deleting: the record at the (new) plain place is dropped
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'plain' -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $st = Get-MirrorState -StateDir $j.Cfg.StateDir
+        @($st.PendingOldCopies.Keys) | Should -Be @('x/other')
+        $r.OldCopyPending | Should -BeFalse
+        $r.Message | Should -Match 'The old copy is still in PikPak under PikPak/'
+    }
+
+    It 'marks ResyncPending and the new Identity for every touched region (no mapping toast)' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        $s = Get-MirrorState -StateDir $j.Cfg.StateDir
+        $s.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'h'; Identity = 'old'; LastExit = 0; LastRun = $null }
+        Save-MirrorState -StateDir $j.Cfg.StateDir -State $s
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $new = Get-MirrorConfig -Path $j.Path
+        $st = Get-MirrorState -StateDir $j.Cfg.StateDir
+        $st.Pairs.ContainsKey('Docs') | Should -BeFalse
+        foreach ($k in @('private:Docs', 'Kept')) {
+            $st.Pairs[$k]['ResyncPending'] | Should -BeTrue -Because $k
+            $st.Pairs[$k]['Identity'] | Should -BeExactly (Get-FolderIdentity -Folder (Get-Item $new $k)) -Because $k
+        }
+        $st.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $new)
+        $script:toasts.Count | Should -Be 1
+        @($script:toasts | Where-Object { $_.Message -match 'mapping changed' }).Count | Should -Be 0
+    }
+
+    It 'forgets an encrypted folder''s bisync listings under rclone''s own session name' {
+        $j = New-Job -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $lock = Join-Path $script:root 'watch\Lock'
+        $item = Get-Item $j.Cfg 'private:Lock'
+        $session = Get-FolderSessionName -Config $j.Cfg -Folder $item
+        $session | Should -Match '\.\.private_Lock$'
+        $work = Join-Path $j.Cfg.StateDir 'bisync'
+        New-Item -ItemType Directory -Path $work -Force | Out-Null
+        foreach ($f in @("$session.path1.lst", "$session.path2.lst", 'other..x.path1.lst')) { [IO.File]::WriteAllText((Join-Path $work $f), 'x') }
+        $filter = Get-FolderFilterPath -Config $j.Cfg -Folder $item
+        New-Item -ItemType Directory -Path (Split-Path $filter -Parent) -Force | Out-Null
+        [IO.File]::WriteAllText($filter, 'x')
+        $s = Get-MirrorState -StateDir $j.Cfg.StateDir
+        $s.Pairs['private:Lock'] = @{ Seeded = $true; FilterHash = 'h'; Identity = 'i'; LastExit = 0; LastRun = $null }
+        Save-MirrorState -StateDir $j.Cfg.StateDir -State $s
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $lock -To 'plain' -Now $script:Now
+        $r.Changed | Should -BeTrue
+        [IO.File]::Exists((Join-Path $work "$session.path1.lst")) | Should -BeFalse
+        [IO.File]::Exists((Join-Path $work "$session.path2.lst")) | Should -BeFalse
+        [IO.File]::Exists((Join-Path $work 'other..x.path1.lst')) | Should -BeTrue
+        [IO.File]::Exists($filter) | Should -BeFalse
+        (Get-MirrorState -StateDir $j.Cfg.StateDir).Pairs.ContainsKey('private:Lock') | Should -BeFalse
+    }
+
+    It 'reports deleted, pending, or kept old copy from the state after the first sync' {
+        $place = 'in PikPak at PikPak/PC-Mirror/'
+        # deleted: the first sync's step 5b verified the new copy and removed the record
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $script:onRun = {
+            param($keys, $c)
+            if ($script:runs.Count -eq 2) {
+                $s = Get-MirrorState -StateDir $c.StateDir
+                $s.PendingOldCopies = @{}
+                Save-MirrorState -StateDir $c.StateDir -State $s
+            }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.OldCopyDeleted | Should -BeTrue
+        $r.OldCopyPending | Should -BeFalse
+        $r.Message | Should -BeExactly ("Docs is now an encrypted folder. The old copy {0}{1} was deleted after the new copy was checked; it is in PikPak's trash. It was synced in its new form." -f $place, (Get-PlainPlace -Path $script:docs))
+        # pending: the record is still there after the first sync
+        $script:root = New-TestRoot; $script:docs = Join-Path $script:root 'watch\Docs'
+        $script:onRun = $null
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.OldCopyDeleted | Should -BeFalse
+        $r.OldCopyPending | Should -BeTrue
+        $r.Message | Should -Match ([regex]::Escape(('The old copy {0}{1} is deleted once the new copy is complete and checked; the upload continues at the next syncs.' -f $place, (Get-PlainPlace -Path $script:docs))))
+        # kept: not asked to delete it
+        $script:root = New-TestRoot; $script:docs = Join-Path $script:root 'watch\Docs'
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -Now $script:Now
+        $r.OldCopyDeleted | Should -BeFalse
+        $r.OldCopyPending | Should -BeFalse
+        $r.Message | Should -Match ([regex]::Escape(('The old copy is still {0}{1}.' -f $place, (Get-PlainPlace -Path $script:docs))))
+        (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+    }
+
+    It 'logs only folder Ids, also for a subfolder of an encrypted folder; the toast still names the folder' {
+        $j = New-Job -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $sub = Join-Path $script:root 'watch\Lock\Sub'
+        New-Item -ItemType Directory -Path $sub -Force | Out-Null
+        $check = {
+            param([string]$Id)
+            $script:logs.Count | Should -BeGreaterThan 0
+            foreach ($l in $script:logs) {
+                $l | Should -Match ('^Change of kind: folder Id {0} ' -f [regex]::Escape($Id))
+                $l | Should -Not -Match 'Lock'
+                $l | Should -Not -Match 'Sub'
+                $l | Should -Not -Match ([regex]::Escape($script:root))
+            }
+            $script:toasts.Count | Should -Be 1
+            $script:toasts[0].LogMessage | Should -BeExactly ('Change of kind of folder Id {0}: changed' -f $Id)
+            $script:toasts[0].Message | Should -Match 'Sub'
+        }
+        # Lock\Sub (not set up, encrypted as part of Lock) made plain
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $sub -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $e = @((Get-RawMirrorConfig -Path $j.Path).Pairs | Where-Object { $_ -and [string]$_.Local -like '*\Lock\Sub' })[0]
+        $e | Should -Not -BeNullOrEmpty
+        & $check ([string]$e.Id)
+        # and the plain Lock\Sub made encrypted again
+        $script:logs.Clear(); $script:toasts.Clear()
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $sub -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        & $check ([string]$e.Id)
+        # a change that is refused logs Ids only too
+        $script:logs.Clear(); $script:toasts.Clear()
+        $script:aboutR = @{ Code = 1 }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $sub -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        foreach ($l in $script:logs) { $l | Should -Not -Match 'Lock|Sub'; $l | Should -Not -Match ([regex]::Escape($script:root)) }
+        $script:toasts[0].LogMessage | Should -BeExactly ('Change of kind of folder Id {0}: not changed' -f $e.Id)
+    }
+
+    It 'changes nothing when the last sync fails, or the settings file changed while it ran' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $script:runResult = { param($keys) [pscustomobject]@{ Ran = [string[]]@(); Skipped = [string[]]@(); Errors = [string[]]@('bisync failed'); Moved = 0 } }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -BeExactly 'Docs was not changed: it could not be synced one last time (bisync failed).'
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        $script:runs.Count | Should -Be 1
+        # the settings changed meanwhile
+        $script:runResult = $null
+        $script:onRun = {
+            param($keys, $c)
+            $x = Get-RawMirrorConfig -Path $script:jobPath
+            $x['BwLimit'] = '1M'
+            $null = Save-MirrorConfig -Path $script:jobPath -Config $x
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -BeExactly 'Docs was not changed: the settings were changed in the meantime. Try again.'
+        (Get-RawMirrorConfig -Path $j.Path).BwLimit | Should -Be '1M'
+        @((Get-MirrorConfig -Path $j.Path).PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
+    }
+
+    It 'changes nothing when a sync starts between the last sync and the switch (lock held)' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $script:held = $null
+        $script:onRun = { param($keys, $c) $script:held = Enter-MirrorLock -StateDir $c.StateDir }
+        $wait = $script:ConversionLockWaitSeconds
+        $script:ConversionLockWaitSeconds = 1
+        try { $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now }
+        finally { $script:ConversionLockWaitSeconds = $wait; if ($null -ne $script:held) { Exit-MirrorLock -Handle $script:held } }
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -BeExactly 'Docs was not changed: a sync started in the meantime. Try again when it has finished.'
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
     }
 
     It 'changes nothing when the plan is refused' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'is not an encrypted folder'
-        $script:calls.Count | Should -Be 0
+        $r.Message | Should -BeExactly ('{0} was not changed: {0} is already a synced folder.' -f $script:docs)
+        $script:outCalls.Count | Should -Be 0
+        $script:runs.Count | Should -Be 0
         $script:toasts.Count | Should -Be 1
     }
 
-    It 'switches, forgets the old state, purges the old copy and syncs the new form' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }, @{ Name = 'Music'; Dir = 'Music'; Remote = 'D/Music' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
-        $s = Get-MirrorState -StateDir $cfg.StateDir
-        $s.Notified['Docs|other'] = '2026-10-23'
-        $s.Notified['Music|other'] = '2026-10-23'
-        Save-MirrorState -StateDir $cfg.StateDir -State $s
-        $oldFilter = Join-Path $cfg.StateDir 'filters\Docs.txt'
-        Test-Path -LiteralPath $oldFilter | Should -BeTrue
-        $work = Join-Path $cfg.StateDir 'bisync'
-        New-Item -ItemType Directory -Path $work -Force | Out-Null
-        # derived places make real session names longer than a Windows file name can be under TestDrive
-        Mock Get-BisyncSessionName { 'L' + (Get-TextHash -Lines @($Local)).Substring(0, 12) + '..R' + (Get-TextHash -Lines @($RemotePath)).Substring(0, 12) }
-        $docsFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'Docs' })[0]
-        $musicFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'Music' })[0]
-        $docsSession = Get-BisyncSessionName -Local $docsFolder.Local -RemotePath $docsFolder.RemotePath
-        $musicSession = Get-BisyncSessionName -Local $musicFolder.Local -RemotePath $musicFolder.RemotePath
-        foreach ($f in @("$docsSession.path1.lst", "$docsSession.path2.lst", "$musicSession.path1.lst", "$musicSession.path2.lst")) {
-            [IO.File]::WriteAllText((Join-Path $work $f), 'x')
-        }
-        $script:calls.Clear()
-
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeTrue
-        $c = $script:calls.ToArray()
-        $c.Count | Should -Be 4
-        $c[0][0] | Should -Be 'bisync'
-        $c[0][2] | Should -BeExactly (Get-PairPlace $script:docs)
-        $c[0] | Should -Not -Contain '--resync'
-        $c[1][0] | Should -Be 'purge'
-        $c[1][1] | Should -BeExactly (Get-PairPlace $script:docs)
-        $c[2][0] | Should -Be 'copyto'
-        $c[2][2] | Should -BeExactly ((Get-PrivPlace $script:docs) + '/RCLONE_TEST')
-        $c[3][0] | Should -Be 'bisync'
-        $c[3][2] | Should -BeExactly (Get-PrivPlace $script:docs)
-        $c[3] | Should -Contain '--resync'
-        $new = Get-MirrorConfig -Path $path
-        @($new.Pairs | ForEach-Object { $_.Name }) | Should -Be @('Music')
-        @($new.PrivatePaths).Count | Should -Be 1
-        $new.PrivatePaths[0].Name | Should -BeExactly 'Docs'
-        Test-Path -LiteralPath ($path + '.bak') | Should -BeTrue
-        $st = Get-MirrorState -StateDir $cfg.StateDir
-        $st.Pairs.ContainsKey('Docs') | Should -BeFalse
-        $st.Pairs.ContainsKey('private:Docs') | Should -BeTrue
-        $st.Pairs['private:Docs']['Seeded'] | Should -BeTrue
-        $st.Pairs['Music']['Seeded'] | Should -BeTrue
-        $st.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $new)
-        $st.Notified.ContainsKey('Docs|other') | Should -BeFalse
-        $st.Notified['Music|other'] | Should -Be '2026-10-23'
-        Test-Path -LiteralPath $oldFilter | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $cfg.StateDir 'filters\Music.txt') | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $work "$docsSession.path1.lst") | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $work "$docsSession.path2.lst") | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $work "$musicSession.path1.lst") | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $work "$musicSession.path2.lst") | Should -BeTrue
-        $script:toasts.Count | Should -Be 1
-        $script:toasts[0] | Should -BeExactly $r.Message
-        $r.Message | Should -Match 'Docs is now an encrypted folder'
-        $r.Message | Should -Match ([regex]::Escape('PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs)))
-        $r.Message | Should -Not -Match ([regex]::Escape('pikpak:'))
-        $log = [IO.File]::ReadAllText((Join-Path $cfg.StateDir ('logs\' + (Get-Date).ToString('yyyy-MM-dd') + '.log')))
-        $log | Should -Match 'purge'
-        $log | Should -Match ([regex]::Escape((Get-PairPlace $script:docs)))
-    }
-
-    It 'keeps the old copy when not asked to delete it' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
-        @(Get-Purges).Count | Should -Be 0
-        $r.Message | Should -Match ([regex]::Escape('The old copy is still in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + '.'))
-        $r.Message | Should -Not -Match ([regex]::Escape('pikpak:'))
-        (Get-MirrorState -StateDir $raw.StateDir).Pairs.ContainsKey('Docs') | Should -BeFalse
-    }
-
-    It 'reports a failed purge without undoing the change' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:responder = { param($a) if ($a[0] -eq 'purge') { @{ ExitCode = 1 } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
-        $r.Message | Should -Match 'could not be deleted'
-        @((Get-MirrorConfig -Path $path).PrivatePaths).Count | Should -Be 1
-        @(Get-Bisyncs)[-1][2] | Should -BeExactly (Get-PrivPlace $script:docs)
-    }
-
-    It 'counts a missing old copy as nothing to delete' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:responder = { param($a) if ($a[0] -eq 'purge') { @{ ExitCode = 3 } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeTrue
-        @(Get-Purges)[0][1] | Should -BeExactly (Get-PairPlace $script:docs)
-        $r.Message | Should -Match 'no old copy'
-        $r.Message | Should -Not -Match 'pikpak:'
-    }
-
-    It 'refuses to delete an encrypted folder''s old copy (its crypt place) and changes nothing' {
-        # Part 4 rebuilds deleting the old copy of an encrypted folder for the tree places.
-        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'cannot be deleted safely'
-        $script:calls.Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
-    }
-
-    It 'says the upload continues when the first sync in the new form hits the transfer limit' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:responder = { param($a) if ($a[0] -eq 'bisync' -and $a[2] -like 'private,*') { @{ ExitCode = 7; BudgetHit = $true } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.Message | Should -Match 'continues at the next syncs'
-    }
-
-    It 'makes an encrypted folder inside a synced folder part of it again' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
-        $script:calls.Clear()
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path (Join-Path $script:docs 'Secret') -To 'plain' -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $c = @($script:calls | Where-Object { $_[0] -ne 'copyto' })
-        $c[0][2] | Should -BeExactly (Get-PrivPlace (Join-Path $script:docs 'Secret'))
-        $c[1][0] | Should -Be 'bisync'
-        $c[1][2] | Should -BeExactly (Get-PairPlace $script:docs)
-        $c[1] | Should -Contain '--resync'   # its filters lost the exclude of Secret
-        @(Get-Purges).Count | Should -Be 0
-        $new = Get-MirrorConfig -Path $path
-        @($new.Pairs).Count | Should -Be 1
-        @($new.PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
-        $st = Get-MirrorState -StateDir $cfg.StateDir
-        $st.Pairs.ContainsKey('private:Secret') | Should -BeFalse
-        $st.Pairs['Docs']['Seeded'] | Should -BeTrue
-        $r.Message | Should -Match 'part of the synced folder'
-    }
-
-    It 'C1: removes the encrypted ID file before the old copy is purged, so the synced folder takes it in again' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $secret = Join-Path $script:docs 'Secret'
-        $null = Write-FolderMarker -Folder @{ Kind = 'private'; Name = 'Secret'; Local = $secret; RemotePath = (Get-PrivPlace $secret); Id = (New-FolderId) } -Now $script:Now
-        $marker = Join-Path $secret '.pikpak-encrypted.json'
-        # Part 4: deleting the old copy of an encrypted folder (its crypt place) is refused for now, nothing is touched
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $secret -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'cannot be deleted safely'
-        @(Get-Purges).Count | Should -Be 0
-        [IO.File]::Exists($marker) | Should -BeTrue
-    }
-
-    It 'C1: when the encrypted ID file cannot be removed, the old copy is not purged and the message says so' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Docs\Secret' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $secret = Join-Path $script:docs 'Secret'
-        Mock Remove-FolderMarkerFile { throw 'access denied' }
-        # Part 4: deleting the old copy of an encrypted folder (its crypt place) is refused for now, before the ID file
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $secret -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'cannot be deleted safely'
-        @(Get-Purges).Count | Should -Be 0
-        Should -Invoke Remove-FolderMarkerFile -Times 0
-    }
-
-    It 'C1: a standalone encrypted folder made normal keeps no encrypted ID file problem (the run rewrites it as synced)' {
-        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Secret'; Dir = 'Secret' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $secret = Join-Path $script:root 'watch\Secret'
-        Mock Remove-FolderMarkerFile { throw 'must not be called for a standalone folder' }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $secret -To 'plain' -Now $script:Now
-        $r.Changed | Should -BeTrue
-        Should -Invoke Remove-FolderMarkerFile -Times 0
-    }
-
-    It 'touches only the changed folder when a folder of the other kind has the same name' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' }) -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Private\Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
-        $s = Get-MirrorState -StateDir $cfg.StateDir
-        $s.Notified['private:Docs|other'] = '2026-10-23'
-        Save-MirrorState -StateDir $cfg.StateDir -State $s
-        $privBefore = $s.Pairs['private:Docs']
-        $privFilter = Join-Path $cfg.StateDir 'filters\private\Docs.txt'
-        $privFilterBytes = [IO.File]::ReadAllBytes($privFilter)
-        # derived places make real session names longer than a Windows file name can be under TestDrive
-        Mock Get-BisyncSessionName { 'L' + (Get-TextHash -Lines @($Local)).Substring(0, 12) + '..R' + (Get-TextHash -Lines @($RemotePath)).Substring(0, 12) }
-        $privFolder = @(Get-SyncFolders -Config $cfg | Where-Object { $_.StateKey -eq 'private:Docs' })[0]
-        $privSession = Get-BisyncSessionName -Local $privFolder.Local -RemotePath $privFolder.RemotePath
-        $work = Join-Path $cfg.StateDir 'bisync'
-        New-Item -ItemType Directory -Path $work -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $work "$privSession.path1.lst"), 'x')
-        $script:calls.Clear()
-
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-
-        $r.Changed | Should -BeTrue
-        @(Get-Purges).Count | Should -Be 1
-        @(Get-Purges)[0][1] | Should -BeExactly (Get-PairPlace $script:docs)
-        # the new encrypted folder 'Docs (2)' is the crypt place of its own folder (leaf = the folder's name)
-        @(Get-Bisyncs | ForEach-Object { $_[2] }) | Should -Be @((Get-PairPlace $script:docs), (Get-PrivPlace $script:docs))
-        $new = Get-MirrorConfig -Path $path
-        @($new.PrivatePaths | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('Docs', 'Docs (2)')
-        $st = Get-MirrorState -StateDir $cfg.StateDir
-        $st.Pairs.ContainsKey('Docs') | Should -BeFalse
-        $st.Pairs['private:Docs']['LastRun'] | Should -Be $privBefore['LastRun']
-        $st.Pairs['private:Docs']['Seeded'] | Should -BeTrue
-        $st.Notified['private:Docs|other'] | Should -Be '2026-10-23'
-        [IO.File]::ReadAllBytes($privFilter) | Should -Be $privFilterBytes
-        Test-Path -LiteralPath (Join-Path $work "$privSession.path1.lst") | Should -BeTrue
-        $st.Pairs.ContainsKey('private:Docs (2)') | Should -BeTrue
-    }
-
-    It 'starts clean when a folder is changed and changed back' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
-        (Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now).Changed | Should -BeTrue
-        # the new pair gets a fresh remote; keep the test on the same plain remote as before
-        Mock New-MirrorPair { @{ Name = 'Docs'; Local = (ConvertTo-MirrorPath $Path); Remote = (Get-PlainPlace -Path $Path); Priority = 3 } }
-        $script:calls.Clear()
-        # (back without deleting the encrypted old copy: deleting a crypt place waits for Part 4)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $b = @(Get-Bisyncs)
-        $b[0][2] | Should -BeExactly (Get-PrivPlace $script:docs)
-        $b[0] | Should -Not -Contain '--resync'
-        @(Get-Purges).Count | Should -Be 0
-        $b[-1][2] | Should -BeExactly (Get-PairPlace $script:docs)
-        $b[-1] | Should -Contain '--resync'
-        $st = Get-MirrorState -StateDir $cfg.StateDir
-        $st.Pairs.ContainsKey('private:Docs') | Should -BeFalse
-    }
-
-    It 'forgets leftover state of the new form''s key before its first sync' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        $future = New-SyncFolder -Config $cfg -Private @{ Path = $script:docs; Name = 'Docs' }
-        $hash = (Update-FolderFilterFile -Config $cfg -Folder $future).Hash
-        $s = Get-MirrorState -StateDir $raw.StateDir
-        # an encrypted folder of this name was removed earlier, its state stayed behind (same filters, same mapping)
-        $s.Pairs['private:Docs'] = @{ Seeded = $true; FilterHash = $hash; Identity = (Get-FolderIdentity -Folder $future); LastExit = 0; LastRun = $null }
-        Save-MirrorState -StateDir $raw.StateDir -State $s
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        @(Get-Bisyncs)[-1] | Should -Contain '--resync'
-    }
-
-    It 'leaves a valid config and state if it stops right after the switch' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $cfg = Get-MirrorConfig -Path $path
-        Invoke-MirrorRun -Config $cfg -Now $script:Now.AddDays(-1) | Out-Null
-        # everything after the switch breaks: the delete and the first sync in the new form
-        $script:responder = { param($a) if ($a[0] -eq 'purge' -or ($a -join ' ') -match 'private,remote=') { throw 'interrupted' } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
-        @($script:toasts | Where-Object { $_ -eq $r.Message }).Count | Should -Be 1
-        # the lock was released
-        $h = Enter-MirrorLock -StateDir $cfg.StateDir
-        $h | Should -Not -BeNullOrEmpty
-        Exit-MirrorLock -Handle $h
-        $new = Get-MirrorConfig -Path $path
-        @(Test-MirrorConfig -Config $new) | Should -BeNullOrEmpty
-        $script:responder = $null
-        $script:calls.Clear()
-        $run = Invoke-MirrorRun -Config $new -Now $script:Now.AddHours(1)
-        @($run.Errors) | Should -BeNullOrEmpty
-        $b = @(Get-Bisyncs)
-        $b.Count | Should -Be 1
-        $b[0][2] | Should -BeExactly (Get-PrivPlace $script:docs)
-        $b[0] | Should -Contain '--resync'
-        @($script:calls | Where-Object { $_[1] -like 'pikpak:PC-Mirror*' }).Count | Should -Be 0
-    }
-
-    It 'tells the truth when clearing the old state fails after the switch' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
+    It 'tells the truth when the sync state cannot be updated after the switch: no pending old copy, no first sync' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
         Mock Clear-FolderSyncState { throw 'disk full' }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
+        $r.OldCopyPending | Should -BeFalse
         $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' was not deleted because the old sync state could not be cleared'))
+        $r.Message | Should -Match ([regex]::Escape(('The old copy in PikPak at PikPak/PC-Mirror/{0} was not deleted because the old sync state could not be cleared; delete it in PikPak yourself.' -f (Get-PlainPlace -Path $script:docs))))
         $r.Message | Should -Match 'disk full'
-        @(Get-Purges).Count | Should -Be 0   # never delete the old copy while its old state may linger
-        # F1: the first sync in the new form is not run on top of state that was not cleared
-        @(Get-Bisyncs | Where-Object { $_[2] -ceq (Get-PrivPlace $script:docs) }).Count | Should -Be 0
-        $r.Message | Should -Match 'first encrypted sync did not run'
-        $r.Message | Should -Match 'it runs at the next sync'
-        $script:toasts.Count | Should -Be 1
-        $script:toasts[0] | Should -BeExactly $r.Message
-        @((Get-MirrorConfig -Path $path).PrivatePaths).Count | Should -Be 1
+        $r.Message | Should -Match 'The first encrypted sync did not run because the old sync state could not be cleared; it runs at the next sync\.'
+        $script:runs.Count | Should -Be 1
+        (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+        ($script:logs -join "`n") | Should -Not -Match 'disk full'
     }
 
-    It 'tells the truth when the delete cannot be started' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:responder = { param($a) if ($a[0] -eq 'purge') { throw 'rclone missing' } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeFalse
-        $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' may not have been deleted'))
-        $r.Message | Should -Match 'rclone missing'
-        $r.Message | Should -Match 'It was synced in its new form'
-        $script:toasts.Count | Should -Be 1
-    }
-
-    It 'tells the truth when the first sync in the new form throws' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        Mock Invoke-MirrorRun { throw 'state.json is locked' } -ParameterFilter { @($OnlyFolders) -contains 'private:Docs' }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeTrue
-        $r.OldCopyDeleted | Should -BeTrue
-        $r.Message | Should -Match '^Docs is now an encrypted folder\.'
-        $r.Message | Should -Match ([regex]::Escape('The old copy in PikPak at PikPak/PC-Mirror/' + (Get-PlainPlace -Path $script:docs) + ' was deleted'))
-        $r.Message | Should -Match 'The first encrypted sync did not run \(state\.json is locked\); it runs at the next sync\.'
-        $script:toasts.Count | Should -Be 1
-    }
-
-    It 'changes nothing when the last sync hits the delete safety stop' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 7; TooManyDeletes = $true } } }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'would be deleted'
-        @(Get-Purges).Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
-    }
-
-    It 'changes nothing while this month''s transfer limit is reached' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $s = Get-MirrorState -StateDir $raw.StateDir
-        $s.MonthStopped = '2026-10'
-        Save-MirrorState -StateDir $raw.StateDir -State $s
-        $before = [IO.File]::ReadAllBytes($path)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'transfer limit'
-        $script:calls.Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
-    }
-
-    It 'changes a folder with an old copy that cannot be deleted when it is kept, and refuses when it is to be deleted' {
-        # the old copy that cannot be deleted safely: an encrypted folder's crypt place (until Part 4)
-        $raw = New-RawConfig -Root $script:root -PrivatePaths @(@{ Name = 'Docs'; Dir = 'Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $before = [IO.File]::ReadAllBytes($path)
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'cannot be deleted safely'
-        $script:calls.Count | Should -Be 0
-        [IO.File]::ReadAllBytes($path) | Should -Be $before
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'plain' -Now $script:Now
-        $r.Changed | Should -BeTrue
-        @(Get-Purges).Count | Should -Be 0
-        $r.Message | Should -Match 'The old copy is still in PikPak'
-        $r.Message | Should -Not -Match 'delete'
-    }
-
-    It 'changes nothing when the settings file changed while the last sync ran' {
-        $raw = New-RawConfig -Root $script:root -Pairs @(@{ Name = 'Docs'; Dir = 'Docs'; Remote = 'D/Docs' })
-        $path = New-ConfigFile -Root $script:root -Raw $raw
-        $script:cfgPath = $path
-        $script:responder = {
-            param($a)
-            if ($a[0] -eq 'bisync') {
-                $x = Get-RawMirrorConfig -Path $script:cfgPath
-                $x['BwLimit'] = '1M'
-                $null = Save-MirrorConfig -Path $script:cfgPath -Config $x
-            }
+    It 'tells the truth when the first sync throws or stops at the transfer limit' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $script:runResult = {
+            param($keys)
+            if ($script:runs.Count -eq 2) { throw 'state.json is locked' }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0 }
         }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
-        $r.Changed | Should -BeFalse
-        $r.Message | Should -Match 'settings were changed'
-        @(Get-Purges).Count | Should -Be 0
-        (Get-RawMirrorConfig -Path $path).BwLimit | Should -Be '1M'
-        @((Get-MirrorConfig -Path $path).Pairs).Count | Should -Be 1
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $r.OldCopyPending | Should -BeTrue
+        $r.Message | Should -Match 'The first encrypted sync did not run \(state\.json is locked\); it runs at the next sync\.$'
+        ($script:logs -join "`n") | Should -Not -Match 'state\.json is locked'
+        $script:root = New-TestRoot; $script:docs = Join-Path $script:root 'watch\Docs'
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
+        $script:runs.Clear()
+        $script:runResult = {
+            param($keys)
+            if ($script:runs.Count -eq 2) { return [pscustomobject]@{ Ran = [string[]]@(); Skipped = [string[]]@('budget'); Errors = [string[]]@(); Moved = 0 } }
+            [pscustomobject]@{ Ran = $keys; Skipped = [string[]]@(); Errors = [string[]]@(); Moved = 0 }
+        }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        $r.Message | Should -Match 'Its upload continues at the next syncs \(transfer limit\)\.$'
     }
 }
 
 Describe 'Convert-Folder.ps1' {
-    It 'is a thin entry point with -ConfigPath -Path -To -DeleteOldCopy' {
+    It 'is a thin entry point with -ConfigPath -Path -To -DeleteOldCopy; a stop logs only its type' {
         $file = Join-Path $PSScriptRoot '..\scripts\Convert-Folder.ps1'
         $tokens = $null; $errs = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).ProviderPath, [ref]$tokens, [ref]$errs)
@@ -1526,5 +1538,10 @@ Describe 'Convert-Folder.ps1' {
         $text = [IO.File]::ReadAllText((Resolve-Path $file).ProviderPath)
         $text | Should -Match 'Invoke-MirrorFolderConversion'
         $text | Should -Match 'Get-Date'
+        $text | Should -Match ([regex]::Escape("'Change of kind stopped ({0})'"))
+        $text | Should -Match '-LogMessage'
+        # the log never gets the message (it names the folder)
+        $text | Should -Not -Match 'Change of kind finished'
+        $text | Should -Not -Match 'Write-MirrorLog -Config \$config -Message \$text'
     }
 }
