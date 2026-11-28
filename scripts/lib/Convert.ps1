@@ -806,12 +806,13 @@ function Find-ConfiguredInsideRawPlace {
 function Test-RegionCopyComplete {
     # Whether both sides of a region (a Get-SyncRegions item) hold the same: `rclone size --json` of its PC folder and of
     # its PikPak place, each with --filter-from -FilterFile (the region's filter file) and the region's
-    # --exclude-if-present flags (Get-RegionExcludeIfPresentArgs), as its sync sees them. @{ Ok; Pc; PikPak; Why }:
+    # --exclude-if-present flags (Get-RegionExcludeIfPresentArgs) and --ignore-case (bisync matches its filters
+    # ignoring case: a THUMBS.DB the sync leaves out must not be counted), as its sync sees them. @{ Ok; Pc; PikPak; Why }:
     # Pc / PikPak are Get-PlaceSize results ($null: not there); Ok when both are there and Count and Bytes are equal.
     # A failed measure is Ok $false with Why = the exception's type name (its message names the place).
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Region, [Parameter(Mandatory)][string]$FilterFile, [string]$LogFile)
-    $extra = [string[]](@('--filter-from', $FilterFile) + @(Get-RegionExcludeIfPresentArgs -Folder $Region))
+    $extra = [string[]](@('--filter-from', $FilterFile, '--ignore-case') + @(Get-RegionExcludeIfPresentArgs -Folder $Region))
     $pc = $null
     $pk = $null
     try {

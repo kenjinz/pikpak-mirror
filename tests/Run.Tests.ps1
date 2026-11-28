@@ -1485,6 +1485,31 @@ Describe 'Invoke-MirrorRun' {
         Should -Invoke Invoke-PendingOldCopyDeletes -Times 1 -Exactly
     }
 
+    It 'a pending old copy is measured with the filter file its region was synced with, also one not from the reconcile pass' {
+        $root = New-TestRoot
+        $idA = [guid]::NewGuid().ToString()
+        $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'A'; Priority = 1; Id = $idA })
+        $old = (Get-PlainPlace -Path (Join-Path $root 'watch')) + '/enc-A'
+        Set-Confirmed $cfg { param($s) Add-PendingOldCopy -State $s -Raw $old -Id $idA -Name 'A' -Kind 'private' -Now $script:Now }
+        # the reconcile pass hands back no filter file for A: the loop writes its own (Update-FolderFilterFile)
+        Mock Invoke-RunReconcile { @{ Skips = @{}; Forced = @(); Dirs = @{}; Filters = @{}; Moved = 0 } }
+        $script:catResponder = {
+            param($a)
+            if ($a[0] -eq 'size') { return @{ ExitCode = 0; Output = [string[]]@('{"count":3,"bytes":42}') } }
+            if ($a[0] -eq 'lsf') { return @{ ExitCode = 0; Output = [string[]]@() } }
+        }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('A')
+        @($r.Ran) | Should -Be @('A')
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        $used = Get-ArgValue $b[0] '--filters-file'
+        $used | Should -Not -BeNullOrEmpty
+        $sz = @($script:catCalls | Where-Object { $_[0] -eq 'size' })
+        $sz.Count | Should -Be 2
+        foreach ($x in $sz) { (Get-ArgValue $x '--filter-from') | Should -BeExactly $used }
+        @($script:calls | Where-Object { $_[0] -eq 'purge' }).Count | Should -Be 1
+        (Get-MirrorState -StateDir $cfg.StateDir).PendingOldCopies.Count | Should -Be 0
+    }
+
     It 'an -OnlyFolders run keeps the other folders'' problems on Home' {
         $root = New-TestRoot
         $secret = Join-Path $root 'secret'

@@ -613,6 +613,18 @@ Describe 'Old copies' {
             Invoke-PendingOldCopyDeletes -Config $C.Config -State $C.State -Ran $Ran -Regions $C.Regions -FilterFiles $C.Filters -Context $C.Ctx -Now $script:Now
         }
         function Get-Region { param([hashtable]$C, [string]$Key) @($C.Regions | Where-Object { [string]$_.StateKey -ceq $Key })[0] }
+        function Add-StoppedPair {
+            # Adds a stopped synced folder <root>\watch\<Dir> (its own Id) to the case's config; returns its place.
+            param([hashtable]$C, [string]$Name, [string]$Dir)
+            $local = Join-Path $C.Root ('watch\' + $Dir)
+            New-Item -ItemType Directory -Path $local -Force | Out-Null
+            $C.Config.Pairs = @(@($C.Config.Pairs) | Where-Object { $_ }) + @(@{
+                    Name = $Name; Local = $local; Remote = (Get-PlainPlace -Path $local); Priority = 1
+                    Id = [guid]::NewGuid().ToString(); Stopped = $true
+                })
+            $C.Regions = @(Get-SyncRegions -Config $C.Config)
+            Get-PlainPlace -Path $local
+        }
     }
     BeforeEach {
         $script:TreeCryptCache = $null
@@ -672,6 +684,8 @@ Describe 'Old copies' {
         foreach ($x in $sz) {
             (Get-ArgValue $x '--filter-from') | Should -BeExactly $f
             (Get-ArgValue $x '--exclude-if-present') | Should -BeExactly '.pikpak-sync.json'
+            # the filters match as the sync matches them (bisync runs with --ignore-case: THUMBS.DB is left out too)
+            $x | Should -Contain '--ignore-case'
             $x | Should -Not -Contain '--checksum'
         }
         $script:sizes[$pk] = @{ Code = 0; Count = 1; Bytes = 10 }
@@ -772,6 +786,17 @@ Describe 'Old copies' {
         $script:toasts.Count | Should -Be 1
         $script:toasts[0].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
         $script:toasts[0].LogMessage | Should -Not -Match 'Docs'
+        # a stopped configured folder at the place counts too (stopped ones included)
+        $c = New-Case
+        $stoppedPlace = Add-StoppedPair -C $c -Name 'Old' -Dir 'Old'
+        $c.State.PendingOldCopies.Clear()
+        Add-PendingOldCopy -State $c.State -Raw $stoppedPlace -Id $c.Id -Name 'Docs' -Kind 'pair' -Now $script:Now
+        $script:purges.Clear(); $script:toasts.Clear()
+        $r = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        $script:toasts[-1].Message | Should -BeExactly 'The old copy of Docs in PikPak was not deleted: a folder you sync is inside it or uses its place. Check it in PikPak and delete it yourself if you don''t need it.'
         # the place spelled in other case is the same place
         $c = New-Case -Back
         $c.State.PendingOldCopies.Clear()
@@ -820,6 +845,27 @@ Describe 'Old copies' {
         $null = Invoke-Case $c @($c.Key)
         $script:purges.Count | Should -Be 0
         $c.State.PendingOldCopies.Count | Should -Be 0
+        # ... also when that folder is stopped (stopped ones included)
+        $c = New-Case
+        $c.Config.Pairs[0].Stopped = $true
+        $c.Regions = @(Get-SyncRegions -Config $c.Config)
+        $c.State.PendingOldCopies.Clear()
+        Add-PendingOldCopy -State $c.State -Raw (Get-PlainPlace -Path (Join-Path $c.Root 'watch')) -Id $c.Id -Name 'Docs' -Kind 'pair' -Now $script:Now
+        $script:lsf = @{ Code = 0; Out = @() }
+        $r = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
+        $c.State.PendingOldCopies.Count | Should -Be 0
+        # a stopped configured folder's marker below the place (moved there in PikPak) counts too
+        $c = New-Case
+        $c.Config.Pairs[0].Stopped = $true
+        $c.Regions = @(Get-SyncRegions -Config $c.Config)
+        $base = 'pikpak:PC-Mirror/' + $c.OldRaw
+        $script:lsf = @{ Code = 0; Out = @('x/.pikpak-sync.json') }
+        $script:cats[$base + '/x/.pikpak-sync.json'] = (New-MarkerJson $c.MusicId)
+        $r = Invoke-Case $c @($c.Key)
+        $script:purges.Count | Should -Be 0
+        @($r.Dropped) | Should -Be @($c.Id)
         # a place that is not a folder below the mirror root's drive folder is never purged
         $c = New-Case
         $c.State.PendingOldCopies.Clear()

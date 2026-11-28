@@ -459,6 +459,8 @@ function Invoke-MirrorRun {
             ($null -ne $e) -and [bool]$e['Seeded']
         }
         $folders = @(@($regions | Where-Object { & $isSeeded $_ }) + @($regions | Where-Object { -not (& $isSeeded $_) }))
+        # StateKey -> the filter file each region was synced with in this run (5b)
+        $usedFilters = @{}
         if ($partial) {
             $folders = @($folders | Where-Object { $k = [string]$_.StateKey; @($only | Where-Object { $_ -ieq $k }).Count -gt 0 })
         }
@@ -569,6 +571,8 @@ function Invoke-MirrorRun {
                 # (Written by the reconcile pass already; the listing used it.)
                 if ($rec.Filters.ContainsKey($key)) { $filter = $rec.Filters[$key] }
                 else { $filter = Update-FolderFilterFile -Config $Config -Folder $folder }
+                # the filter file this region is synced with (5b measures its old copy check with the same one)
+                $usedFilters[$key] = [string]$filter.Path
                 $ps = $state.Pairs[$key]
                 if ($null -eq $ps) { $ps = @{ Seeded = $false; FilterHash = $null; Identity = $null; LastExit = $null; LastRun = $null }; $state.Pairs[$key] = $ps }
                 # The folder ID (an entry without Id skips this, as before): is the folder at this path still the
@@ -756,8 +760,11 @@ function Invoke-MirrorRun {
         #     A failure here never fails the run; it is logged by its type only (no path, no name).
         if ($null -ne $state.PendingOldCopies -and $state.PendingOldCopies.Count -gt 0) {
             try {
+                # the reconcile pass's filter files, then the ones the loop synced with (a region whose file the loop
+                # wrote itself is not in $rec.Filters)
                 $filterFiles = @{}
                 foreach ($fk in @($rec.Filters.Keys)) { $filterFiles[[string]$fk] = [string]$rec.Filters[$fk].Path }
+                foreach ($fk in @($usedFilters.Keys)) { $filterFiles[[string]$fk] = [string]$usedFilters[$fk] }
                 $null = Invoke-PendingOldCopyDeletes -Config $Config -State $state -Ran $ran.ToArray() -Regions $regions -FilterFiles $filterFiles -Context $ctx -Now $Now
             }
             catch {
