@@ -83,6 +83,7 @@ local folders only, and the owner's live checks (V30-V35 in `docs/OPEN-REQUIREME
 - Ruling R4: add a Focus-3 integration It (stopped + never-synced inner folder) — constraints say Focus 3 pinned in Task 4 — cost: ~1 min test time.
 - Ruling R5: fix them now in Task 6's fix round (per-move encrypted test → Id-only text; listing failure → Get-FolderLogName + type) — binding global constraint, small — cost: none.
 - Ruling R6: the final review's five findings (I1-I3, M4, M5) are fixed in one fix wave before the merge, nothing deferred; the run-issue toasts of encrypted folders now keep only '<encrypted folder (Id ..)>: <kind>' in the log (I3), which settles the earlier owner question for those toasts — cost: a less detailed log line for an encrypted folder's run issue (the toast and Home still give the full text).
+- Ruling R7: the fix wave's re-review left two load-bearing findings (the job notification again said "delete it yourself"; the duplicate-ID message could log an encrypted path); they were fixed in a small residual round of the same wave (dcf00f5) instead of being parked — unsafe advice in a delete path and the binding log rule — cost: one round beyond "one fix wave"; that round was checked by the controller, not by a fresh reviewer.
 
 Context for the rulings: R2's items were I1 (the measure now passes `--ignore-case`, as bisync does, otherwise a
 `THUMBS.DB` or `X.TMP` counted on the PC side only kept the old copy waiting forever) and two minors (tests for a
