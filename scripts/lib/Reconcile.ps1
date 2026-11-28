@@ -784,12 +784,16 @@ function Invoke-ReconcileMoves {
     # Returns @{ Moved = @(<move>); Failed = @(@{ Move; Kind; Message }); Dropped = @(<move>); Deferred = @(<move>) }.
     # The moves returned are copies; the plan given is not changed. -Entries: Get-TreeEntries of -Config, when the
     # caller has them already (otherwise built once here).
+    # -LogAsId: every log line names a folder only as 'folder Id <id>' and a failure by its exception's type name (no
+    # PC path, raw place or exception text), for callers that may move folders inside an encrypted folder (the change
+    # of kind). The rclone log file (-LogFile) is unchanged.
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)]$Plan,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
         [Parameter(Mandatory)][string]$LogFile,
-        [object[]]$Entries
+        [object[]]$Entries,
+        [switch]$LogAsId
     )
     if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
     $moves = @(
@@ -821,7 +825,9 @@ function Invoke-ReconcileMoves {
                 Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $m.FromPath -ToFlags $m.FromFlags -Remove
                 if ($Index.ContainsKey($m.Id)) { $Index.Remove($m.Id) }
                 $dropped.Add($m)
-                try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} is no longer on PikPak ({1}); the move to {2} was dropped' -f $m.FromPath, $from, $m.ToPath) } catch { }
+                $text = 'reconcile: {0} is no longer on PikPak ({1}); the move to {2} was dropped' -f $m.FromPath, $from, $m.ToPath
+                if ($LogAsId) { $text = 'reconcile: folder Id {0} is no longer on PikPak; its move was dropped' -f $m.Id }
+                try { Write-MirrorLog -Config $Config -Message $text } catch { }
                 continue
             }
             if ([int]$s.ExitCode -ne 0) { throw ('rclone lsf exit code {0} for {1}' -f $s.ExitCode, $from) }
@@ -845,7 +851,9 @@ function Invoke-ReconcileMoves {
                         $back = ([int]$b.ExitCode -eq 0)
                     }
                     if (-not $back) {
-                        try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} stays at {1}' -f $m.FromPath, $tempPath) } catch { }
+                        $text = 'reconcile: {0} stays at {1}' -f $m.FromPath, $tempPath
+                        if ($LogAsId) { $text = 'reconcile: folder Id {0} stays at its temporary place' -f $m.Id }
+                        try { Write-MirrorLog -Config $Config -Message $text } catch { }
                         Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $tempPath -ToFlags $m.ToFlags
                     }
                     if ([int]$t.ExitCode -eq 0) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
@@ -868,7 +876,7 @@ function Invoke-ReconcileMoves {
                     }
                     if ($null -eq $occ) { $fail = @{ Kind = 'folder-identity-mismatch'; Message = ($mismatch -f $m.ToPath) } }
                     else {
-                        $park = @{ Path = $occ.FromPath; Flags = $occ.FromFlags; TempPath = ($occ.FromPath.TrimEnd('\') + '.pikpak-move-' + $hex) }
+                        $park = @{ Id = $occ.Id; Path = $occ.FromPath; Flags = $occ.FromFlags; TempPath = ($occ.FromPath.TrimEnd('\') + '.pikpak-move-' + $hex) }
                         $park.Raw = ConvertTo-RawPlace -Config $Config -Path $park.Path -Flags $park.Flags -AsGiven
                         $park.TempRaw = ConvertTo-RawPlace -Config $Config -Path $park.TempPath -Flags $park.Flags -AsGiven
                         # The target must really be that place or lie under it (raw names, exact), or parking it
@@ -905,7 +913,9 @@ function Invoke-ReconcileMoves {
         }
         catch {
             $fail = @{ Kind = 'move-failed'; Message = ($moveFail -f $m.FromPath, $m.ToPath, $LogFile) }
-            try { Write-MirrorLog -Config $Config -Message ('reconcile: moving {0} to {1} failed: {2}' -f $m.FromPath, $m.ToPath, $_.Exception.Message) } catch { }
+            $text = 'reconcile: moving {0} to {1} failed: {2}' -f $m.FromPath, $m.ToPath, $_.Exception.Message
+            if ($LogAsId) { $text = 'reconcile: moving folder Id {0} failed ({1})' -f $m.Id, $_.Exception.GetType().Name }
+            try { Write-MirrorLog -Config $Config -Message $text } catch { }
         }
 
         # Failed: move a parked folder back (and its entries and the later Froms with it), then stop.
@@ -924,7 +934,9 @@ function Invoke-ReconcileMoves {
                 }
             }
             else {
-                try { Write-MirrorLog -Config $Config -Message ('reconcile: {0} stays parked at {1}' -f $park.Path, $park.TempPath) } catch { }
+                $text = 'reconcile: {0} stays parked at {1}' -f $park.Path, $park.TempPath
+                if ($LogAsId) { $text = 'reconcile: folder Id {0} stays parked at a temporary place' -f $park.Id }
+                try { Write-MirrorLog -Config $Config -Message $text } catch { }
             }
         }
         $failed.Add(@{ Move = $m; Kind = $fail.Kind; Message = $fail.Message })

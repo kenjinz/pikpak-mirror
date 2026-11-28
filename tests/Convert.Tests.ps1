@@ -1150,7 +1150,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         Format-ConversionSize -Bytes 1GB | Should -BeExactly '1.0 GB'
         Format-ConversionSize -Bytes (300MB) | Should -BeExactly '300 MB'
         Format-ConversionSize -Bytes 1 | Should -BeExactly '1 MB'
-        Format-ConversionSize -Bytes 0 | Should -BeExactly '1 MB'
+        Format-ConversionSize -Bytes 0 | Should -BeExactly '0 MB'
+        Format-ConversionSize -Bytes (-5MB) | Should -BeExactly '0 MB'
         $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
         [void]$script:pk.Add((Get-Place (Join-Path $script:docs 'Kept')))
         $before = [IO.File]::ReadAllBytes($j.Path)
@@ -1175,6 +1176,11 @@ Describe 'Invoke-MirrorFolderConversion' {
         $ab[0] | Should -Contain 'pikpak:'
         $ab[0] | Should -Contain '--json'
         $script:toasts[0].LogMessage | Should -BeExactly ('Change of kind of folder Id {0}: not changed' -f $j.Ids['Docs'])
+        # more used than the account holds: no free space, said as 0
+        $script:aboutR = @{ Code = 0; Total = 1GB; Used = 2GB }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Message | Should -Match ([regex]::Escape('(0 MB free, 1.1 GB needed:'))
+        $script:runs.Count | Should -Be 0
     }
 
     It 'rclone about failing: nothing changed' {
@@ -1223,6 +1229,57 @@ Describe 'Invoke-MirrorFolderConversion' {
         (Get-MirrorState -StateDir $j.Cfg.StateDir).PendingOldCopies.Count | Should -Be 0
         [IO.File]::Exists((Join-Path $script:docs '.pikpak-encrypted.json')) | Should -BeFalse
         [IO.File]::Exists((Join-Path $j.Cfg.StateDir 'id-index.json')) | Should -BeTrue
+    }
+
+    It 'a move back that fails too says so honestly (not "Nothing was changed")' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Docs\Lock' })
+        $keptFrom = Get-Place (Join-Path $script:docs 'Kept')
+        $keptTo = (Get-WatchPlace) + '/enc-Docs/Kept'
+        $lockFrom = (Get-Place $script:docs) + '/enc-Lock'
+        foreach ($p in @($keptFrom, $lockFrom)) { [void]$script:pk.Add($p) }
+        $script:moveFail = { param($f, $t) $f -ceq $lockFrom -or $f -ceq $keptTo }
+        $before = [IO.File]::ReadAllBytes($j.Path)
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        $r.Message | Should -Not -Match 'Nothing was changed'
+        $r.Message | Should -Match "^Docs was not changed: the folders set up inside it couldn't be moved in PikPak \(.+\), and some that were already moved couldn't be moved back\. The settings were not changed, but PikPak needs sorting out: open PikPak Sync \(log: .+\)\.$"
+        $script:pk.Contains($keptTo) | Should -BeTrue
+        [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
+        $script:runs.Count | Should -Be 1
+    }
+
+    It 'the moves log folder Ids only, also inside an encrypted folder (one dropped, one failed)' {
+        $j = New-Job -Pairs @(@{ Name = 'Kept'; Dir = 'Lock\Sub\Kept' }, @{ Name = 'Photos'; Dir = 'Lock\Sub\Photos' }) -PrivatePaths @(@{ Name = 'Lock'; Dir = 'Lock' })
+        $sub = Join-Path $script:root 'watch\Lock\Sub'
+        # Kept was never synced (not in PikPak: dropped); moving Photos fails
+        $photosFrom = (Get-WatchPlace) + '/enc-Lock/enc-Sub/Photos'
+        [void]$script:pk.Add($photosFrom)
+        $script:moveFail = { param($f, $t) $f -ceq $photosFrom }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $sub -To 'plain' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeFalse
+        @(Get-Moves).Count | Should -Be 1
+        $script:logs.Count | Should -BeGreaterThan 0
+        foreach ($l in $script:logs) {
+            $l | Should -Not -Match 'Lock'
+            $l | Should -Not -Match 'Kept'
+            $l | Should -Not -Match 'Photos'
+            $l | Should -Not -Match 'Sub'
+            $l | Should -Not -Match ([regex]::Escape($script:root))
+            $l | Should -Not -Match 'PC-Mirror'
+        }
+        ($script:logs -join "`n") | Should -Match ([regex]::Escape(('reconcile: folder Id {0} is no longer on PikPak; its move was dropped' -f $j.Ids['Kept'])))
+        ($script:logs -join "`n") | Should -Match ([regex]::Escape(('reconcile: moving folder Id {0} failed (RuntimeException)' -f $j.Ids['Photos'])))
+    }
+
+    It 'a failed save of the ID index after the moves is logged by its type and the change goes on' {
+        $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' }, @{ Name = 'Kept'; Dir = 'Docs\Kept' })
+        [void]$script:pk.Add((Get-Place (Join-Path $script:docs 'Kept')))
+        Mock Save-IdIndex { throw (New-Object IO.IOException ('locked ' + $Config.StateDir)) }
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $r.Changed | Should -BeTrue
+        @(Get-Moves).Count | Should -Be 1
+        ($script:logs -join "`n") | Should -Match 'saving the ID index failed \(IOException\)'
+        ($script:logs -join "`n") | Should -Not -Match ([regex]::Escape($script:root))
     }
 
     It 'a failed save of the new settings moves the set-up folders inside back' {

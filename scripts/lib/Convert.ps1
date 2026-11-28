@@ -451,8 +451,10 @@ function Get-ConversionRunProblem {
 }
 
 function Format-ConversionSize {
-    # A size for the owner: '{0:0.0} GB' (invariant culture) from 1 GB up, else whole MB ('{0} MB', at least 1).
+    # A size for the owner: '{0:0.0} GB' (invariant culture) from 1 GB up, else whole MB ('{0} MB', at least 1);
+    # nothing (0 or less) is '0 MB'.
     param([Parameter(Mandatory)][long]$Bytes)
+    if ($Bytes -le 0) { return '0 MB' }
     if ($Bytes -ge 1GB) { return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0} GB', ($Bytes / 1GB)) }
     $mb = [long][math]::Round($Bytes / 1MB)
     if ($mb -lt 1) { $mb = 1 }
@@ -507,6 +509,17 @@ function Get-RemoteFreeBytes {
     [long]($total - $used)
 }
 
+function Save-ConversionIdIndex {
+    # Internal: Save-IdIndex that never throws. A failure is logged by its type only; the moves made in PikPak stand
+    # (the next runs' listings record where the folders are).
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)]$Index)
+    try { Save-IdIndex -Config $Config -Index $Index }
+    catch {
+        $t = $_.Exception.GetType().Name
+        try { Write-MirrorLog -Config $Config -Message ('Change of kind: saving the ID index failed ({0})' -f $t) } catch { }
+    }
+}
+
 function Undo-ConversionInsideMoves {
     # Internal: moves the set-up folders -Moved (moves Invoke-ReconcileMoves returned as Moved) back to where they were,
     # in reverse order (flags swapped, the To spelled by the tree entries of -Config, the config before the change).
@@ -521,11 +534,11 @@ function Undo-ConversionInsideMoves {
     $index = Get-IdIndex -Config $Config
     $ok = $false
     try {
-        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $back } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Config)
+        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $back } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Config) -LogAsId
         $ok = (@($r.Failed).Count -eq 0 -and @($r.Deferred).Count -eq 0 -and @($r.Dropped).Count -eq 0)
     }
     catch { $ok = $false }
-    finally { Save-IdIndex -Config $Config -Index $index }
+    finally { Save-ConversionIdIndex -Config $Config -Index $index }
     $ok
 }
 
@@ -535,31 +548,30 @@ function Move-ConversionInsideFolders {
     # Plan.NewConfig) on the ID index. A source missing in PikPak (never synced) is dropped, no failure. On any Failed or
     # Deferred move, the ones moved are moved back (Undo-ConversionInsideMoves). The index is saved in every case.
     # -Config: the loaded config before the change. Returns @{ Ok [bool]; Moved [int]; Message (why not Ok, may name
-    # PC paths: for the toast, never the log); Done (the moves made, for an undo) }.
+    # PC paths: for the toast, never the log); Done (the moves made, for an undo); MovedBack ([bool]; $false when a
+    # folder moved before the failure could not be moved back) }.
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Plan, [Parameter(Mandatory)][string]$LogFile)
     $moves = @(foreach ($p in @($Plan.Moves)) {
             if ($null -eq $p) { continue }
             @{ Id = [string]$p.Id; FromPath = [string]$p.Path; FromFlags = [string]$p.FromFlags; ToPath = [string]$p.Path; ToFlags = [string]$p.ToFlags; CaseOnly = $false }
         })
-    if ($moves.Count -eq 0) { return @{ Ok = $true; Moved = 0; Message = $null; Done = @() } }
+    if ($moves.Count -eq 0) { return @{ Ok = $true; Moved = 0; Message = $null; Done = @(); MovedBack = $true } }
     $index = Get-IdIndex -Config $Config
     $r = $null
     $err = $null
     try {
-        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $moves } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Plan.NewConfig)
+        $r = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = $moves } -Index $index -LogFile $LogFile -Entries @(Get-TreeEntries -Config $Plan.NewConfig) -LogAsId
     }
     catch { $err = $_.Exception.GetType().Name }
-    finally { Save-IdIndex -Config $Config -Index $index }
-    if ($null -ne $err) { return @{ Ok = $false; Moved = 0; Message = ('the move failed ({0})' -f $err); Done = @() } }
+    finally { Save-ConversionIdIndex -Config $Config -Index $index }
+    if ($null -ne $err) { return @{ Ok = $false; Moved = 0; Message = ('the move failed ({0})' -f $err); Done = @(); MovedBack = $true } }
     $done = @(@($r.Moved) | Where-Object { $null -ne $_ })
-    if (@($r.Failed).Count -eq 0 -and @($r.Deferred).Count -eq 0) { return @{ Ok = $true; Moved = $done.Count; Message = $null; Done = $done } }
+    if (@($r.Failed).Count -eq 0 -and @($r.Deferred).Count -eq 0) { return @{ Ok = $true; Moved = $done.Count; Message = $null; Done = $done; MovedBack = $true } }
     $msg = 'not every folder could be moved'
     $f = @($r.Failed) | Select-Object -First 1
     if ($null -ne $f -and -not [string]::IsNullOrEmpty([string]$f.Message)) { $msg = ([string]$f.Message).TrimEnd('.') }
-    if (-not (Undo-ConversionInsideMoves -Config $Config -Moved $done -LogFile $LogFile)) {
-        $msg += '; some of them could not be moved back, open PikPak Sync to sort it out'
-    }
-    @{ Ok = $false; Moved = $done.Count; Message = $msg; Done = @() }
+    $back = Undo-ConversionInsideMoves -Config $Config -Moved $done -LogFile $LogFile
+    @{ Ok = $false; Moved = $done.Count; Message = $msg; Done = @(); MovedBack = [bool]$back }
 }
 
 function Invoke-MirrorFolderConversion {
@@ -634,7 +646,7 @@ function Invoke-MirrorFolderConversion {
     if ([long]$free -lt $need) {
         & $log ('not changed: not enough free space in PikPak ({0} bytes free, {1} needed)' -f $free, $need)
         return (& $notChanged ('there is not enough free space in PikPak ({0} free, {1} needed: the new copy is uploaded before the old one is deleted). Free up space in PikPak first.' -f
-                (Format-ConversionSize -Bytes $free), (Format-ConversionSize -Bytes $need)))
+                (Format-ConversionSize -Bytes ([math]::Max([long]0, [long]$free))), (Format-ConversionSize -Bytes $need)))
     }
 
     # 3. Last sync of every region the change touches (D11).
@@ -681,7 +693,11 @@ function Invoke-MirrorFolderConversion {
             $mlog = New-RunLogFile -Context @{ StateDir = $cfg.StateDir; Now = (& $at); LogCounter = 0 } -Label 'convert-moves'
             $mv = Move-ConversionInsideFolders -Config $cfg -Plan $plan -LogFile $mlog
             if (-not $mv.Ok) {
-                & $log ('not changed: the folders set up inside it could not be moved in PikPak (log {0})' -f $mlog)
+                & $log ('not changed: the folders set up inside it could not be moved in PikPak (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
+                if (-not $mv.MovedBack) {
+                    & $log ('moving the set-up folders inside it back failed (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
+                    return (& $notChanged ("the folders set up inside it couldn't be moved in PikPak ({0}), and some that were already moved couldn't be moved back. The settings were not changed, but PikPak needs sorting out: open PikPak Sync (log: {1})." -f $mv.Message, $mlog))
+                }
                 return (& $notChanged ("the folders set up inside it couldn't be moved in PikPak ({0}). Nothing was changed." -f $mv.Message))
             }
             $moved = [int]$mv.Moved
@@ -699,7 +715,7 @@ function Invoke-MirrorFolderConversion {
         if ($null -ne $saveErr) {
             & $log 'not changed: the new settings could not be saved'
             if ($done.Count -gt 0 -and -not (Undo-ConversionInsideMoves -Config $cfg -Moved $done -LogFile $mlog)) {
-                & $log ('moving the set-up folders inside it back failed (log {0})' -f $mlog)
+                & $log ('moving the set-up folders inside it back failed (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
                 $saveErr += '; the folders set up inside it could not all be moved back in PikPak, open PikPak Sync to sort it out'
             }
             return (& $notChanged ('the new settings could not be saved ({0}).' -f $saveErr))
