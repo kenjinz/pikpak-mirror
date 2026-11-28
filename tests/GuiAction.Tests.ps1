@@ -2228,6 +2228,27 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $s.Path)).Count | Should -Be 0
             (Get-MirrorState -StateDir $s.StateDir).Pairs['Docs']['AcceptRemoteId'] | Should -BeTrue
         }
+        It 'Give a new ID on the tree for an encrypted folder only renames the label: same merge text, flag under the new key' {
+            $s = New-TestSetup -Private -Tree
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @('_holding/') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'private:' }
+            $id = New-FolderId
+            Set-TestRaw $s { param($raw) @($raw.PrivatePaths)[0]['Id'] = $id }
+            Write-TestMarker -Path $s.Photos -Id $id -Kind 'private' -Name 'Photos' -RemotePath 'private:Photos'
+            $merge = "Would give 'Photos' a new ID. Its copy in PikPak stays at its place and takes the new ID at the next sync (a merge: nothing is deleted)."
+            $r = Invoke-Req (New-Req 'folders.newId' @{ name = 'Photos'; private = $true } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.preview) | Should -Be @($merge)
+            $r = Invoke-Req (New-Req 'folders.newId' @{ name = 'Photos'; private = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.name | Should -Be 'Photos (2)'
+            $e = Get-TestPriv $s 'Photos (2)'
+            $e.Path | Should -Be $s.Photos
+            [string]$e.Id | Should -Not -Be $id
+            (Read-FolderMarker -Path $s.Photos).Id | Should -Be ([string]$e.Id)
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $s.Path)).Count | Should -Be 0
+            $st = (Get-MirrorState -StateDir $s.StateDir).Pairs
+            $st['private:Photos (2)']['AcceptRemoteId'] | Should -BeTrue
+        }
         It 'newId for an encrypted folder: the next free name' {
             $s = New-TestSetup -Private
             Mock Invoke-GuiRclone { New-RcloneResult -Output @('_holding/') } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' -and $RcloneArgs[1] -eq 'private:' }
@@ -5619,6 +5640,15 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Lock'; private = $true }) $s.Path
         $r.ok | Should -BeTrue
         Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-Resync private:Lock$' }
+    }
+    It 'Repair of a folder inside a stopped one names the stopped parent' {
+        $s = New-NestedSetup
+        Set-TestRaw $s { param($raw) @($raw.Pairs | Where-Object { $_.Name -eq 'Docs' })[0].Stopped = $true }
+        $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Sub'; private = $false }) $s.Path
+        $r.error.code | Should -Be 'refused'
+        $r.error.message | Should -Be ("'Sub' is inside {0}, which is stopped. Start {0} first." -f $s.Docs)
+        $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Docs'; private = $false }) $s.Path
+        $r.error.message | Should -Be "'Docs' is stopped. Start sync first."
     }
     It 'folders.remove, private.remove and private.add are unknown actions now (bad-request)' {
         $s = New-TestSetup -Private

@@ -2436,9 +2436,11 @@ function Set-GuiAcceptRemoteId {
 }
 
 function Invoke-GuiActionFoldersNewId {
-    # "Give a new ID": the folder starts a new copy in PikPak (the old one stays where it is). A synced folder gets
-    # its path-derived place (with a suffix while taken, its current place included); an encrypted folder the
-    # next free name. The ID file is rewritten now when the folder is there.
+    # "Give a new ID". Before the tree: the folder starts a new copy in PikPak (the old one stays where it is); a
+    # synced folder gets its path-derived place (with a suffix while taken, its current place included), an
+    # encrypted folder the next free name. On the tree the place is the PC path, so nothing moves: the folder keeps its
+    # place (an encrypted one only gets a free Name, a label) and the next resync is a merge. The ID file is
+    # rewritten now when the folder is there.
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $sel = Get-GuiFolderSelection $Ctx
     Assert-GuiNotSyncing $Ctx
@@ -2455,7 +2457,6 @@ function Invoke-GuiActionFoldersNewId {
         $remote = Get-PlainPlace -Path ([string]$f.Local)
         $entry['Remote'] = $remote
         $out['remote'] = $remote
-        $place = '{0}/{1}' -f $raw['MirrorRoot'], $remote
     }
     elseif ($sel.Key -eq 'Pairs') {
         $remote = Get-GuiFreePairRemote -Config $raw -Path ([string]$f.Local) -Taken (Get-GuiPairRemoteKeys -Config $raw) -Ctx $Ctx
@@ -2467,13 +2468,15 @@ function Invoke-GuiActionFoldersNewId {
         $name = Get-GuiFreePrivateName -Ctx $Ctx -Raw $raw -Path ([string]$f.Local)
         $entry['Name'] = $name
         $out['name'] = $name
-        $place = 'encrypted as ' + $name
+        # On the tree the Name is only a label and the state key: the place in PikPak comes from the PC path, so
+        # nothing moves (Get-TreePlaceParts never reads Name).
+        if (-not $onTree) { $place = 'encrypted as ' + $name }
     }
     $entry['Id'] = $id
     Save-GuiConfig -Ctx $Ctx -Config $raw
     if (Test-GuiPreview $Ctx) {
         $out['saved'] = $false
-        if ($sel.Key -eq 'Pairs' -and $onTree) {
+        if ($onTree) {
             $out['preview'] = @(("Would give '{0}' a new ID. Its copy in PikPak stays at its place and takes the new ID at the next sync (a merge: nothing is deleted)." -f $sel.Name))
         }
         else {
@@ -2581,14 +2584,22 @@ function Invoke-GuiActionSyncRepair {
     if ($priv -is [bool] -and $priv) { $kind = 'private' }
     $folder = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Name -ieq $name }) | Select-Object -First 1
     if ($null -eq $folder) { throw (New-GuiException 'not-found' ("No synced folder is called '{0}'." -f $name)) }
-    if ([bool]$folder.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name)) }
+    $tree = @(Get-TreeEntries -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Entry['Name'] -ieq [string]$folder.Name }) | Select-Object -First 1
+    if ([bool]$folder.Stopped) {
+        # Stopped by an enclosing folder (not by its own flag): name the top-most stopped one.
+        $anc = $null
+        if ($null -ne $tree -and -not [bool]$tree.Entry['Stopped']) {
+            for ($n = $tree.Parent; $null -ne $n; $n = $n.Parent) { if ([bool]$n.Entry['Stopped']) { $anc = $n } }
+        }
+        if ($null -ne $anc) { throw (New-GuiException 'refused' ("'{0}' is inside {1}, which is stopped. Start {1} first." -f $folder.Name, $anc.Local)) }
+        throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name))
+    }
     Assert-GuiNotSyncing $Ctx
     Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'repair'
     # A folder nested in one of the same kind is synced by that one's region (there is no state of its own to
     # resync): the region root is repaired.
     $resyncKey = [string]$folder.StateKey
     $partOf = $null
-    $tree = @(Get-TreeEntries -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Entry['Name'] -ieq [string]$folder.Name }) | Select-Object -First 1
     if ($null -ne $tree) {
         $regionRoot = Get-TreeRegionRoot -TreeEntry $tree
         if ($null -eq $regionRoot) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name)) }
