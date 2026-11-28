@@ -220,9 +220,15 @@ function ConvertTo-EncryptedNames {
 
     $parsed = New-OrdinalTable
     foreach ($line in @($r.Output)) {
-        $i = ([string]$line).IndexOf("`t")
+        # '<name> <TAB> <encrypted>': exactly one space on each side of the tab, so a name keeps outer spaces.
+        $s = ([string]$line).TrimEnd("`r", "`n")
+        $i = $s.IndexOf("`t")
         if ($i -lt 0) { continue }
-        $parsed[([string]$line).Substring(0, $i).Trim()] = ([string]$line).Substring($i + 1).Trim()
+        $in = $s.Substring(0, $i)
+        if ($in.EndsWith(' ')) { $in = $in.Substring(0, $in.Length - 1) }
+        $out = $s.Substring($i + 1)
+        if ($out.StartsWith(' ')) { $out = $out.Substring(1) }
+        $parsed[$in] = $out
     }
     foreach ($n in $missing) {
         if (-not $parsed.ContainsKey($n) -or [string]::IsNullOrEmpty($parsed[$n])) {

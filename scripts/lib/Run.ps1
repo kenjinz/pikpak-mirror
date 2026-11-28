@@ -116,6 +116,17 @@ function New-SyncFolder {
     $f
 }
 
+function Get-FolderLogName {
+    # How a log line names a folder: its Name for a pair; for an encrypted folder (or any folder inside one) only
+    # 'encrypted folder (Id <id>)', or 'encrypted folder' when it has no Id: the log never holds its name.
+    param([Parameter(Mandatory)]$Folder)
+    $encrypted = ([string]$Folder['Kind'] -eq 'private') -or [bool]$Folder['InEncrypted']
+    if (-not $encrypted) { return [string]$Folder['Name'] }
+    $id = [string]$Folder['Id']
+    if ([string]::IsNullOrWhiteSpace($id)) { return 'encrypted folder' }
+    'encrypted folder (Id {0})' -f $id
+}
+
 function Get-SyncFolderItems {
     # Internal (Get-SyncFolders, Get-SyncRegions): @{ Items = @(@{ Tree; Folder }) in Get-SyncFolders order;
     # Batch = Get-EncryptedNameBatch result }. Every encrypted name the places need, plus -ExtraNames, is
@@ -601,7 +612,7 @@ function Invoke-MirrorRun {
                 # PikPak ID file with the PC one. Skipped once; cleared after the bisync unless a budget stop cut it off.
                 $acceptRemote = [bool]$ps['AcceptRemoteId']
                 if ($resync -and $hasId -and $acceptRemote) {
-                    Write-MirrorLog -Config $Config -Message ('{0}: PikPak ID check skipped once (Use this folder anyway)' -f $name)
+                    Write-MirrorLog -Config $Config -Message ('{0}: PikPak ID check skipped once (Use this folder anyway)' -f (Get-FolderLogName -Folder $folder))
                 }
                 if ($resync -and $hasId -and -not $acceptRemote) {
                     # A resync merges both sides: the PikPak place must not hold another folder's copy. A normal
@@ -686,7 +697,7 @@ function Invoke-MirrorRun {
                     $stopped = $true
                     $null = $attempted.Remove($key)   # cut off: its earlier problems are not judged solved
                     $ps['Seeded'] = $false
-                    Write-MirrorLog -Config $Config -Message ('{0}: run budget reached, continues at the next sync' -f $name)
+                    Write-MirrorLog -Config $Config -Message ('{0}: run budget reached, continues at the next sync' -f (Get-FolderLogName -Folder $folder))
                 }
                 elseif ($r.EmptyListing) {
                     $side = 'PC'

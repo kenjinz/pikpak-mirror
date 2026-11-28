@@ -70,9 +70,10 @@ function Get-IdIndex {
         }
     }
     catch {
-        $why = $_.Exception.Message
+        # The file can hold PC paths of encrypted folders, and a parse error quotes its content: log only the type.
+        $why = $_.Exception.GetType().Name
         Copy-ReconcileBadFile -Path $file
-        try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty (kept as {0}.bad): {1}' -f $file, $why) } catch { }
+        try { Write-MirrorLog -Config $Config -Message ('id-index unreadable, starting empty (the file was kept as a .bad copy): {0}' -f $why) } catch { }
         return (New-OrdinalTable)
     }
     if ($dropped.Count -gt 0) {
@@ -1004,6 +1005,8 @@ function Invoke-RunReconcile {
     #    Dropped move forces a resync of the regions holding its From and To places.
     # 5. A region holding an index entry at a temporary '.pikpak-move-' place with no PC folder there (a folder
     #    left parked by this run or an earlier one) is skipped ('move-deferred', logged): its sync would delete it.
+    #    Unless no listed directory carries its ID and its region syncs: then `lsf <raw place> --max-depth 1` says
+    #    whether PikPak still has it (exit 3: gone, the entry and those under it are dropped and nothing waits).
     # 6. Save-IdIndex and Save-IdSearched when anything changed them (a failed save is logged).
     # Returns @{ Skips = @{ <StateKey> = @{ Kind; Message; Log } } (the first reason per region); Forced =
     # HashSet of StateKeys (OrdinalIgnoreCase); Dirs = @{ <StateKey> = List of Update-DirectoryIds Dirs };
@@ -1071,6 +1074,7 @@ function Invoke-RunReconcile {
     }
 
     $changed = $false
+    $carried = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if ($listings.Count -gt 0) {
         # 2. IDs.
         $ud = Update-DirectoryIds -Config $Config -Listings $listings.ToArray() -Index $Index -Entries $treeEntries
@@ -1093,6 +1097,7 @@ function Invoke-RunReconcile {
             $k = [string]$d.StateKey
             if (-not $dirsBy.ContainsKey($k)) { $dirsBy[$k] = New-Object System.Collections.Generic.List[object] }
             $dirsBy[$k].Add($d)
+            [void]$carried.Add([string]$d.Id)
             if ([bool]$d.Minted -and $Searched.Add(([string]$d.Id).ToLowerInvariant())) { $changed = $true }
         }
         $names = @{}
@@ -1202,9 +1207,16 @@ function Invoke-RunReconcile {
     }
 
     # 5. A folder left at a temporary place (this run or an earlier one): the sync of the region around it would
-    #    delete it there.
-    foreach ($id in @($Index.Keys)) {
-        $p = [string]$Index[$id].Path
+    #    delete it there. When no listed directory carries its ID this run and its region would sync, its raw place
+    #    is looked up in PikPak (`lsf --max-depth 1`, to the reconcile log): exit 3 = it is gone, so its entries are
+    #    dropped and the region is not held back; anything else keeps the region waiting.
+    $parkedMsg = $deferredMsg + ' See RECOVERY.md "A folder waits for a move".'
+    $parkedLog = $null
+    $parkedKnown = New-Object System.Collections.Generic.List[object]   # @{ Key; Gone } of the places looked up
+    foreach ($id in @($Index.Keys | Sort-Object { ([string]$Index[$_].Path).Length })) {
+        if (-not $Index.ContainsKey($id)) { continue }   # dropped with the folder it sat under
+        $e = $Index[$id]
+        $p = [string]$e.Path
         if ($p.IndexOf('.pikpak-move-', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         $there = $false
         try { $there = [IO.Directory]::Exists($p) } catch { $there = $false }
@@ -1212,8 +1224,41 @@ function Invoke-RunReconcile {
         $o = $null
         try { $o = & $ownerOf $p } catch { $o = $null }
         if ($null -eq $o) { continue }
-        & $log ('{0} is still parked at {1} in PikPak; {2} waits until it is moved back' -f $id, $p, $o.Name)
-        & $skip ([string]$o.StateKey) 'move-deferred' ($deferredMsg -f $o.Name) $null
+        $where = ''
+        if ([string]$e.Kind -ne 'private' -and ([string]$e.Flags).IndexOf('1') -lt 0) { $where = ' at ' + $p }
+        $oName = Get-FolderLogName -Folder $o
+
+        $gone = $false
+        $looked = $false
+        if (-not $carried.Contains([string]$id) -and (& $isSyncing $o)) {
+            $pkey = ConvertTo-PrefixKey $p
+            $known = $null
+            foreach ($k in $parkedKnown) { if ($pkey.StartsWith([string]$k.Key, [StringComparison]::Ordinal)) { $known = $k; break } }
+            if ($null -ne $known) { $looked = $true; $gone = [bool]$known.Gone }
+            else {
+                try {
+                    $raw = ConvertTo-RawPlace -Config $Config -Path $p -Flags ([string]$e.Flags) -AsGiven
+                    if ($null -eq $parkedLog) { $parkedLog = & $newLog 'reconcile' }
+                    $s = Invoke-RcloneOutput -Arguments @('lsf', $raw, '--max-depth', '1', '--log-level', 'INFO', '--log-file', $parkedLog)
+                    $looked = $true
+                    $gone = ([int]$s.ExitCode -eq 3)
+                }
+                catch {
+                    $looked = $false
+                    & $log ('looking up the parked folder (Id {0}) in PikPak failed ({1})' -f $id, $_.Exception.GetType().Name)
+                }
+                if ($looked) { $parkedKnown.Add(@{ Key = $pkey; Gone = $gone }) }
+            }
+        }
+        if ($looked -and $gone) {
+            Move-ReconcileIndexPlaces -Index $Index -FromPath $p -FromFlags ([string]$e.Flags) -ToPath $p -ToFlags ([string]$e.Flags) -Remove
+            if ($Index.ContainsKey($id)) { $Index.Remove($id) }
+            $changed = $true
+            & $log ('a parked folder (Id {0}) is gone from PikPak; its entry was dropped' -f $id)
+            continue
+        }
+        & $log ('{0} is still parked{1} in PikPak; {2} waits until it is moved back' -f $id, $where, $oName)
+        & $skip ([string]$o.StateKey) 'move-deferred' ($parkedMsg -f $o.Name) $null
     }
 
     # 6. The index, before any sync runs.

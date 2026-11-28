@@ -118,6 +118,15 @@ Describe 'Tree encrypted names' {
         $r[$name] | Should -Be 'zzz'
         Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly -ParameterFilter { $Arguments -contains $name -and $Arguments -notcontains 'A' }
     }
+    It 'ConvertTo-EncryptedNames keeps a leading and a trailing space' {
+        # rclone prints '<name> <TAB> <encrypted>': one space each side of the tab
+        Mock Invoke-RcloneOutput { [pscustomobject]@{ ExitCode = 0; Output = @(" Lead `t encLead","Trail  `t encTrail") } }
+        $script:TreeCryptCache = New-OrdinalTable
+        $r = ConvertTo-EncryptedNames -Config @{ PrivateRemote = 'private' } -Names @(' Lead', 'Trail ')
+        $r[' Lead'] | Should -BeExactly 'encLead'
+        $r['Trail '] | Should -BeExactly 'encTrail'
+        $r.Count | Should -Be 2
+    }
     It 'returns an empty table for no names without calling rclone' {
         Mock Invoke-RcloneOutput { throw 'must not be called' }
         $script:TreeCryptCache = @{}

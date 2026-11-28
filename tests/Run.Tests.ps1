@@ -1833,6 +1833,28 @@ Describe 'Invoke-MirrorRun' {
             (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha']['AcceptRemoteId'] | Should -BeTrue
         }
 
+        It 'the "Use this folder anyway" and budget log lines name an encrypted folder by its Id' {
+            $root = New-TestRoot
+            $lock = Join-Path $root 'Lock'
+            New-Item -ItemType Directory -Path $lock -Force | Out-Null
+            $cfg = New-TestConfig -Root $root -Pairs @() -PrivatePaths @(@{ Path = $lock; Name = 'Lock'; Id = $script:id2 })
+            Set-Confirmed $cfg { param($s) $s.Pairs['private:Lock'] = @{ AcceptRemoteId = $true } }
+            $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 8; BudgetHit = $true } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $logFile = Join-Path $cfg.StateDir ('logs\' + (Get-Date).ToString('yyyy-MM-dd') + '.log')
+            $text = Get-Content -LiteralPath $logFile -Raw
+            $text | Should -Match ([regex]::Escape('encrypted folder (Id ' + $script:id2 + '): PikPak ID check skipped once (Use this folder anyway)'))
+            $text | Should -Match ([regex]::Escape('encrypted folder (Id ' + $script:id2 + '): run budget reached, continues at the next sync'))
+            $text | Should -Not -Match 'Lock'
+        }
+
+        It 'Get-FolderLogName: the Name of a pair, the Id of an encrypted folder, no Id no name' {
+            Get-FolderLogName -Folder @{ Kind = 'pair'; Name = 'Docs'; Id = $script:id1 } | Should -BeExactly 'Docs'
+            Get-FolderLogName -Folder @{ Kind = 'private'; Name = 'Lock'; Id = $script:id2 } | Should -BeExactly ('encrypted folder (Id ' + $script:id2 + ')')
+            Get-FolderLogName -Folder @{ Kind = 'private'; Name = 'Lock'; Id = $null } | Should -BeExactly 'encrypted folder'
+            Get-FolderLogName -Folder @{ Kind = 'pair'; Name = 'Sub'; Id = $script:id1; InEncrypted = $true } | Should -BeExactly ('encrypted folder (Id ' + $script:id1 + ')')
+        }
+
         It 'keeps excluding a paused encrypted folder inside a synced folder' {
             $root = New-TestRoot
             $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $script:id1 })
@@ -2534,12 +2556,101 @@ Describe 'Invoke-MirrorRun' {
             Save-IdIndex -Config $cfg -Index $idx
             Mock Write-MirrorLog { }
             $script:calls.Clear()
+            # still in PikPak at its parked place
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 0; Output = [string[]]@() } } }
             $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
             @(Get-BisyncLocals) | Should -Be @($b)
             $i = @(Get-Issue $cfg 'Alpha')
             $i.Count | Should -Be 1
             $i[0].Kind | Should -Be 'move-deferred'
             Should -Invoke Write-MirrorLog -ParameterFilter { $Message -like '*pikpak-move-1a2b3c4d*' }
+        }
+
+        It 'a parked place still in PikPak keeps the region waiting, with the RECOVERY hint' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $a 'Gone.pikpak-move-1a2b3c4d'
+            $pid1 = New-FolderId
+            $idx[$pid1] = @{ Path = $tmp; Flags = (Get-PlaceFlags -Config $cfg -Path $tmp); Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 0; Output = [string[]]@('x') } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            $l = @(Get-RemoteCalls 'lsf' | Where-Object { $_ -contains '--max-depth' -and $_[1] -like '*Gone.pikpak-move-1a2b3c4d' })
+            $l.Count | Should -Be 1
+            $l[0] | Should -Contain '1'
+            Get-ArgValue $l[0] '--log-file' | Should -Not -BeNullOrEmpty
+            @(Get-BisyncLocals) | Should -Be @($b)
+            $i = @(Get-Issue $cfg 'Alpha')
+            $i.Count | Should -Be 1
+            $i[0].Kind | Should -Be 'move-deferred'
+            $i[0].Message | Should -BeExactly 'Some folders could not be moved in PikPak yet; Alpha will sync after they are. See RECOVERY.md "A folder waits for a move".'
+            (Get-IdIndex -Config $cfg).ContainsKey($pid1) | Should -BeTrue
+        }
+
+        It 'a lsf of the parked place that fails (not exit 3) keeps the region waiting and the entry' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $a 'Gone.pikpak-move-1a2b3c4d'
+            $pid1 = New-FolderId
+            $idx[$pid1] = @{ Path = $tmp; Flags = (Get-PlaceFlags -Config $cfg -Path $tmp); Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            $script:calls.Clear()
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 1; Output = [string[]]@() } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-BisyncLocals) | Should -Be @($b)
+            @(Get-Issue $cfg 'Alpha')[0].Kind | Should -Be 'move-deferred'
+            (Get-IdIndex -Config $cfg).ContainsKey($pid1) | Should -BeTrue
+        }
+
+        It 'a parked place that is gone from PikPak is dropped from the index and its region syncs' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $a 'Gone.pikpak-move-1a2b3c4d'
+            $pid1 = New-FolderId
+            $idx[$pid1] = @{ Path = $tmp; Flags = (Get-PlaceFlags -Config $cfg -Path $tmp); Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 3; Output = [string[]]@() } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-BisyncLocals) | Should -Contain $a
+            @(Get-BisyncLocals) | Should -Contain $b
+            @(Get-Issue $cfg 'Alpha').Count | Should -Be 0
+            (Get-IdIndex -Config $cfg).ContainsKey($pid1) | Should -BeFalse
+            $logFile = Join-Path $cfg.StateDir ('logs\' + (Get-Date).ToString('yyyy-MM-dd') + '.log')
+            (Get-Content -LiteralPath $logFile -Raw) | Should -Match ([regex]::Escape('a parked folder (Id ' + $pid1 + ') is gone from PikPak; its entry was dropped'))
+        }
+
+        It 'a parked folder whose ID a PC folder carries is moved back as before (no lsf)' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local; $g = $cfg.Pairs[2].Local
+            New-Item -ItemType Directory -Path (Join-Path $b 'Sub') -Force | Out-Null
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            # the folder now at Beta\Sub is parked at Alpha\Sub.pikpak-move-... in the index
+            $subId = Get-DirId (Join-Path $b 'Sub')
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $a 'Sub.pikpak-move-1a2b3c4d'
+            $idx[$subId] = @{ Path = $tmp; Flags = (Get-PlaceFlags -Config $cfg -Path $tmp); Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            # Beta is paused, so the move back waits; Alpha waits with it
+            $cfg.Pairs[1].Paused = $true
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 3; Output = [string[]]@() } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-RemoteCalls 'lsf').Count | Should -Be 0
+            @(Get-BisyncLocals) | Should -Be @($g)
+            @(Get-Issue $cfg 'Alpha')[0].Kind | Should -Be 'move-deferred'
+            (Get-IdIndex -Config $cfg).ContainsKey($subId) | Should -BeTrue
         }
 
         It 'a folder that fails the ID check gets no ID files and no move into it (checked before the reconcile pass)' {

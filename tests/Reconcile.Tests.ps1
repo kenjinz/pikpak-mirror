@@ -165,6 +165,22 @@ Describe 'Reconcile: ID index and places' {
         Should -Invoke Write-MirrorLog -Times 1 -Exactly
     }
 
+    It 'a corrupt index file never puts its content, a path or the file name in the log' {
+        $script:logged = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+        $secret = 'D:\Parent\SecretVault'
+        $json = '{"' + [guid]::NewGuid().ToString() + '":{"path":"' + $secret.Replace('\', '\\') + '","flags":"01","kind":"private"},,'
+        $file = Join-Path $script:cfg.StateDir 'id-index.json'
+        [IO.File]::WriteAllText($file, $json)
+        (Get-IdIndex -Config $script:cfg).Count | Should -Be 0
+        $script:logged.Count | Should -Be 1
+        $script:logged[0] | Should -Not -Match 'SecretVault'
+        $script:logged[0] | Should -Not -Match 'Parent'
+        $script:logged[0] | Should -Not -Match ([regex]::Escape($script:cfg.StateDir))
+        $script:logged[0] | Should -Not -Match 'id-index\.json'
+        [IO.File]::Exists($file + '.bad') | Should -BeTrue
+    }
+
     It 'drops entries that are malformed' {
         Mock Write-MirrorLog { }
         $a = [guid]::NewGuid().ToString()
