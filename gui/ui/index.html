@@ -160,7 +160,8 @@
   <!-- ===== Home ===== -->
   <section class="screen" id="s-home">
     <div class="status" id="status">
-      <div><h3>Checking your folders&hellip;</h3><p></p></div>
+      <div role="status"><h3 id="statusTitle" tabindex="-1">Checking your folders&hellip;</h3><p id="statusDetail"></p></div>
+      <div class="row-actions" id="statusActions" hidden></div>
     </div>
     <p class="small" id="homeBackupNote" style="margin:.5rem 0 0" hidden></p>
     <p class="msg" id="homeMsg" aria-live="polite" hidden></p>
@@ -171,6 +172,10 @@
     <div class="home-grid">
       <div>
         <h4 class="section" style="margin-top:0">Synced folders</h4>
+        <div class="attention-panel" id="homeAttention" hidden>
+          <h5 id="attentionTitle"></h5>
+          <ul id="attentionList"></ul>
+        </div>
         <div class="folders" id="homeFolders"></div>
         <p class="msg" id="foldersMsg" aria-live="polite" hidden></p>
         <div class="row-actions" style="margin-top:.5rem"><button class="btn btn-quiet" id="addFolder">Add a folder</button><button class="btn btn-quiet" id="addEncrypted" title="Also for a folder inside a synced folder">Add an encrypted folder</button></div>

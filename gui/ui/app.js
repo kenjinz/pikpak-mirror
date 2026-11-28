@@ -8,8 +8,10 @@ import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseN
 import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
 import {
   normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute
+  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
+  attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
+import { startPendingRun, resolvePendingRun } from './run-status.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
@@ -151,11 +153,13 @@ const home = {
   lastPoll: 0,
   timer: null,
   fastUntil: 0,    // poll every 10 s until then (right after Sync now / Repair)
+  pendingRun: null,
+  revealKey: null,
   configBusy: false,
   tree: newTree()  // the folder tree (tree.js): which levels are open and their folders.tree answers
 };
 
-const isRunning = () => !!home.status && home.status.Situation === 'running';
+const isRunning = () => !!home.status && (home.status.SyncRunning || home.status.Situation === 'running');
 
 function showHome() {
   renderHome();
@@ -186,6 +190,13 @@ function pollStatus() {
       home.error = e;
     }
     home.lastPoll = Date.now();
+    if (home.pendingRun) {
+      const pending = resolvePendingRun(home.pendingRun, home.error ? null : home.status, home.lastPoll);
+      if (pending !== 'starting') {
+        home.pendingRun = null;
+        if (pending === 'timeout') say('homeMsg', "PikPak Sync couldn't confirm that the sync started. Check the status or try again.", 'problem');
+      }
+    }
     if (app.current === 'home') renderHome();
     updateTray();
   })().finally(() => {
@@ -193,7 +204,7 @@ function pollStatus() {
     if (home.again) { home.again = false; pollStatus(); return; }
     const fast = isRunning() || Date.now() < home.fastUntil;
     clearTimeout(home.timer);
-    home.timer = setTimeout(pollStatus, fast ? 10000 : 60000);
+    home.timer = setTimeout(pollStatus, home.pendingRun ? 3000 : fast ? 10000 : 60000);
   });
   return home.inflight;
 }
@@ -231,6 +242,7 @@ function updateTray() {
 
 function renderHome() {
   renderStatusBlock();
+  renderAttention();
   renderMigrationBanner();
   renderFolders();
   renderSpace();
@@ -245,31 +257,37 @@ function renderStatusBlock() {
   let detail = '';
   const actions = [];
   const s = home.status;
-  if (home.error) {
+  if (home.pendingRun) {
+    title = 'Starting sync' + ELLIPSIS;
+    detail = 'Waiting for the sync to report its status.';
+  } else if (home.error) {
     tone = 'bad';
     title = "Couldn't check your folders";
     detail = messageOf(home.error, 'Try again in a moment.');
-    actions.push(h('button', { class: 'btn btn-primary', text: 'Try again', onclick: () => pollStatus() }));
+    actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'retry', text: 'Try again', onclick: () => pollStatus() }));
   } else if (s) {
     tone = s.Tone === 'warn' || s.Tone === 'bad' ? s.Tone : '';
     title = s.Title || '';
     detail = s.Detail || '';
     if (s.Situation === 'signed-out') {
-      actions.push(h('button', { class: 'btn btn-primary', text: 'Sign in again', onclick: () => go('setup', { signin: true }) }));
+      actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'sign-in', text: 'Sign in again', onclick: () => go('setup', { signin: true }) }));
     } else if (s.Situation === 'config-error') {
-      actions.push(h('button', { class: 'btn btn-primary', text: 'Open settings', onclick: () => go('settings') }));
-    } else if (s.Situation !== 'running') {
+      actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'settings', text: 'Open settings', onclick: () => go('settings') }));
+    } else if (!isRunning()) {
       const broken = asList(s.Folders).find(canRepair);
       if (s.Situation === 'attention' && broken) {
-        actions.push(h('button', { class: 'btn', text: 'Repair ' + broken.Name, onclick: () => repairFolder(broken) }));
+        actions.push(h('button', { class: 'btn', 'data-focus-key': 'repair', text: 'Repair ' + broken.Name, onclick: () => repairFolder(broken) }));
       }
-      actions.push(h('button', { class: 'btn btn-primary', text: 'Sync now', onclick: ev => backUpNow(ev.currentTarget) }));
+      actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'sync', text: 'Sync now', onclick: backUpNow }));
     }
   }
   st.className = 'status' + (tone ? ' ' + tone : '');
-  const parts = [h('div', {}, h('h3', { text: title }), h('p', { text: detail }))];
-  if (actions.length) parts.push(h('div', { class: 'row-actions' }, actions));
-  st.replaceChildren(...parts);
+  const headline = $('#statusTitle');
+  if (headline.textContent !== title) headline.textContent = title;
+  if ($('#statusDetail').textContent !== detail) $('#statusDetail').textContent = detail;
+  const statusActions = $('#statusActions');
+  replaceKeepingFocus(statusActions, actions, headline);
+  statusActions.hidden = !actions.length;
   renderBackupNote();
 }
 
@@ -282,22 +300,31 @@ function renderBackupNote() {
   el.hidden = !since;
 }
 
-async function backUpNow(btn) {
-  if (btn) btn.disabled = true;
-  say('homeMsg', 'Starting the sync' + ELLIPSIS, 'busy');
+async function backUpNow() {
+  if (home.pendingRun) return;
+  const request = startPendingRun(home.error ? null : home.status, Date.now());
+  home.pendingRun = request;
+  say('homeMsg', '');
+  renderStatusBlock();
+  pollSoon();
   try {
-    await call('sync.start');
-    say('homeMsg', 'Sync started. You can keep using your PC.', 'done');
-    pollSoon();
+    const result = await call('sync.start');
+    if (result?.started === false && home.pendingRun === request) {
+      home.pendingRun = null;
+      say('homeMsg', asList(result.preview).join(' '), 'quiet');
+    }
   } catch (e) {
-    say('homeMsg', messageOf(e, "The sync couldn't start. Try again."), 'problem');
+    if (!e?.timedOut && home.pendingRun === request) {
+      home.pendingRun = null;
+      say('homeMsg', messageOf(e, "The sync couldn't start. Try again."), 'problem');
+    }
   } finally {
-    if (btn) btn.disabled = false;
+    if (app.current === 'home') renderStatusBlock();
   }
 }
 
 function pillClass(tone) {
-  return tone === 'wait' || tone === 'warn' || tone === 'bad' ? 'pill ' + tone : 'pill';
+  return ['wait', 'warn', 'bad', 'neutral'].includes(tone) ? 'pill ' + tone : 'pill';
 }
 
 // The sync skipped these folders because of their ID: the row's own buttons sort them out, not Repair
@@ -309,7 +336,7 @@ const canRepair = f => f.Pill === 'Needs attention' && !ID_ISSUES.includes(f.Iss
 function rowButtons(f) {
   const off = isRunning();
   const btn = (text, fn) => h('button', {
-    class: 'btn', text, disabled: off, title: off ? 'A sync is running. Try again when it has finished.' : null, onclick: fn
+    class: 'btn', text, 'data-focus-key': text, disabled: off, title: off ? 'A sync is running. Try again when it has finished.' : null, onclick: fn
   });
   const out = [];
   if (f.Stopped) {
@@ -342,17 +369,68 @@ let foldersSkipped = false;
 const statusRows = () => asList(home.status && home.status.Folders);
 const treeRowClass = (depth, dim) => 'hrow' + (depth > 0 ? ' tchild' : '') + (dim ? ' paused' : '');
 const kindTag = (kind, inherited) => h('span', { class: kind === 'encrypted' ? 'kind enc' : 'kind', text: kindText(kind, inherited) });
-const attentionLine = n => {
+const attentionLine = (n, path) => {
   const text = attentionText(n);
-  return text ? h('div', { class: 'fissue warn', text }) : null;
+  return text ? h('button', {
+    class: 'btn btn-quiet attention-link', text, 'data-focus-key': 'attention',
+    onclick: () => {
+      const first = attentionRows(statusRows()).find(r => isUnder(r.Local, path));
+      if (!first) return;
+      const button = $$('#attentionList button').find(b => b.dataset.focusKey === folderKey(first));
+      if (button) { button.scrollIntoView({ block: 'nearest' }); button.focus(); }
+    }
+  }) : null;
 };
+
+function replaceKeepingFocus(container, children, fallback) {
+  const previous = document.activeElement;
+  const focused = container.contains(previous);
+  const row = focused ? previous.closest('[data-folder-key]') : null;
+  const control = focused ? previous.dataset.focusKey : null;
+  container.replaceChildren(...children);
+  if (!focused) return;
+  const nextRow = row ? $$('[data-folder-key]', container).find(el => el.dataset.folderKey === row.dataset.folderKey) : null;
+  const scope = row ? nextRow : container;
+  const nextControl = control && scope ? $$('[data-focus-key]', scope).find(el => el.dataset.focusKey === control && !el.disabled) : null;
+  (nextControl || nextRow || fallback)?.focus({ preventScroll: true });
+}
+
+function renderAttention() {
+  const rows = attentionRows(statusRows());
+  const panel = $('#homeAttention');
+  const title = $('#attentionTitle');
+  title.textContent = 'Needs attention (' + rows.length + ')';
+  replaceKeepingFocus($('#attentionList'), rows.map(row => h('li', {},
+    h('button', {
+      class: 'btn btn-quiet', text: 'Show ' + row.Name, title: row.Local,
+      'aria-label': 'Show ' + row.Name + ' in the folder list', 'data-focus-key': folderKey(row),
+      onclick: () => revealFolder(row)
+    }),
+    h('span', { class: 'small', text: row.Pill })
+  )), $('#statusTitle'));
+  panel.hidden = rows.length === 0;
+}
+
+function revealFolder(folder) {
+  closeMenus();
+  home.revealKey = folderKey(folder);
+  for (const path of revealSteps(folder, statusRows())) {
+    if (!isOpen(home.tree, path)) listLevel(path);
+  }
+  renderFolders();
+  const row = $$('#homeFolders [data-folder-key]').find(el => el.dataset.folderKey === home.revealKey);
+  if (row) {
+    row.scrollIntoView({ block: 'nearest' });
+    row.focus({ preventScroll: true });
+  }
+}
 
 /** The expand toggle first in a row's name line, or a gap of its width when the row has nothing to show inside. */
 function twisty(path, name, openable) {
   if (!openable) return h('span', { class: 'twisty none', 'aria-hidden': 'true' });
   const open = isOpen(home.tree, path);
   return h('button', {
-    class: 'btn btn-quiet twisty', type: 'button', text: open ? OPEN_MARK : CLOSED_MARK, 'data-path': normPath(path),
+    class: 'btn btn-quiet twisty', type: 'button', text: open ? OPEN_MARK : CLOSED_MARK, 'data-path': normPath(path), 'data-focus-key': 'expand',
     'aria-expanded': open ? 'true' : 'false', 'aria-label': (open ? 'Hide folders inside ' : 'Show folders inside ') + name,
     onclick: () => toggleLevel(path)
   });
@@ -360,7 +438,7 @@ function twisty(path, name, openable) {
 
 function moreButton(name) {
   return h('button', {
-    class: 'btn btn-quiet more', text: MORE_MARK, title: 'More', 'aria-label': 'Options for ' + name,
+    class: 'btn btn-quiet more', text: MORE_MARK, title: 'More', 'aria-label': 'Options for ' + name, 'data-focus-key': 'options',
     'aria-haspopup': 'menu', 'aria-expanded': 'false'
   });
 }
@@ -389,7 +467,7 @@ function renderFolders() {
     out.push(folderRow(f, 0, openable));
     if (openable && isOpen(home.tree, f.Local)) out.push(...levelRows(f.Local, 1));
   }
-  list.replaceChildren(...out);
+  replaceKeepingFocus(list, out, $('#statusTitle'));
 }
 
 /** A set-up folder's row (its status row): pill, its own buttons and the menu. depth 0 is the top level. */
@@ -398,14 +476,21 @@ function folderRow(f, depth, openable) {
   const insideStopped = f.Stopped && f.StoppedBy !== null && f.StoppedBy !== undefined;
   const open = openable && isOpen(home.tree, f.Local);
   const tag = kindTag(f.Private ? 'encrypted' : 'plain', false);
-  const row = h('div', { class: treeRowClass(depth, f.Paused || f.Stopped), style: depth > 0 ? '--depth:' + depth : null },
+  if (f.Private) tag.dataset.focusKey = 'pikpak-name';
+  const key = folderKey(f);
+  const row = h('div', {
+    class: treeRowClass(depth, f.Paused || f.Stopped) + (home.revealKey === key ? ' revealed' : ''),
+    style: depth > 0 ? '--depth:' + depth : null, 'data-folder-key': key, tabindex: '-1'
+  },
     h('div', {},
       h('div', { class: 'fname' }, twisty(f.Local, f.Name, openable), f.Name, f.Private ? pikpakTip(tag, f.Name) : tag),
       h('div', { class: 'fpath', text: f.Local || '', title: f.Local || '' }),
       insideStopped ? h('div', { class: 'fissue warn', text: 'Inside ' + f.StoppedBy + ', which is stopped.' }) : null,
       !insideStopped && f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
+      f.ProgressDetail ? h('div', { class: 'small', text: f.ProgressDetail }) : null,
+      f.LastSynced ? h('div', { class: 'small', text: (f.CoverageName ? f.CoverageName + ' last synced ' : 'Last synced ') + f.LastSynced }) : null,
       f.OldCopyPending ? h('div', { class: 'small', text: 'Its old copy in PikPak is deleted once the new copy is complete and checked.' }) : null,
-      open ? null : attentionLine(attentionUnder(f.Local, statusRows())),
+      open ? null : attentionLine(attentionUnder(f.Local, statusRows()), f.Local),
       rowButtons(f)),
     h('span', { class: pillClass(f.PillTone), text: f.Pill }),
     more);
@@ -424,14 +509,15 @@ function folderRow(f, depth, openable) {
 function subRow(child, view, depth, openable) {
   const more = moreButton(child.name);
   const open = openable && isOpen(home.tree, child.path);
-  const pill = subPill(view.state);
+  const pill = subPill(view);
   const lines = subLines(child, view);
-  const row = h('div', { class: treeRowClass(depth, view.state !== 'syncing'), style: '--depth:' + depth },
+  const row = h('div', { class: treeRowClass(depth, view.state !== 'syncing'), style: '--depth:' + depth, 'data-folder-key': 'child|' + normPath(child.path), tabindex: '-1' },
     h('div', {},
       h('div', { class: 'fname' }, twisty(child.path, child.name, openable), child.name, kindTag(view.kind, view.inherited)),
       lines.issue ? h('div', { class: 'fissue warn', text: lines.issue }) : null,
       lines.notSynced ? h('div', { class: 'small', text: 'Not synced yet.' }) : null,
-      open ? null : attentionLine(view.attention)),
+      view.owner?.LastSynced ? h('div', { class: 'small', text: (view.owner.CoverageName || view.owner.Name) + ' last synced ' + view.owner.LastSynced }) : null,
+      open ? null : attentionLine(view.attention, child.path)),
     h('span', { class: pill.cls, text: pill.text }),
     more);
   more.addEventListener('click', () => {
@@ -446,22 +532,29 @@ function subRow(child, view, depth, openable) {
 function levelRows(path, depth) {
   const lv = home.tree.levels.get(normPath(path));
   if (!lv) return [];
-  const note = (text, extra) => h('div', { class: 'hrow tchild tnote', style: '--depth:' + depth },
+  const note = (text, extra) => h('div', {
+    class: 'hrow tchild tnote', style: '--depth:' + depth,
+    'data-folder-key': extra ? 'level-note|' + normPath(path) : null, tabindex: extra ? '-1' : null
+  },
     h('span', { class: 'small', text }), extra || null);
-  if (lv.error) {
-    return [note(lv.error, h('button', { class: 'btn btn-quiet', text: 'Try again', onclick: () => listLevel(lv.path) }))];
-  }
-  if (!lv.data) return [note('Loading' + ELLIPSIS)];
   const rows = statusRows();
+  const target = home.revealKey ? rows.find(r => folderKey(r) === home.revealKey) : null;
   const out = [];
-  for (const c of asList(lv.data.children)) {
+  for (const c of revealChildren(path, asList(lv.data?.children), target)) {
     const view = childView(c, rows);
     // A gone or unreadable child lists nothing, but a set-up folder under it must stay reachable (to start it).
     const openable = canOpen(c.path, c.hasChildren, rows);
-    out.push(view.row ? folderRow(view.row, depth, openable) : subRow(c, view, depth, openable));
+    if (view.row) out.push(folderRow(view.row, depth, openable));
+    else if (c.revealOnly) {
+      out.push(h('div', {
+        class: treeRowClass(depth, false), style: '--depth:' + depth, 'data-folder-key': 'child|' + normPath(c.path), tabindex: '-1'
+      }, h('div', { class: 'fname' }, twisty(c.path, c.name, openable), c.name)));
+    } else out.push(subRow(c, view, depth, openable));
     if (openable && isOpen(home.tree, c.path)) out.push(...levelRows(c.path, depth + 1));
   }
-  for (const text of levelLines(lv.data)) out.push(note(text));
+  if (lv.error) out.push(note(lv.error, h('button', { class: 'btn btn-quiet', text: 'Try again', 'data-focus-key': 'retry-level', onclick: () => listLevel(lv.path) })));
+  else if (!lv.data) out.push(note('Loading' + ELLIPSIS));
+  else for (const text of levelLines(lv.data)) out.push(note(text));
   return out;
 }
 

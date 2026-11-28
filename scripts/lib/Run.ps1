@@ -342,7 +342,7 @@ function Invoke-MirrorRun {
     # others are not attempted (their state and notification memory stay as they are), and the prune (6.) and
     # success bookkeeping (8.) are left to the next full run. Empty: every folder, exactly as before.
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][datetime]$Now, [string[]]$ForceResync = @(),
-        [string[]]$OnlyFolders = @())
+        [string[]]$OnlyFolders = @(), [ValidateSet('repair', 'convert')][string]$Scope)
 
     $ran = New-Object System.Collections.Generic.List[string]
     $only = @(@($OnlyFolders) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) } | ForEach-Object { [string]$_ })
@@ -387,10 +387,17 @@ function Invoke-MirrorRun {
     $lock = Enter-MirrorLock -StateDir $Config.StateDir
     if ($null -eq $lock) { $skipped.Add('locked'); return (& $result) }
 
+    $scopeName = 'all'
+    if ($Scope) { $scopeName = $Scope }
+    elseif ($partial) { $scopeName = 'some' }
+    $runStatus = $null
+    $runTokens = @{}
     $state = $null
     $index = $null
     $searched = $null
     try {
+        $runStatus = New-RunStatus -Started $Now -Scope $scopeName
+        $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
         # A *.lck left in the bisync workdir is from an interrupted run: we hold the only lock.
         $null = Clear-StaleBisyncLocks -Config $Config
         # 2. State and config validation.
@@ -494,6 +501,23 @@ function Invoke-MirrorRun {
         if ($partial) {
             $folders = @($folders | Where-Object { $k = [string]$_.StateKey; @($only | Where-Object { $_ -ieq $k }).Count -gt 0 })
         }
+        if ($null -ne $runStatus) {
+            try {
+                $runStatus.Order = [string[]]@($folders | Where-Object { -not $_.Paused } | ForEach-Object {
+                    $token = Get-RunFolderToken -Kind $_.Kind -Name $_.Name
+                    $runTokens[[string]$_.StateKey] = $token
+                    $token
+                })
+                $runStatus.Phase = 'reconciling'
+                $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+            }
+            catch {
+                # Token generation is for reporting only.
+                Clear-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+                $runStatus = $null
+                $runTokens = @{}
+            }
+        }
         # Reconcile first (Invoke-RunReconcile): every directory gets its ID file, folders moved on the PC are moved
         # in PikPak too (server side, before any bisync), and the regions it could not settle are skipped this run
         # (Skips). It lists every region with a place whose PC folder is there and passes the read-only ID check
@@ -532,6 +556,10 @@ function Invoke-MirrorRun {
             Write-MirrorLog -Config $Config -Message $msg
             Send-MirrorToast -Title $title -Message $msg -Config $Config
         }
+        if ($null -ne $runStatus) {
+            $runStatus.Phase = 'syncing'
+            $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+        }
         foreach ($folder in $folders) {
             if ($stopped) { break }
             $key = [string]$folder.StateKey
@@ -541,6 +569,7 @@ function Invoke-MirrorRun {
             if ($isPrivate) { $labelName = 'private-' + $name }
             # A paused folder is not attempted at all: no issue, no notification, its memory stays as it is.
             if ($folder.Paused) { continue }
+            $token = $runTokens[$key]
             # Its PikPak place needs encrypted names that could not be had: nothing is synced (never bisync with an
             # empty path).
             if (-not [string]::IsNullOrEmpty([string]$folder.CryptError)) {
@@ -549,6 +578,7 @@ function Invoke-MirrorRun {
                 & $notify $key 'crypt-names-failed' $msg
                 $skipped.Add($key)
                 & $addIssue $name 'crypt-names-failed' $msg $null $isPrivate
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
                 continue
             }
             # It has no place in PikPak at all (an encrypted folder at a drive root): nothing is synced.
@@ -558,6 +588,7 @@ function Invoke-MirrorRun {
                 & $notify $key 'place-invalid' $msg
                 $skipped.Add($key)
                 & $addIssue $name 'place-invalid' $msg $null $isPrivate
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
                 continue
             }
             if (-not (Test-Path -LiteralPath $folder.Local -PathType Container)) {
@@ -567,6 +598,7 @@ function Invoke-MirrorRun {
                 & $notify $key 'folder-missing' $msg
                 $skipped.Add($key)
                 & $addIssue $name 'folder-missing' $msg $null $isPrivate
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'skipped'
                 continue
             }
             # The folder at its path is not (or may not be) the one that was set up (Test-FolderIdReadOnly, checked
@@ -577,6 +609,7 @@ function Invoke-MirrorRun {
                 & $notify $key $problem.Kind $problem.Message
                 $errors.Add($problem.Message)
                 & $addIssue $name $problem.Kind $problem.Message $null $isPrivate
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
                 continue
             }
             # The reconcile pass could not settle it (a listing, ID, search or move problem): no bisync this run, its
@@ -591,10 +624,17 @@ function Invoke-MirrorRun {
                     else { $errors.Add(('{0} ({1})' -f $s.Message, $s.Log)) }
                 }
                 & $addIssue $name $s.Kind $s.Message $s.Log $isPrivate
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
                 continue
             }
             if ($remaining -le 0) { $stopped = $true; break }
+            $folderOutcome = 'failed'
+            if ($token) {
+                $runStatus.Current = $token
+                $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+            }
             $null = $attempted.Add($key)
+            $ps = $null
             try {
                 # First, before any state is touched: a folder whose filter rules cannot be complete (encrypted
                 # names missing for an excluded encrypted folder) throws crypt-names-failed and is skipped below.
@@ -684,6 +724,8 @@ function Invoke-MirrorRun {
                     $t = Invoke-Rclone -Arguments @('copyto', $sentinel, (Join-RemoteChild -Base $remotePath -Parts @('RCLONE_TEST')),
                         '--ignore-existing', '--log-file', $tlog)
                     if ($t.ExitCode -ne 0) {
+                        $ps['LastSuccess'] = Get-PairLastSuccess -Pair $ps
+                        $ps['LastOutcome'] = 'failed'
                         $ps['LastExit'] = $t.ExitCode; $ps['LastRun'] = $Now.ToString('o')
                         $msg = '{0}: creating remote RCLONE_TEST failed (exit {1}), see {2}' -f $name, $t.ExitCode, $tlog
                         & $notify $key 'sentinel-failed' $msg
@@ -695,6 +737,16 @@ function Invoke-MirrorRun {
                 $log = New-RunLogFile -Context $ctx -Label ('bisync-' + $labelName)
                 $r = Invoke-Rclone -Arguments @(New-BisyncArgs -Config $Config -Folder $folder -FiltersFile $filter.Path -Date $Now `
                         -BudgetBytes $remaining -Resync:$resync -LogFile $log)
+                if ($r.ExitCode -eq 0) {
+                    $folderOutcome = 'synced'
+                    $ps['LastSuccess'] = [datetime]::Now.ToString('o')
+                }
+                else {
+                    $ps['LastSuccess'] = Get-PairLastSuccess -Pair $ps
+                    if ($ps['Seeded'] -and -not $ps['LastSuccess']) { $ps['EverSynced'] = $true }
+                    if ($r.ExitCode -eq 8 -or $r.BudgetHit) { $folderOutcome = 'budget-cut' }
+                }
+                $ps['LastOutcome'] = $folderOutcome
                 Add-TransferredBytes -State $state -Bytes $r.Bytes -Now $Now
                 $remaining -= [long]$r.Bytes
                 $ps['LastExit'] = $r.ExitCode
@@ -764,6 +816,7 @@ function Invoke-MirrorRun {
                 }
             }
             catch {
+                if ($null -ne $ps -and $folderOutcome -eq 'failed') { $ps['LastOutcome'] = 'failed' }
                 if ($_.Exception.Message.StartsWith('crypt-names-failed')) {
                     # Same as a folder whose own place lacks names: nothing is synced, its state stays as it is.
                     $msg = [string]$_.Exception.Message
@@ -777,13 +830,26 @@ function Invoke-MirrorRun {
                 $errors.Add($msg)
                 & $addIssue $name 'other' $msg $null $isPrivate
             }
+            finally {
+                Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome $folderOutcome
+            }
         }
         if ($stopped) {
             $skipped.Add('budget')
             # Remember which limit was the binding (smaller) one, so the rest of that day / month is paused.
             $after = Get-BudgetLeft -State $state -Config $Config -Now $Now
-            if ($after.Month -le $after.Day) { $state.MonthStopped = Get-MonthKey -Now $Now }
-            else { $state.DayStopped = Get-DayKey -Now $Now }
+            if ($after.Month -le $after.Day) {
+                $state.MonthStopped = Get-MonthKey -Now $Now
+                if ($null -ne $runStatus) { $runStatus.Budget = 'monthly' }
+            }
+            else {
+                $state.DayStopped = Get-DayKey -Now $Now
+                if ($null -ne $runStatus) { $runStatus.Budget = 'daily' }
+            }
+        }
+        if ($null -ne $runStatus) {
+            $runStatus.Phase = 'finishing'
+            $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
         }
 
         # 5b. Old copies of folders whose kind was changed (State.PendingOldCopies): each is deleted in PikPak once the
@@ -859,6 +925,13 @@ function Invoke-MirrorRun {
     }
     finally {
         # 9. Always persist the ID index and state, and release the lock.
+        $snapshotResult = 'ok'
+        if ($crashed -or @($issues | Where-Object { $_.Kind -notin @('folder-missing', 'layout-migration-needed') }).Count -gt 0) { $snapshotResult = 'failed' }
+        elseif ($monthPaused) { $snapshotResult = 'month-paused' }
+        elseif ($dayPaused) { $snapshotResult = 'day-paused' }
+        elseif ($skipped.Contains('layout')) { $snapshotResult = 'migration-needed' }
+        elseif ($stopped) { $snapshotResult = 'budget-stopped' }
+        elseif ($issues.Count -gt 0) { $snapshotResult = 'partial' }
         try {
             if ($null -ne $index) {
                 try {
@@ -917,6 +990,13 @@ function Invoke-MirrorRun {
                 Save-MirrorState -StateDir $Config.StateDir -State $state
             }
         }
-        finally { Exit-MirrorLock -Handle $lock }
+        catch {
+            $snapshotResult = 'failed'
+            throw
+        }
+        finally {
+            try { Complete-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus -Result $snapshotResult }
+            finally { Exit-MirrorLock -Handle $lock }
+        }
     }
 }

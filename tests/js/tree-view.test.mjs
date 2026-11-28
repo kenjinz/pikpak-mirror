@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText, stopInsideCount,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute
+  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
+  attentionRows, folderKey, revealSteps, revealChildren
 } from '../../gui/ui/tree.js';
 
 const row = (Local, over = {}) => ({
@@ -30,10 +31,28 @@ test('attentionText is null for none, singular for one, plural for more', () => 
   assert.equal(attentionText(3), '3 folders inside need attention.');
 });
 
-test('subPill: Syncing in the ok tone, Paused and Stopped in the wait tone', () => {
-  assert.deepEqual(subPill('syncing'), { text: 'Syncing', cls: 'pill' });
-  assert.deepEqual(subPill('paused'), { text: 'Paused', cls: 'pill wait' });
-  assert.deepEqual(subPill('stopped'), { text: 'Stopped', cls: 'pill wait' });
+test('an implicit folder shows inclusion at rest and activity only while its owner is current', () => {
+  const parent = row('D:\\Parent');
+  const child = kid('D:\\Parent\\Child');
+  assert.equal(subPill(childView(child, [parent])).text, 'Included in Parent');
+  assert.equal(subPill(childView(child, [{ ...parent, RunState: 'current' }])).text, 'Syncing with Parent');
+  assert.equal(subPill(childView(child, [{ ...parent, Paused: true }])).text, 'Paused');
+  assert.equal(subPill(childView(child, [{ ...parent, Stopped: true }])).text, 'Stopped');
+});
+
+test('each actionable nested folder has a direct reveal path even when folders were never listed', () => {
+  const parent = row('D:\\Parent');
+  const target = row('D:\\Parent\\Unloaded\\Secret', { Id: 'abc', Private: true, TopLevel: false, Missing: 'drive', PillTone: 'warn' });
+  const paused = row('D:\\Parent\\Paused', { TopLevel: false, Paused: true, PillTone: 'bad' });
+  const rows = [parent, target, paused];
+  assert.deepEqual(attentionRows(rows), [target]);
+  assert.notEqual(folderKey(target), folderKey(paused));
+  assert.deepEqual(revealSteps(target, rows), [parent.Local, 'D:\\Parent\\Unloaded']);
+  const existing = kid('D:\\Parent\\Listed');
+  const [listed, bridge] = revealChildren(parent.Local, [existing], target);
+  assert.equal(listed, existing);
+  assert.equal(bridge.path, 'D:\\Parent\\Unloaded');
+  assert.deepEqual(revealChildren(bridge.path, [], target).map(c => c.path), [target.Local]);
 });
 
 test('subLines shows stopWhy only for missing, unreadable, link and mismatch; Not synced yet only while syncing', () => {

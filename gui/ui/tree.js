@@ -44,11 +44,47 @@ export function ownerRow(path, rows) {
   return best;
 }
 
-/** How many rows strictly under path have a problem (bad or warn pill) and are neither stopped nor paused. */
-export function attentionUnder(path, rows) {
+/** Configured folders with a problem the user can locate or inspect. */
+export function attentionRows(rows) {
   return list(rows).filter(r =>
-    r && isUnder(r.Local, path) && (r.PillTone === 'bad' || r.PillTone === 'warn') && !r.Stopped && !r.Paused
-  ).length;
+    r && r.Local && (r.PillTone === 'bad' || r.PillTone === 'warn') && !r.Stopped && !r.Paused
+  );
+}
+
+export function attentionUnder(path, rows) {
+  return attentionRows(rows).filter(r => isUnder(r.Local, path)).length;
+}
+
+export function folderKey(row) {
+  // A copied marker can give multiple rows the same ID. Their tree locations still distinguish them.
+  return [row.Id || '', row.Private ? 'encrypted' : 'plain', normPath(row.Local)].join('|');
+}
+
+/** The levels between a configured row and the top of its branch, including unconfigured ancestors. */
+export function revealSteps(target, rows) {
+  if (target.TopLevel !== false) return [];
+  const root = topRows(rows).find(r => isUnder(target.Local, r.Local));
+  if (!root) return [];
+  const path = target.Local.replace(/\//g, '\\');
+  const rest = path.slice(normPath(root.Local).length + 1).split('\\');
+  const steps = [root.Local];
+  let prefix = root.Local.replace(/[\\/]+$/, '');
+  for (const part of rest.slice(0, -1)) {
+    prefix += '\\' + part;
+    steps.push(prefix);
+  }
+  return steps;
+}
+
+/** Keep the requested branch reachable when listing is incomplete or the drive is absent. */
+export function revealChildren(path, listed, target) {
+  if (!target || !isUnder(target.Local, path)) return listed;
+  const full = target.Local.replace(/\//g, '\\');
+  const parentLength = normPath(path).length;
+  const name = full.slice(parentLength + 1).split('\\')[0];
+  const childPath = full.slice(0, parentLength + 1 + name.length);
+  if (listed.some(c => normPath(c.path) === normPath(childPath))) return listed;
+  return [...listed, { path: childPath, name, hasChildren: isUnder(full, childPath), revealOnly: true }];
 }
 
 const kindOf = r => (r && r.Private ? 'encrypted' : 'plain');
@@ -132,10 +168,16 @@ export function attentionText(n) {
 }
 
 /** The pill of a row that is not set up: its state, from the set-up folder it lies in. */
-export function subPill(state) {
-  if (state === 'stopped') return { text: 'Stopped', cls: 'pill wait' };
-  if (state === 'paused') return { text: 'Paused', cls: 'pill wait' };
-  return { text: 'Syncing', cls: 'pill' };
+export function subPill(view) {
+  if (view.state === 'stopped') return { text: 'Stopped', cls: 'pill wait' };
+  if (view.state === 'paused') return { text: 'Paused', cls: 'pill wait' };
+  const owner = view.owner;
+  if (!owner) return { text: 'Folder', cls: 'pill neutral' };
+  const name = owner.CoverageName || owner.Name;
+  if (view.stopOk && (owner.RunState === 'current' || owner.CoverageActive)) {
+    return { text: 'Syncing with ' + name, cls: 'pill wait' };
+  }
+  return { text: 'Included in ' + name, cls: 'pill neutral' };
 }
 
 /**

@@ -77,12 +77,111 @@ Describe 'Get-GuiStatus' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'paused'; $r.Tone | Should -Be 'warn'; $r.Title | Should -Be 'Syncing is paused'
     }
-    It 'running: ok, and folders show Syncing' {
+    It 'legacy running status does not name a current folder without evidence' {
         $facts.SyncRunning = $true
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'running'; $r.Tone | Should -Be 'ok'
         $r.Title | Should -Be ('Syncing now' + [char]0x2026)
-        $r.Folders[0].Pill | Should -Be 'Syncing'; $r.Folders[0].PillTone | Should -Be 'wait'
+        $r.Folders[0].RunState | Should -BeNullOrEmpty
+        $r.Folders[0].Pill | Should -Be 'Up to date'
+    }
+    It 'identifies the current, completed and queued folders separately during a run' {
+        $cfg.Pairs += @{ Name = 'Gamma'; Local = (Join-Path $TestDrive 'Gamma'); Remote = 'D/Gamma'; Priority = 3 }
+        $alpha = Get-TextHash -Lines @('pair', 'alpha')
+        $beta = Get-TextHash -Lines @('pair', 'beta')
+        $gamma = Get-TextHash -Lines @('pair', 'gamma')
+        $facts.Activity = @{ Kind = 'active'; Run = @{
+            RunId = ('a' * 32); Phase = 'syncing'; Order = @($beta, $alpha, $gamma)
+            Current = $alpha; Done = @{ $beta = 'synced' }; Scope = 'all'
+        } }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $r.Title | Should -Match 'Alpha.*2 of 3'
+        $r.Detail | Should -Match '1 completed.*1 waiting'
+        ($r.Folders | Where-Object Name -eq Alpha).Pill | Should -Be 'Syncing now'
+        ($r.Folders | Where-Object Name -eq Beta).Pill | Should -Be 'Completed'
+        ($r.Folders | Where-Object Name -eq Gamma).Pill | Should -Be 'Waiting'
+    }
+    Context 'successful scoped completion with an outstanding issue' {
+        BeforeEach {
+            $betaToken = Get-TextHash -Lines @('pair', 'beta')
+            $finished = Get-Ago 1
+            $script:scopedRun = @{
+                RunId = ('b' * 32); Phase = 'done'; Order = @($betaToken); Scope = 'some'
+                Current = $null; Done = @{ $betaToken = 'synced' }; Result = 'ok'; Finished = $finished
+            }
+            $facts.Activity = @{ Kind = 'finished'; Run = $scopedRun }
+            # The scoped snapshot describes Beta. LastRunInfo still holds Alpha's earlier problem.
+            $script:scopedState = New-GuiState (Get-Ago 3) @{
+                Result = 'failed'; Finished = $finished
+                Issues = @(@{ Pair = 'Alpha'; Kind = 'needs-repair'; Message = 'Alpha needs a repair run.'; Private = $false })
+            }
+            $scopedState.Pairs.Beta.LastSuccess = $finished
+            $scopedState.Pairs.Beta.LastOutcome = 'synced'
+        }
+
+        It 'keeps the other configured folder repairable and reports the successful completion' {
+            foreach ($scope in @('some', 'repair', 'convert')) {
+                $scopedRun.Scope = $scope
+                $r = Get-GuiStatus -Config $cfg -State $scopedState -Now $Now -Facts $facts
+                $r.Situation | Should -Be 'attention'
+                $r.Title | Should -Match 'Alpha'
+                $r.Detail | Should -Match 'Alpha needs a repair run'
+                $r.Detail | Should -Match '1 of 1 folder synced'
+                $r.RunKind | Should -Be 'finished'
+                $r.RunId | Should -Be $scopedRun.RunId
+                $r.Folders[0].Pill | Should -Be 'Needs attention'
+                $r.Folders[0].IssueKind | Should -Be 'needs-repair'
+                $r.Folders[1].Pill | Should -Be 'Up to date'
+                $r.Folders[1].LastSynced | Should -Be 'today at 12:45'
+            }
+        }
+
+        It 'keeps the scoped success headline when the other folder is paused or stopped' {
+            foreach ($flag in @('Paused', 'Stopped')) {
+                $cfg.Pairs[0][$flag] = $true
+                $r = Get-GuiStatus -Config $cfg -State $scopedState -Now $Now -Facts $facts
+                $r.Situation | Should -Be 'ok'
+                $r.Detail | Should -Match '1 of 1 folder synced'
+                $r.Folders[0].Pill | Should -Be $flag
+                $cfg.Pairs[0].Remove($flag)
+            }
+        }
+    }
+    It 'reports the actual completed count and names a monthly cutoff without losing previous success' {
+        $alpha = Get-TextHash -Lines @('pair', 'alpha')
+        $beta = Get-TextHash -Lines @('pair', 'beta')
+        $facts.Activity = @{ Kind = 'finished'; Run = @{
+            RunId = ('a' * 32); Phase = 'done'; Order = @($alpha, $beta); Scope = 'all'
+            Current = $null; Done = @{ $alpha = 'budget-cut' }; Result = 'budget-stopped'; Budget = 'monthly'
+            Finished = (Get-Ago 1)
+        } }
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs.Alpha = @{ Seeded = $false; LastSuccess = '2026-10-24T12:00:00'; LastOutcome = 'budget-cut' }
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        $r.Title | Should -Match 'monthly transfer limit'
+        $r.Detail | Should -Match '0 of 2.*1.*turn'
+        $r.Folders[0].Pill | Should -Be 'Sync incomplete'
+        $r.Folders[0].LastSynced | Should -Be 'yesterday at 12:00'
+        $r.Folders[1].ProgressDetail | Should -Match 'turn.*monthly'
+    }
+    It 'reports an interrupted run and the folder it was working on' {
+        $alpha = Get-TextHash -Lines @('pair', 'alpha')
+        $facts.Activity = @{ Kind = 'interrupted'; Run = @{
+            RunId = ('a' * 32); Phase = 'syncing'; Order = @($alpha); Scope = 'all'
+            Current = $alpha; Done = @{}; Started = (Get-Ago 1)
+        } }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 2)) -Now $Now -Facts $facts
+        $r.Situation | Should -Be 'interrupted'
+        $r.Detail | Should -Match 'Alpha'
+        $r.Folders[0].Pill | Should -Be 'Sync incomplete'
+    }
+    It 'uses only successful seeded legacy attempts as last synced dates' {
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs.Alpha = @{ Seeded = $true; LastExit = 0; LastRun = (Get-Ago 1) }
+        $state.Pairs.Beta = @{ Seeded = $true; LastExit = 1; LastRun = (Get-Ago 1) }
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        $r.Folders[0].LastSynced | Should -Be 'today at 12:45'
+        $r.Folders[1].LastSynced | Should -BeNullOrEmpty
     }
     It 'signed-out: bad on an auth error' {
         $facts.About.Error = 'auth'
@@ -134,8 +233,8 @@ Describe 'Get-GuiStatus' {
     It 'first: ok while a pair is not seeded' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) 'ok' $false) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'first'; $r.Tone | Should -Be 'ok'
-        $r.Title | Should -Be 'Your first sync is on its way'
-        $r.Folders[0].Pill | Should -Be 'Part-way'; $r.Folders[0].PillTone | Should -Be 'wait'
+        $r.Title | Should -Be 'First sync incomplete'
+        $r.Folders[0].Pill | Should -Be 'First sync incomplete'; $r.Folders[0].PillTone | Should -Be 'wait'
     }
     It 'stale: warn after more than 3 days' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago (5 * 24))) -Now $Now -Facts $facts
@@ -166,10 +265,10 @@ Describe 'Get-GuiStatus' {
             (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts).LayoutMigrationNeeded | Should -BeFalse
         }
     }
-    It 'ok: in sync, with formatted times' {
+    It 'legacy completion gives formatted times and the limits of the record' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState '2026-10-25T08:05:00') -Now $Now -Facts $facts
-        $r.Situation | Should -Be 'ok'; $r.Tone | Should -Be 'ok'; $r.Title | Should -Be 'Your folders are in sync'
-        $r.Detail | Should -Be 'Last sync: today at 08:05. Next sync: tomorrow at 20:00.'
+        $r.Situation | Should -Be 'ok'; $r.Tone | Should -Be 'ok'; $r.Title | Should -Be 'Last sync finished'
+        $r.Detail | Should -Be 'Last sync: today at 08:05. Folder results were not recorded. Next sync: tomorrow at 20:00.'
         $r.Folders[0].Pill | Should -Be 'Up to date'; $r.Folders[0].PillTone | Should -Be 'ok'
         $r.Month.BudgetGB | Should -Be 30; $r.Space.TotalBytes | Should -Be ([long]6GB)
     }
@@ -178,7 +277,7 @@ Describe 'Get-GuiStatus' {
         $r.Detail | Should -Match 'Last sync: yesterday at 21:30\.'
         $facts.NextRun = '2026-10-29T20:00:00'
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState '2026-10-23T21:30:00') -Now $Now -Facts $facts
-        $r.Detail | Should -Be 'Last sync: 23 Oct at 21:30. Next sync: 29 Oct at 20:00.'
+        $r.Detail | Should -Match 'Last sync: 23 Oct at 21:30.*Next sync: 29 Oct at 20:00'
     }
     It 'paused wins over running and attention' {
         $facts.TaskEnabled = $false; $facts.SyncRunning = $true
@@ -201,21 +300,20 @@ Describe 'Get-GuiStatus' {
     It 'budget-stopped is partial, not ok' {
         $info = @{ Result = 'budget-stopped'; Issues = @() }
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState $null $info) -Now $Now -Facts $facts
-        $r.Situation | Should -Be 'partial'; $r.Tone | Should -Be 'ok'; $r.Title | Should -Be 'Part of your sync is done'
-        $r.Detail | Should -Be "Your limit of 1 GB a day was reached. The rest carries on tomorrow. You can change the limit in Settings, under Advanced."
-        $r.Detail | Should -Not -Match 'PikPak'
+        $r.Situation | Should -Be 'partial'; $r.Tone | Should -Be 'warn'; $r.Title | Should -Be 'Sync stopped at a transfer limit'
+        $r.Detail | Should -Be 'The last run reached a transfer limit.'
     }
-    It 'budget-stopped names the daily limit from the settings' {
-        $cfg.DailyBudgetGB = 5
-        $info = @{ Result = 'budget-stopped'; Issues = @() }
-        (Get-GuiStatus -Config $cfg -State (New-GuiState $null $info) -Now $Now -Facts $facts).Detail | Should -Match 'limit of 5 GB a day'
+    It 'legacy budget-stopped names the daily limit when the state identifies it' {
+        $st = New-GuiState $null @{ Started = (Get-Ago 1); Result = 'budget-stopped'; Issues = @() }
+        $st.DayStopped = (Get-DayKey -Now $Now)
+        (Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts).Detail | Should -Match 'daily transfer limit'
     }
     It 'budget-stopped by the monthly limit names the monthly limit, not the daily one' {
-        $st = New-GuiState $null @{ Result = 'budget-stopped'; Issues = @() }
+        $st = New-GuiState $null @{ Started = (Get-Ago 1); Result = 'budget-stopped'; Issues = @() }
         $st.MonthStopped = (Get-MonthKey -Now $Now)
         $d = (Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts).Detail
-        $d | Should -Match 'limit of 30 GB a month'
-        $d | Should -Not -Match 'a day'
+        $d | Should -Match 'monthly transfer limit'
+        $d | Should -Not -Match 'daily'
     }
     It 'Day carries what was transferred today and the daily limit' {
         $st = New-GuiState (Get-Ago 1)
@@ -235,7 +333,7 @@ Describe 'Get-GuiStatus' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 30) $info) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'day-paused'; $r.Tone | Should -Be 'ok'
         $r.Title | Should -Be "Today's transfer limit is reached"
-        $r.Detail | Should -Be 'Your limit is 1 GB a day (you can change it in Settings, under Advanced). Syncing carries on tomorrow. Nothing is lost.'
+        $r.Detail | Should -Be 'Your limit is 1 GB a day (you can change it in Settings, under Advanced). The daily limit resets tomorrow.'
         $r.Detail | Should -Not -Match 'PikPak'
     }
     It 'day-paused names the daily limit from the settings, not a fixed number' {
@@ -369,10 +467,10 @@ Describe 'Get-GuiStatus' {
         $a.IssueKind | Should -BeExactly 'delete-safety'
         @($r.Folders | Where-Object { $_.Name -eq 'Beta' })[0].IssueKind | Should -BeNullOrEmpty
     }
-    It 'while running, an unseeded folder shows Syncing' {
+    It 'legacy running does not imply an unseeded folder is current' {
         $facts.SyncRunning = $true
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) 'ok' $false) -Now $Now -Facts $facts
-        $r.Folders[0].Pill | Should -Be 'Syncing'; $r.Folders[0].PillTone | Should -Be 'wait'
+        $r.Folders[0].Pill | Should -Be 'First sync incomplete'; $r.Folders[0].PillTone | Should -Be 'wait'
     }
     It 'never reports ok unless the last run result is ok' {
         foreach ($res in @('failed', 'budget-stopped', 'month-paused', 'day-paused', '', 'weird', $null)) {
@@ -389,13 +487,13 @@ Describe 'Get-GuiStatus' {
         $f = @($r.Folders | Where-Object { $_.Name -eq 'Priv' })[0]
         $f.Private | Should -BeTrue; $f.Local | Should -Be $p
     }
-    It 'shows an encrypted folder as Part-way until its first sync finished' {
+    It 'shows an encrypted folder as First sync incomplete until its first sync finishes' {
         $p = Join-Path $TestDrive 'Priv'; New-Item -ItemType Directory -Path $p -Force | Out-Null
         $cfg.PrivatePaths = @(@{ Path = $p; Name = 'Priv' })
         $state = New-GuiState '2026-10-25T08:05:00'
         $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
         $f = @($r.Folders | Where-Object { $_.Name -eq 'Priv' })[0]
-        $f.Pill | Should -Be 'Part-way'; $f.PillTone | Should -Be 'wait'
+        $f.Pill | Should -Be 'First sync incomplete'; $f.PillTone | Should -Be 'wait'
         $r.Situation | Should -Be 'first'
         $state.Pairs['private:Priv'] = @{ Seeded = $true }
         $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
@@ -405,7 +503,7 @@ Describe 'Get-GuiStatus' {
         # a pair entry of the same name does not count for the encrypted folder
         $state.Pairs.Remove('private:Priv'); $state.Pairs['Priv'] = @{ Seeded = $true }
         $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
-        @($r.Folders | Where-Object { $_.Name -eq 'Priv' })[0].Pill | Should -Be 'Part-way'
+        @($r.Folders | Where-Object { $_.Name -eq 'Priv' })[0].Pill | Should -Be 'First sync incomplete'
     }
     It 'lists synced folders first, then encrypted folders' {
         $p = Join-Path $TestDrive 'Priv'; New-Item -ItemType Directory -Path $p -Force | Out-Null
@@ -647,7 +745,7 @@ Describe 'Get-GuiStatus: stopped folders' {
         $b = & $row (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts) 'Beta'
         $b.Pill | Should -Be 'Stopped'; $b.Paused | Should -BeTrue
     }
-    It 'a stopped row does not show Syncing, Part-way or missing' {
+    It 'a stopped row keeps the Stopped label' {
         $script:cfg.Pairs[1].Stopped = $true
         $st = New-GuiState (Get-Ago 1) 'ok' $false
         $st.LastRunInfo = @{ Result = 'ok'; Issues = @(@{ Pair = 'Beta'; Kind = 'folder-missing'; Message = 'Beta is gone'; Log = $null }) }
@@ -696,9 +794,21 @@ Describe 'Get-GuiStatus: stopped folders' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'all-paused'; $r.Title | Should -Be 'All folders are paused'
     }
-    It 'an active nested row shows Up to date when its parent region is seeded' {
-        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
-        (& $row $r 'Inner').Pill | Should -Be 'Up to date'
+    It 'a same-kind nested row shows inclusion and only syncs with its active parent' {
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs.Alpha.LastSuccess = Get-Ago 1
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        (& $row $r 'Inner').Pill | Should -Be 'Included in Alpha'
+        (& $row $r 'Inner').CoverageName | Should -Be 'Alpha'
+        (& $row $r 'Inner').LastSynced | Should -Be 'today at 12:45'
         $r.Situation | Should -Be 'ok'
+
+        $alpha = Get-TextHash -Lines @('pair', 'alpha')
+        $facts.Activity = @{ Kind = 'active'; Run = @{
+            RunId = ('a' * 32); Phase = 'syncing'; Order = @($alpha); Current = $alpha; Done = @{}; Scope = 'all'
+        } }
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        (& $row $r 'Inner').Pill | Should -Be 'Syncing with Alpha'
+        (& $row $r 'Inner').RunState | Should -BeNullOrEmpty
     }
 }

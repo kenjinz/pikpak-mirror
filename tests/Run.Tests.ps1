@@ -193,6 +193,9 @@ Describe 'Invoke-MirrorRun' {
         $script:calls.Count | Should -Be 0
         ($script:toasts -join "`n") | Should -Match 'Confirm-PrivatePaths'
         @($r.Errors).Count | Should -BeGreaterThan 0
+        $run = Get-RunStatus -StateDir $cfg.StateDir
+        $run.Result | Should -Be 'failed'
+        $run.Order.Count | Should -Be 0
     }
 
     It 'stops when Test-MirrorConfig reports errors' {
@@ -209,12 +212,110 @@ Describe 'Invoke-MirrorRun' {
     It 'locked run returns Skipped locked' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $h = Enter-MirrorLock -StateDir $cfg.StateDir
+        $snapshotFile = Join-Path $cfg.StateDir 'run-status.json'
+        [IO.File]::WriteAllText($snapshotFile, 'owned by the first run')
         try {
             $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            [IO.File]::ReadAllText($snapshotFile) | Should -Be 'owned by the first run'
         } finally { Exit-MirrorLock -Handle $h }
         @($r.Skipped) | Should -Contain 'locked'
         $script:calls.Count | Should -Be 0
         Test-Path -LiteralPath (Join-Path $cfg.StateDir 'state.json') | Should -BeFalse
+    }
+
+    It 'publishes seeded-first live order, one current folder and completed outcomes through a cutoff' {
+        $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(
+            @{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 }, @{ Name = 'Gamma'; Priority = 3 })
+        Set-Confirmed $cfg { param($s) $s.Pairs.Beta = @{ Seeded = $true; LastExit = 0; LastRun = '2026-10-23T17:00:00' } }
+        $script:StatusDir = $cfg.StateDir
+        $script:SeenRuns = New-Object System.Collections.Generic.List[object]
+        $script:responder = {
+            param($a)
+            if ($a[0] -eq 'bisync') {
+                $script:SeenRuns.Add((Get-RunStatus -StateDir $script:StatusDir))
+                if ($script:SeenRuns.Count -eq 2) { return @{ ExitCode = 8; Bytes = 1024 } }
+            }
+        }
+        $before = [datetime]::Now
+        $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        $script:SeenRuns.Count | Should -Be 2
+        $first = $script:SeenRuns[0]; $second = $script:SeenRuns[1]
+        $first.Phase | Should -Be 'syncing'
+        $first.Order.Count | Should -Be 3
+        $first.Current | Should -Be $first.Order[0]
+        $first.Done.Count | Should -Be 0
+        $second.Current | Should -Be $first.Order[1]
+        $second.Done[$first.Order[0]] | Should -Be 'synced'
+        $file = Join-Path $cfg.StateDir 'run-status.json'
+        [IO.File]::ReadAllText($file) | Should -Not -Match 'Alpha|Beta|Gamma|watch'
+        $finished = Get-RunStatus -StateDir $cfg.StateDir
+        $finished.Result | Should -Be 'budget-stopped'
+        $finished.Budget | Should -Be 'daily'
+        $finished.Done[$first.Order[1]] | Should -Be 'budget-cut'
+        $finished.Done.ContainsKey($first.Order[2]) | Should -BeFalse
+        $s = Get-MirrorState -StateDir $cfg.StateDir
+        $s.Pairs.Beta.LastOutcome | Should -Be 'synced'
+        [datetime]$s.Pairs.Beta.LastSuccess | Should -BeGreaterOrEqual $before
+        $s.Pairs.Alpha.LastOutcome | Should -Be 'budget-cut'
+    }
+
+    It 'retains the last known good legacy time when a repair fails or a later run hits its limit' {
+        $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs.Alpha = @{ Seeded = $true; LastExit = 0; LastRun = '2026-10-23T17:00:00' }
+            $s.Pairs.Beta = @{ Seeded = $true; LastSuccess = '2026-10-23T18:00:00' }
+        }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync') { return @{ ExitCode = 1 } } }
+        $null = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders Alpha -Scope repair
+        $failed = Get-RunStatus -StateDir $cfg.StateDir
+        $failed.Scope | Should -Be 'repair'
+        $failed.Result | Should -Be 'failed'
+        $failed.Order.Count | Should -Be 1
+        $s = Get-MirrorState -StateDir $cfg.StateDir
+        $s.Pairs.Alpha.LastOutcome | Should -Be 'failed'
+        [datetime]$s.Pairs.Alpha.LastSuccess | Should -Be ([datetime]'2026-10-23T17:00:00')
+        [datetime]$s.Pairs.Beta.LastSuccess | Should -Be ([datetime]'2026-10-23T18:00:00')
+        $script:responder = { param($a) if ($a[0] -eq 'bisync') { return @{ ExitCode = 8 } } }
+        $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        $s = Get-MirrorState -StateDir $cfg.StateDir
+        $s.Pairs.Alpha.LastOutcome | Should -Be 'budget-cut'
+        [datetime]$s.Pairs.Alpha.LastSuccess | Should -Be ([datetime]'2026-10-23T17:00:00')
+    }
+
+    It 'records a later budget pause without reporting previous folder work again' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg { param($s) $s.DayStopped = Get-DayKey -Now $script:Now }
+        $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        $run = Get-RunStatus -StateDir $cfg.StateDir
+        $run.Result | Should -Be 'day-paused'
+        $run.Order.Count | Should -Be 0
+        $run.Done.Count | Should -Be 0
+    }
+
+    It 'publishes a failure and releases the lock when the run throws during reconciliation' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg
+        Mock Invoke-RunReconcile { throw 'fixture reconcile failure' }
+        { Invoke-MirrorRun -Config $cfg -Now $script:Now } | Should -Throw '*fixture reconcile failure*'
+        $run = Get-RunStatus -StateDir $cfg.StateDir
+        $run.Phase | Should -Be 'done'
+        $run.Result | Should -Be 'failed'
+        $run.Done.Count | Should -Be 0
+        $lock = Enter-MirrorLock -StateDir $cfg.StateDir
+        try { $lock | Should -Not -BeNullOrEmpty }
+        finally { Exit-MirrorLock -Handle $lock }
+    }
+
+    It 'syncs and saves per-folder success even when the snapshot cannot be written' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg
+        $null = New-Item -ItemType Directory -Path (Join-Path $cfg.StateDir 'run-status.json')
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        $r.Ran | Should -Contain 'Alpha'
+        $r.Errors.Count | Should -Be 0
+        (Get-MirrorState -StateDir $cfg.StateDir).Pairs.Alpha.LastSuccess | Should -Not -BeNullOrEmpty
+        Get-RunStatus -StateDir $cfg.StateDir | Should -BeNullOrEmpty
     }
 
     It 'clears stale bisync locks right after taking the lock' {

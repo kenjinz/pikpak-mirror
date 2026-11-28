@@ -23,7 +23,9 @@ try {
         Write-Error ('Unknown folder name(s): {0}. Names: {1}' -f ($unknown -join ', '), $all) -ErrorAction Continue
         exit 1
     }
-    $result = Invoke-MirrorRun -Config $config -Now (Get-Date) -ForceResync @($Resync)
+    $runArgs = @{}
+    if (@($Resync | Where-Object { $_ }).Count -gt 0) { $runArgs.Scope = 'repair' }
+    $result = Invoke-MirrorRun -Config $config -Now (Get-Date) -ForceResync @($Resync) @runArgs
 }
 catch {
     $text = 'Sync failed: {0}' -f $_.Exception.Message

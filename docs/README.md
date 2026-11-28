@@ -106,6 +106,11 @@ This produces:
 - Every time the app starts, it runs a **one-time cleanup** of what older versions left on this PC (see
   *Cleaning up after the old version*). It writes what it did to the log.
 
+Home shows manual and scheduled syncs. After **Sync now**, it shows when the run is checking folders, which folder
+is syncing, and which ones completed or are waiting. The result shows what synced and why work stopped or was
+skipped. Folder rows show their last successful sync when that time is recorded. Use **Show** beside a folder under
+**Needs attention** to open its row, including folders nested inside others.
+
 What the app changes in your files:
 
 | What | Where |
@@ -113,7 +118,7 @@ What the app changes in your files:
 | Config changes from the app | `config\mirror.config.psd1` (your own file; it is not in the repository, and the app or `Install.ps1` creates it from `config\mirror.config.sample.psd1`). Before each change the app saves the old file as `mirror.config.psd1.bak`. |
 | Your hand-made config | The first time, the app also saves your original file once as `mirror.config.original.psd1`. It keeps your comments and the commented-out Premium pairs. |
 | How often to sync | Config keys `SyncIntervalMinutes`, `SyncTime` and `SyncAtLogon`. The app changes them under **Settings**, and the scheduled task follows. You can edit them by hand too. |
-| Result of each run | `state.json` records how each run ended. Home shows "Waiting for the next sync" until the first run after an update. |
+| Status of the latest run | `run-status.json` records live progress and the latest result. `state.json` records the last successful sync for each folder that syncs on its own. |
 
 Not in the app yet: a button for the delete safety stop that says "I deleted them on purpose" (see
 *A folder keeps failing*), a storage-full check, changing the PikPak account, removing the app from Settings,

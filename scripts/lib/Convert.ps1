@@ -675,7 +675,7 @@ function Invoke-MirrorFolderConversion {
     # 3. Last sync of every region the change touches (D11).
     $lastKeys = [string[]]@(@($plan.LastSyncKeys) | Where-Object { $_ })
     if ($lastKeys.Count -gt 0) {
-        $r1 = Invoke-MirrorRun -Config $cfg -Now (& $at) -OnlyFolders $lastKeys
+        $r1 = Invoke-MirrorRun -Config $cfg -Now (& $at) -OnlyFolders $lastKeys -Scope convert
         foreach ($k in $lastKeys) {
             $why = Get-ConversionRunProblem -Result $r1 -Key $k
             if ($null -ne $why) {
@@ -843,7 +843,7 @@ function Invoke-MirrorFolderConversion {
             if ($null -eq $newCfg) { $newCfg = Get-MirrorConfig -Path $ConfigPath }
             $syncText = 'It was synced in its new form.'
             if ($newKeys.Count -gt 0) {
-                $r2 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders $newKeys
+                $r2 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders $newKeys -Scope convert
                 if ($null -ne $r2 -and $null -ne $r2.PSObject.Properties['OldCopies']) { $oldCopies = $r2.OldCopies }
                 $probs = @(@(foreach ($k in $newKeys) { Get-ConversionRunProblem -Result $r2 -Key $k }) | Where-Object { $null -ne $_ })
                 $noErr = @(@($r2.Errors) | Where-Object { $_ }).Count -eq 0

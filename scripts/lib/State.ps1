@@ -2,6 +2,7 @@
 # State is a PSCustomObject: Month, TransferredBytes [long] (this month), Day ('yyyy-MM-dd') and DayBytes [long]
 # (that day), LastSuccess, PrivateConfirmedHash,
 # Pairs (hashtable folder StateKey -> hashtable @{Seeded;FilterHash;Identity;LastExit;LastRun}, plus optional
+# LastSuccess (bisync completion time), LastOutcome and EverSynced (preserves legacy seeded history),
 # NotifiedIdentity/NotifiedFilterHash = the change already toasted; the key is a pair's Name or
 # 'private:<Name>' for an encrypted folder),
 # LastRunInfo (@{Started;Finished;Result;Issues}, each issue @{Pair (folder Name);Kind;Message;Log;Private}),

@@ -572,10 +572,10 @@ Describe 'Invoke-GuiRequest' {
             Save-MirrorState -StateDir $s.StateDir -State $st
             $r = Invoke-Req (New-Req 'sync.start') $s.Path
             $r.ok | Should -BeFalse; $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -BeExactly "Today's transfer limit is reached. Syncing carries on tomorrow, and you can sync then."
+            $r.error.message | Should -BeExactly "Today's transfer limit is reached. Try again to sync after the limit resets tomorrow."
             $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Docs' }) $s.Path
             $r.ok | Should -BeFalse; $r.error.code | Should -Be 'refused'
-            $r.error.message | Should -Match 'you can repair then\.$'
+            $r.error.message | Should -Match 'repair after the limit resets tomorrow\.$'
             Should -Invoke Start-GuiTask -Times 0 -Exactly
             Should -Invoke Start-GuiDetached -Times 0 -Exactly
         }
@@ -6661,7 +6661,7 @@ Describe 'Invoke-GuiRequest: change of kind' {
         Save-MirrorState -StateDir $s.StateDir -State $st
         $r = Invoke-Req (New-Req 'folders.convert' @{ path = $s.Docs; to = 'encrypted' }) $s.Path
         $r.error.code | Should -Be 'refused'
-        $r.error.message | Should -Match 'change the folder then\.$'
+        $r.error.message | Should -Match 'change the folder after the limit resets tomorrow\.$'
         Should -Invoke Start-GuiDetached -Times 0 -Exactly
     }
 }

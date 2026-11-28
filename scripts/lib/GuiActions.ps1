@@ -482,11 +482,11 @@ function Invoke-GuiRequest {
 function Invoke-GuiActionStatus {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $cfg = $Ctx.Config
-    $state = Get-MirrorState -StateDir $cfg.StateDir
     $task = Get-GuiTaskInfo -TaskName 'PikPakMirror-Sync'
     $about = Get-GuiAboutInfo -Config $cfg -Now $Ctx.Now
     # Drive letters of the synced folders whose drive is not there (an unplugged drive, not a moved folder).
     $missingDrives = @()
+    $missingLocal = @{}
     $seenDrives = @{}
     foreach ($f in @(Get-SyncFolders -Config $cfg)) {
         $loc = [string]$f.Local
@@ -496,11 +496,22 @@ function Invoke-GuiActionStatus {
                 $seenDrives[$letter] = $true
                 if (-not (Test-Path -LiteralPath ($letter + ':\'))) { $missingDrives += $letter }
             }
+            if ($missingDrives -contains $letter) { continue }
         }
+        if ($f.Paused -or $f.Stopped -or -not $loc) { continue }
+        try {
+            if (-not (Test-Path -LiteralPath $loc -PathType Container -ErrorAction Stop)) { $missingLocal[$loc] = $true }
+        }
+        catch { }  # An unreadable path doesn't establish that the folder is gone.
     }
+    # The finished snapshot is published after state. Read them in that order so its issue advice is available.
+    $snapshot = Get-RunStatus -StateDir $cfg.StateDir
+    $state = Get-MirrorState -StateDir $cfg.StateDir
     $facts = @{
         MissingDrives = [string[]]$missingDrives
+        MissingLocal  = $missingLocal
         SyncRunning  = [bool](Test-SyncRunning -StateDir $cfg.StateDir)
+        Activity     = (Resolve-RunActivity -Snapshot $snapshot -LastRunInfo $state.LastRunInfo)
         TaskEnabled  = ([bool]$task.Exists -and [bool]$task.Enabled)
         NextRun      = $task.NextRun
         About        = @{ UsedBytes = $about['UsedBytes']; TotalBytes = $about['TotalBytes']; Error = $about['Error'] }
@@ -2543,11 +2554,11 @@ function Assert-GuiNotBudgetPaused {
     }
     catch { $pause = $null }   # an unreadable state is not a reason to refuse
     if ($pause -eq 'day') {
-        throw (New-GuiException 'refused' ("Today's transfer limit is reached. Syncing carries on tomorrow, and you can {0} then." -f $Then))
+        throw (New-GuiException 'refused' ("Today's transfer limit is reached. Try again to {0} after the limit resets tomorrow." -f $Then))
     }
     if ($pause -eq 'month') {
         $next = (New-Object DateTime ($Ctx.Now.Year), ($Ctx.Now.Month), 1).AddMonths(1)
-        throw (New-GuiException 'refused' ("This month's transfer limit is reached. Syncing carries on on 1 {0}, and you can {1} then." -f $next.ToString('MMMM', [Globalization.CultureInfo]::InvariantCulture), $Then))
+        throw (New-GuiException 'refused' ("This month's transfer limit is reached. Try again to {1} after the limit resets on 1 {0}." -f $next.ToString('MMMM', [Globalization.CultureInfo]::InvariantCulture), $Then))
     }
 }
 
