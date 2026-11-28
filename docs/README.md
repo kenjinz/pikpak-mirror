@@ -271,8 +271,8 @@ In the app: on **Home** press **Add a folder**, pick the folder and tick **Encry
 **Add folder**. Or press **Add an encrypted folder** on Home (this also takes a folder inside a synced folder) and pick the folder: a box titled
 **Make this folder encrypted?** shows the folder, its size and any plain copy found in PikPak. Press **Make
 encrypted**: that is also your confirmation. Both need the recovery key (the first time, the app asks you to save
-it). If the folder is already a synced folder, use the change described in *Changing a folder between synced and
-encrypted*. The manual way:
+it). If the folder is already a synced folder, or lies inside one, this is the change described in *Changing a
+folder between synced and encrypted*: its plain copy in PikPak is deleted after the new copy is checked. The manual way:
 
 1. Add it to `PrivatePaths` in the config: `@{ Path = 'D:\Personal'; Name = 'Personal' }`. `Name` is only a
    label (Home, notifications, Repair). It must be unique, and `_holding` is reserved. The folder's place in
@@ -303,24 +303,55 @@ in PikPak**, **Show**, a stopped folder is listed as stopped, with **Download a 
 ## Changing a folder between synced and encrypted
 
 Added a folder the wrong way? On **Home**, press the **...** button on the folder's row: a synced folder offers
-**Make encrypted**, an encrypted folder offers **Remove encryption**. (On Home, **Add an encrypted folder** on a
-folder that is already synced does the same as **Make encrypted**.) A box asks you to confirm. It says whether
-PikPak can read the files afterwards, how big the folder is, and where the old copy in PikPak is.
+**Make encrypted**, an encrypted folder offers **Remove encryption**. This works for a folder you set up and for a
+subfolder inside one that is not set up on its own (open its parent with the triangle and use the **...** menu of the
+subfolder; see *Home: the folder tree*). (On Home, **Add an encrypted folder** on a folder that is synced, or inside a
+synced folder, does the same as **Make encrypted**.) It is not offered on a stopped or a paused folder (start or resume
+it first) or while a sync is running. A box asks you to confirm. It says whether PikPak can read the files afterwards,
+how big the folder is, how many days the upload takes at your daily limit, which folders you set up inside it are
+moved (see below), how much free space PikPak has and how much the change needs, and where the old copy in PikPak is.
 
 What happens, in the background (you can close the window; you get one notification at the end):
 
-1. The folder is synced one last time the old way. If that fails (a sync is already running, the daily transfer
-   limit is reached, any error), **nothing is changed** and the notification says why.
-2. The folder is switched to its new kind. It stays where it is on the PC, with the same name.
-3. The old copy in PikPak is deleted, if the box **Delete the old copy from PikPak** is ticked (it is, by
-   default). It goes to **PikPak's trash**: empty the trash in PikPak to remove it for good. If you untick the box,
-   the old copy stays and the notification says where it is.
-4. The folder is uploaded again in its new form. That counts toward your **daily transfer limit**, so a big folder
-   can take several days; it carries on at the next syncs.
+1. **Free space.** PikPak must have free space for the whole new upload plus 128 MB, because the old copy is not
+   deleted until the new one is there. If it has not, **nothing is changed** and the notification says how much is
+   free and how much is needed. The box shows the same numbers and keeps its button off when the space is too small.
+2. **The last sync.** The folder is synced one last time the old way, together with the folders around it and inside
+   it that the change touches. If that fails (a sync is already running, the daily transfer limit is reached, any
+   error), **nothing is changed** and the notification says why.
+3. **Folders you set up inside it** (synced or encrypted, also stopped or paused ones) are not uploaded again: they
+   are moved inside PikPak, server side, to their new place, with their contents and their kind. If one cannot be
+   moved, the ones already moved are put back and nothing is changed. A folder inside that was never synced simply
+   has nothing to move.
+4. **The switch.** The folder is switched to its new kind and writes its new marker and ID file at once. It stays where
+   it is on the PC, with the same name. A folder you set up inside another one stays set up when you remove its
+   encryption: it keeps its own entry and its ID, and is then synced as part of the folder around it.
+5. **The new upload.** The folder is uploaded again in its new form, in the first sync after the switch. That
+   counts toward your **daily transfer limit**, so a big folder can take several days; it carries on at the next
+   syncs, including the scheduled ones.
+6. **The old copy is deleted last.** If the box **Delete the old copy from PikPak** is ticked (it is, by default), the
+   old copy is deleted only after a sync has finished the new copy and the app has checked that the new copy in
+   PikPak holds the same number of files and the same bytes as the folder on the PC. That may be a later sync, days
+   later for a big folder; the folder's row on Home says "Its old copy in PikPak is deleted once the new copy is
+   complete and checked." until then, and you get a notification when it is deleted. It goes to **PikPak's trash**:
+   empty the trash in PikPak to remove it for good. If you untick the box, the old copy stays and the notification
+   says where it is.
+
+The old copy is deleted only by a sync that includes the folder: a folder that is stopped or paused keeps both copies
+until it syncs again. Before every delete the app checks again that no folder you sync is inside the old copy or uses
+its place; if one does, nothing is deleted and the notification says so.
+
+**Not enough free space.** The change needs PikPak's free space to be at least the size of the new upload plus
+128 MB. There is no "delete the old copy first" mode: a folder bigger than PikPak's free space (on the 6 GiB free
+account, a folder over about 5.8 GiB if nothing else is stored) cannot be changed here. Free up space in PikPak
+first (for example by deleting other things and emptying the trash), or leave the folder as it is. (This is an open
+decision, see the Part 4d carry-over note.)
 
 While the change runs, **Sync now**, **Repair** and another change are not offered. Files deleted earlier are
-kept 30 days as usual (see *Getting deleted or overwritten files back*). If the old copy cannot be deleted safely,
-the box shows the tick box off and says so: the change still works, and the old copy stays.
+kept 30 days as usual (see *Getting deleted or overwritten files back*). If the old copy cannot be deleted safely
+(for example the folder has no ID yet), the box shows the tick box off and says so: the change still works, and the
+old copy stays. The job's log lines name the folder only by its ID, never by its path or name. If something is left
+over in PikPak, see [RECOVERY.md](RECOVERY.md), *A folder waits for a move* and *An old copy was not deleted*.
 
 ## Getting deleted or overwritten files back (30 days)
 
@@ -413,6 +444,10 @@ files, and nothing is asked of PikPak to open a level: the list comes from this 
   is not offered on a subfolder inside a stopped or a paused folder: hover it to read why ("It is stopped with ..." or
   "Resume ... first."), then start or resume that folder first. If the path of the subfolder is so long that its
   sync list name would pass 255 characters, it is still stopped, and a warning says so.
+- **Make encrypted / Remove encryption on a subfolder.** The **...** menu of a subfolder that is not set up also has
+  **Make encrypted** (for a plain subfolder) or **Remove encryption** (for an encrypted one). It is the change in
+  *Changing a folder between synced and encrypted*: the subfolder becomes a folder of its own. It is off, with the
+  reason on hover, inside a stopped folder and while a sync is running.
 - **Attention.** When a folder is closed and a set-up folder inside it needs attention, the row says so ("1 folder inside
   needs attention."), so a problem is not hidden by a closed folder.
 - **Long lists.** A level shows at most 200 folders that are not set up, sorted by name; the line "N more folders are not

@@ -1,6 +1,6 @@
 # PikPak Sync: where the project stands and what's next
 
-Last updated 2026-11-26. Read this first when you pick the project up again.
+Last updated 2026-11-28. Read this first when you pick the project up again.
 
 ## The folder tree (branch `mirror-tree`, not merged yet)
 
@@ -51,8 +51,25 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   for all subfolders**; add a parent over a folder you set up as the other kind and read the add box's list; try
   **Remove from list** and add the folder again (it keeps its kind). Nobody has run a stopped folder against the
   live account yet; the integration test (`tests/StopStartIntegration.Tests.ps1`) runs real rclone against local folders only.
-- **Next:** 4c (tree view on Home: nest the rows by `Local`, add the not-set-up subfolders on expand; it reuses
-  `folders.stop` / `start` / `forget` and `Get-TreeEntries`); 4d (leftovers in the carry-over note).
+- **Part 4c (done on branch `part4`, not merged):** Home lists top-level folders only and opens one level at a time
+  (`folders.tree`, `gui/ui/tree.js`); **Stop sync** on a subfolder that is not set up (`folders.stopInside`). Decisions
+  and carry-over: [the 4c note](superpowers/notes/2026-11-27-mirror-tree-part4c-carryover.md).
+- **Part 4d (done on branch `part4`, not merged):** changing a folder between synced and encrypted on the tree
+  (`scripts/lib/Convert.ps1`, `Get-FolderConversionPlan`, `Invoke-MirrorFolderConversion`). New order: plan, PikPak's
+  free space (the upload plus 128 MB), the last sync of the touched regions, the set-up folders inside moved server
+  side (not uploaded again), the switch with its markers and ID file, the folder-list backup, the first sync. The old
+  copy is recorded in state (`PendingOldCopies`) and deleted by a later run, only after `rclone size` of the PC folder
+  and of the PikPak place agree and the purge guards hold (`Invoke-PendingOldCopyDeletes`, step 5b of
+  `Invoke-MirrorRun`). Subfolders that are not set up can be changed from their **...** menu; removing encryption
+  inside a synced folder keeps the folder's own entry. Also: Id-only log lines for encrypted folders, Repair of a nested
+  folder, **Give a new ID** on the tree, restore keeps hidden pairs with the same name. Decisions D1-D14, rulings,
+  accepted limits, the open owner decision (no "delete first" mode: a folder bigger than free space minus 128 MB cannot
+  be changed on the 6 GiB account) and deferred minors:
+  [the 4d carry-over note](superpowers/notes/2026-11-27-mirror-tree-part4d-carryover.md).
+- **Part 4 is complete (4a-4d on branch `part4`, not merged, not pushed).** Open owner checks: V27-V35 in
+  [OPEN-REQUIREMENTS.md](OPEN-REQUIREMENTS.md) (V27-V29 stop/start and the tree, V30-V35 changing a folder's kind).
+  Nobody has changed a folder's kind on the tree against the live account. Merging the branch into the line that the
+  live sync runs from is the owner's step (scrub personal names from the branch first).
 - **New installs start on the tree.** Setup without a restore writes `Layout = 'tree'` (`New-GuiSetupConfig`) and
   derives each folder's `Remote`. The sample config (copied by `Install.ps1`) has `Layout = 'tree'` and `Remote`
   values that are the places of its fixed `D:` example paths (`Remote` is still required: nothing derives it on

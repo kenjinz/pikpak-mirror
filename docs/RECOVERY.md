@@ -243,6 +243,50 @@ rclone copy "pikpak:PC-Holding/2026-10-20/Music" "D:\Restore\Music 2026-10-20" -
 1. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Get-Status.ps1`. Every folder should show `LastExit 0`.
 2. `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install.ps1 -EnableSchedule` to switch the hourly sync on (if you have not yet).
 
+## A folder waits for a move
+
+When you move or rename a folder on the PC (or change a folder's kind with folders set up inside it), the sync moves
+its copy inside PikPak to match, before anything is uploaded. While it does, a folder can sit for a while under a
+temporary name: its own name followed by `.pikpak-move-` and eight letters or digits (for an encrypted folder the whole
+name is scrambled, so you will not read this ending). It happens when two folders swap places or when a target place
+is not free yet. The app puts the folder at its place as soon as that place is free.
+
+What you see: a folder on Home that does not sync, with "Some folders could not be moved in PikPak yet; ... will sync
+after they are." Nothing is lost and nothing is deleted while a folder waits; the sync leaves that region alone so it
+does not delete the folder at the temporary name.
+
+What to do:
+
+1. Run a sync again (or wait for the next one). Most waits end by themselves.
+2. If the folder keeps waiting, look in PikPak at the folder's place (its PC path under `PC-Mirror`, drive letter
+   first). Look for a folder with a `.pikpak-move-` ending next to where the folder should be, and for something that
+   already sits at the place it should go to (that is what blocks the move).
+3. Sort it out by hand in PikPak: **delete** the temporary folder if you do not need it, or **move** (rename) it to
+   its real place if that place is free. Do not delete the blocking folder at the real place unless you know what it
+   is.
+4. Run a sync. The app looks the temporary place up in PikPak: if it is gone, the waiting entry is dropped and the
+   folder syncs again; the next sync after that continues as normal.
+
+## An old copy was not deleted
+
+After a change between synced and encrypted (README, *Changing a folder between synced and encrypted*) the old copy of
+the folder in PikPak is deleted only when the new copy is complete and checked. Where the old copy is, the
+notification and the change box said: for a synced folder `PikPak/PC-Mirror/<its place>`, for an encrypted folder the
+same place with a scrambled name. If the notification says it was not deleted, the old copy is still there and is safe
+to delete by hand, because:
+
+- you unticked **Delete the old copy from PikPak**, or the folder had no ID yet, or its marker file could not be
+  written (the notification names the file to fix); or
+- a folder you sync is inside the old copy or uses its place (the app refuses to delete anything that holds a folder
+  you still sync), or the folder is no longer set up; or
+- the new copy was not finished (a big folder uploads over several days within the daily limit, and a stopped or
+  paused folder keeps both copies until it syncs again).
+
+Delete it by hand only once the new copy is on Home as synced and **Up to date** (for a big folder, after the last
+day's upload). Then delete the old copy in the PikPak app or web page; it goes to PikPak's trash, and emptying the
+trash frees the space. Check first that the folder you delete is the old copy and not a place of another folder you
+sync. If you are not sure, leave it: an old copy that stays costs only space in PikPak.
+
 ## If the project folder is lost too
 
 rclone alone is enough. Install it (download the Windows zip for 1.75.2 from https://downloads.rclone.org/v1.75.2/ and put `rclone.exe` in a folder on your PATH; winget only has up to 1.75.1), then create the
