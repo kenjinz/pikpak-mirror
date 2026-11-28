@@ -865,7 +865,10 @@ function Set-GuiFolderPaused {
         $f = @(Get-SyncFolders -Config $Ctx.Config | Where-Object { $_.Kind -eq 'private' -and [string]$_.Name -ieq $name }) | Select-Object -First 1
         if ($null -ne $f) {
             try { $null = Write-GuiEncryptedMarkerIfMissing -Folder $f -State (Get-MirrorState -StateDir $Ctx.Config.StateDir) -Now $Ctx.Now }
-            catch { Write-GuiLog $Ctx.Config ('Writing the ID file of {0} failed: {1}' -f $f.Local, $_.Exception.Message) }
+            catch {
+                # Logged by the folder's config Id and the error's type only: the message may hold its PC path.
+                Write-GuiLog $Ctx.Config ('Writing the ID file of the encrypted folder with Id {0} failed ({1})' -f [string]$f.Id, $_.Exception.GetType().Name)
+            }
         }
     }
     @{ saved = $true }
@@ -1405,10 +1408,10 @@ function Invoke-GuiActionFoldersEnsureIds {
         $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
         foreach ($f in @(Get-SyncFolders -Config (Get-MirrorConfig -Path $Ctx.ConfigPath) | Where-Object { $_.Kind -eq 'private' })) {
             try { if (Write-GuiEncryptedMarkerIfMissing -Folder $f -State $state -Now $Ctx.Now) { $written++ } }
-            catch { Write-GuiLog $Ctx.Config ('Writing the ID file of {0} failed: {1}' -f $f.Local, $_.Exception.Message) }
+            catch { Write-GuiLog $Ctx.Config ('Writing the ID file of the encrypted folder with Id {0} failed ({1})' -f [string]$f.Id, $_.Exception.GetType().Name) }
         }
     }
-    catch { Write-GuiLog $Ctx.Config ('Writing the encrypted ID files failed: ' + $_.Exception.Message) }
+    catch { Write-GuiLog $Ctx.Config ('Writing the encrypted ID files failed ({0})' -f $_.Exception.GetType().Name) }
     if ($written -gt 0) { $out['markers'] = $written }
     $out
 }
@@ -2445,7 +2448,16 @@ function Invoke-GuiActionFoldersNewId {
     $id = New-FolderId
     $out = @{}
     $name = $sel.Name; $remote = $null
-    if ($sel.Key -eq 'Pairs') {
+    $onTree = ([string]$raw['Layout'] -ceq 'tree')
+    if ($sel.Key -eq 'Pairs' -and $onTree) {
+        # On the tree a folder's place is its path (the config must say so): the new ID goes to the same place, and
+        # the next resync merges the PC folder with what is there, the PC ID file winning.
+        $remote = Get-PlainPlace -Path ([string]$f.Local)
+        $entry['Remote'] = $remote
+        $out['remote'] = $remote
+        $place = '{0}/{1}' -f $raw['MirrorRoot'], $remote
+    }
+    elseif ($sel.Key -eq 'Pairs') {
         $remote = Get-GuiFreePairRemote -Config $raw -Path ([string]$f.Local) -Taken (Get-GuiPairRemoteKeys -Config $raw) -Ctx $Ctx
         $entry['Remote'] = $remote
         $out['remote'] = $remote
@@ -2461,7 +2473,12 @@ function Invoke-GuiActionFoldersNewId {
     Save-GuiConfig -Ctx $Ctx -Config $raw
     if (Test-GuiPreview $Ctx) {
         $out['saved'] = $false
-        $out['preview'] = @(("Would give '{0}' a new ID. It would be uploaded as a new folder ({1}); its old copy in PikPak stays where it is." -f $sel.Name, $place), 'Would check PikPak first that this new place is free; if it is taken there, the next free name is used.')
+        if ($sel.Key -eq 'Pairs' -and $onTree) {
+            $out['preview'] = @(("Would give '{0}' a new ID. Its copy in PikPak stays at its place and takes the new ID at the next sync (a merge: nothing is deleted)." -f $sel.Name))
+        }
+        else {
+            $out['preview'] = @(("Would give '{0}' a new ID. It would be uploaded as a new folder ({1}); its old copy in PikPak stays where it is." -f $sel.Name, $place), 'Would check PikPak first that this new place is free; if it is taken there, the next free name is used.')
+        }
         return $out
     }
     if (Test-Path -LiteralPath ([string]$f.Local) -PathType Container) {
@@ -2469,6 +2486,14 @@ function Invoke-GuiActionFoldersNewId {
     }
     $newKey = $name; if ($sel.Key -ne 'Pairs') { $newKey = 'private:' + $name }
     Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys @([string]$f.StateKey, $newKey)
+    if ($onTree) {
+        # The next resync skips the PikPak ID check once, so the PC ID file (the new Id) is written over the one in
+        # PikPak at the folder's own place. The config is saved already: a sync that started meanwhile only delays it.
+        try { Set-GuiAcceptRemoteId -Ctx $Ctx -StateKey $newKey }
+        catch {
+            $Ctx.Warning = ("'{0}' has a new ID, but a sync started meanwhile, so PikPak still has the old one. When the sync has finished, use Use this folder anyway on it." -f $name)
+        }
+    }
     $out['saved'] = $true
     $out
 }
@@ -2559,10 +2584,25 @@ function Invoke-GuiActionSyncRepair {
     if ([bool]$folder.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name)) }
     Assert-GuiNotSyncing $Ctx
     Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'repair'
+    # A folder nested in one of the same kind is synced by that one's region (there is no state of its own to
+    # resync): the region root is repaired.
+    $resyncKey = [string]$folder.StateKey
+    $partOf = $null
+    $tree = @(Get-TreeEntries -Config $Ctx.Config | Where-Object { $_.Kind -eq $kind -and [string]$_.Entry['Name'] -ieq [string]$folder.Name }) | Select-Object -First 1
+    if ($null -ne $tree) {
+        $regionRoot = Get-TreeRegionRoot -TreeEntry $tree
+        if ($null -eq $regionRoot) { throw (New-GuiException 'refused' ("'{0}' is stopped. Start sync first." -f $folder.Name)) }
+        $resyncKey = Get-GuiTreeStateKey -TreeEntry $regionRoot
+        if ($resyncKey -cne (Get-GuiTreeStateKey -TreeEntry $tree)) { $partOf = [string]$regionRoot.Entry['Name'] }
+    }
     $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
     $cfgFull = [IO.Path]::GetFullPath($Ctx.ConfigPath)
-    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) + ' -Resync ' + (ConvertTo-ProcessArgument ([string]$folder.StateKey))
-    if (Test-GuiPreview $Ctx) { return @{ started = $false; preview = @(("Would repair '{0}': conhost.exe {1}" -f $folder.Name, $line)) } }
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) + ' -Resync ' + (ConvertTo-ProcessArgument $resyncKey)
+    if (Test-GuiPreview $Ctx) {
+        $what = "Would repair '{0}'" -f $folder.Name
+        if ($null -ne $partOf) { $what = "Would repair '{0}' (synced as part of '{1}')" -f $folder.Name, $partOf }
+        return @{ started = $false; preview = @(("{0}: conhost.exe {1}" -f $what, $line)) }
+    }
     Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line
     @{ started = $true }
 }

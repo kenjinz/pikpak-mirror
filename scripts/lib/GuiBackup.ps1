@@ -474,16 +474,25 @@ function Invoke-GuiActionPrivateRestore {
     foreach ($x in @(@($raw['Pairs']) | Where-Object { $_ })) { $pairList.Add($x) }
     $hiddenPairs = @(ConvertTo-GuiRestoredEncryptedPairs -Pairs @(Get-GuiEncryptedPairRows -Rows @(Get-GuiArg $Ctx 'encryptedPairs' @())) -Entries $added.ToArray() -Layout ([string]$raw['Layout']))
     foreach ($hp in $hiddenPairs) {
+        # Skipped (and named in the answer) only when it is the same folder: the same Id or the same path. The same
+        # Name alone is another folder that has the name already: it gets the next free one (New-MirrorPair's rule).
         $dup = $false
         $hpKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$hp['Local']))
         foreach ($x in $pairList) {
             $sameId = (-not [string]::IsNullOrEmpty([string]$hp['Id'])) -and ([string]$x['Id'] -ieq [string]$hp['Id'])
             $xKey = $null; try { $xKey = ConvertTo-PrefixKey (ConvertTo-MirrorPath ([string]$x['Local'])) } catch { }
-            if ($sameId -or [string]$x['Name'] -ieq [string]$hp['Name'] -or $xKey -ceq $hpKey) { $dup = $true; break }
+            if ($sameId -or $xKey -ceq $hpKey) { $dup = $true; break }
         }
-        if ($dup) { continue }
+        if ($dup) { $skipped.Add([string]$hp['Name']); continue }
+        $takenNames = @{}
+        foreach ($x in $pairList) { $takenNames[([string]$x['Name']).Trim().ToLowerInvariant()] = $true }
+        $base = [string]$hp['Name']
+        $newName = $base
+        $n = 2
+        while ($takenNames.ContainsKey($newName.Trim().ToLowerInvariant())) { $newName = '{0} ({1})' -f $base, $n; $n++ }
+        if ($newName -cne $base) { $hp = @{} + $hp; $hp['Name'] = $newName }
         $pairList.Add($hp)
-        $addedPairs.Add([string]$hp['Name'])
+        $addedPairs.Add($newName)
     }
     $raw['Pairs'] = $pairList.ToArray()
     $privKeys = @(Get-GuiPrivateKeys -Entries @($raw['PrivatePaths']))

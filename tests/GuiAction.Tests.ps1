@@ -1215,6 +1215,32 @@ Describe 'Invoke-GuiRequest: pause, resume, ensureIds' {
         @($r.data.preview).Count | Should -BeGreaterThan 0
         [IO.File]::ReadAllText($s.Path) | Should -Be $before
     }
+    It 'pause and ensure-ids: a failed ID-file write logs the Id and the exception type, never the path' {
+        $s = New-TestSetup -Private -Tree
+        $id = New-FolderId
+        $raw = Get-RawMirrorConfig -Path $s.Path
+        @($raw.Pairs)[0]['Id'] = (New-FolderId)
+        @($raw.PrivatePaths)[0]['Id'] = $id
+        [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+        $script:Logged = New-Object System.Collections.Generic.List[string]
+        Mock Write-GuiLog { $script:Logged.Add([string]$Message) }
+        Mock Write-FolderMarker { throw ('x ' + $Folder.Local) } -ParameterFilter { $Folder.Kind -eq 'private' }
+        $expected = 'Writing the ID file of the encrypted folder with Id {0} failed (RuntimeException)' -f $id
+        (Invoke-Req (New-Req 'folders.pause' @{ name = 'Photos'; private = $true }) $s.Path).ok | Should -BeTrue
+        $script:Logged | Should -Contain $expected
+        $script:Logged.Clear()
+        (Invoke-Req (New-Req 'folders.ensureIds') $s.Path).ok | Should -BeTrue
+        $script:Logged | Should -Contain $expected
+        # the whole step failing logs the exception type only
+        $script:Logged.Clear()
+        Mock Get-MirrorState { throw ('x ' + $StateDir) }
+        (Invoke-Req (New-Req 'folders.ensureIds') $s.Path).ok | Should -BeTrue
+        $script:Logged | Should -Contain 'Writing the encrypted ID files failed (RuntimeException)'
+        foreach ($line in $script:Logged) {
+            $line | Should -Not -Match ([regex]::Escape($s.Photos))
+            $line | Should -Not -Match ([regex]::Escape($s.Root))
+        }
+    }
     It 'folders.ensureIds gives every entry without an Id a new one' {
         $s = New-TestSetup -Private -Tree
         $r = Invoke-Req (New-Req 'folders.ensureIds') $s.Path
@@ -2179,6 +2205,28 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r = Invoke-Req (New-Req 'folders.newId' @{ name = 'Docs'; private = $false }) $s.Path
             $r.ok | Should -BeTrue
             $r.data.remote | Should -Be (Get-DerivedRemote $s.Docs)
+        }
+        It 'Give a new ID on the tree keeps the path place and accepts the PC ID at the next sync' {
+            $s = New-TestSetup -Tree
+            $id = New-FolderId
+            $place = Get-PlainPlace -Path $s.Docs
+            Set-TestRaw $s { param($raw) @($raw.Pairs)[0]['Id'] = $id }
+            Write-TestMarker -Path $s.Docs -Id $id -Name 'Docs' -RemotePath ('pikpak:PC-Mirror/' + $place)
+            # no rclone: the place is the folder's own, nothing is looked up in PikPak
+            $r = Invoke-Req (New-Req 'folders.newId' @{ name = 'Docs'; private = $false } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            @($r.data.preview) | Should -Contain "Would give 'Docs' a new ID. Its copy in PikPak stays at its place and takes the new ID at the next sync (a merge: nothing is deleted)."
+            $r = Invoke-Req (New-Req 'folders.newId' @{ name = 'Docs'; private = $false }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            $e = Get-TestPair $s 'Docs'
+            $e.Remote | Should -BeExactly $place
+            [string]$e.Id | Should -Not -Be $id
+            (Test-FolderId ([string]$e.Id)) | Should -BeTrue
+            (Read-FolderMarker -Path $s.Docs).Id | Should -Be ([string]$e.Id)
+            # the saved config is valid and the next resync skips the PikPak ID check once
+            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $s.Path)).Count | Should -Be 0
+            (Get-MirrorState -StateDir $s.StateDir).Pairs['Docs']['AcceptRemoteId'] | Should -BeTrue
         }
         It 'newId for an encrypted folder: the next free name' {
             $s = New-TestSetup -Private
@@ -4078,6 +4126,33 @@ Describe 'Invoke-GuiRequest: using an existing recovery key' {
             @((Get-RawMirrorConfig -Path $script:S.Path).Pairs | Where-Object { $_.Name -eq 'Inner' }).Count | Should -Be 1
         }
 
+        It 'restore of encrypted folders adds a hidden pair whose name is taken under a new name, and reports a same-path one' {
+            $sameId = '33333333-aaaa-4bbb-8ccc-000000000007'
+            $taken = Join-Path $script:Vault 'Taken'
+            $dupPath = Join-Path $script:Vault 'Same'
+            $dupId = Join-Path $script:Vault 'SameId'
+            $raw = Get-RawMirrorConfig -Path $script:S.Path
+            $raw.Pairs = @($raw.Pairs) + @(
+                @{ Name = 'Existing'; Local = $dupPath; Remote = 'T/Existing'; Priority = 3 }
+                @{ Name = 'Known'; Local = (Join-Path $script:S.Root 'Known'); Remote = 'T/Known'; Priority = 3; Id = $sameId })
+            [IO.File]::WriteAllText($script:S.Path, (ConvertTo-MirrorConfigText -Config $raw), (New-Object Text.UTF8Encoding $true))
+            $hidden = @(
+                @{ Name = 'Docs'; Local = $taken; Remote = 'D/Docs/Vault/Taken'; Priority = 2; Id = '33333333-aaaa-4bbb-8ccc-000000000008' }   # name 'Docs' is a pair already
+                @{ Name = 'Fresh'; Local = $dupPath; Remote = 'D/Docs/Vault/Same'; Priority = 2 }                                              # the place of 'Existing'
+                @{ Name = 'Other2'; Local = $dupId; Remote = 'D/Docs/Vault/SameId'; Priority = 2; Id = $sameId })                              # the Id of 'Known'
+            $e = @(@{ Path = $script:Vault; Name = 'Vault'; Id = $script:GidV })
+            $r = Invoke-Req (New-Req 'private.restore' @{ entries = $e; encryptedPairs = $hidden }) $script:S.Path
+            $r.ok | Should -BeTrue
+            (@($r.data.addedPairs) -join ',') | Should -Be 'Docs (2)'
+            (@($r.data.skipped) | Sort-Object) | Should -Be @('Fresh', 'Other2')
+            $pairs = @((Get-RawMirrorConfig -Path $script:S.Path).Pairs)
+            @($pairs | Where-Object { $_.Name -eq 'Docs' }).Count | Should -Be 1
+            @($pairs | Where-Object { $_.Name -eq 'Docs' })[0].Local | Should -Be $script:S.Docs
+            @($pairs | Where-Object { $_.Name -eq 'Docs (2)' })[0].Local | Should -Be $taken
+            @($pairs | Where-Object { $_.Name -eq 'Fresh' }).Count | Should -Be 0
+            @($pairs | Where-Object { $_.Name -eq 'Other2' }).Count | Should -Be 0
+        }
+
         It 'private.restore leaves pairs the owner paused alone' {
             $e = @(@{ Path = $script:Vault; Name = 'Vault'; Id = $script:GidV })
             $r = Invoke-Req (New-Req 'private.restore' @{ entries = $e }) $script:S.Path
@@ -5525,6 +5600,25 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         $e = Get-TestEntry $s 'Docs'
         $e.ContainsKey('Paused') | Should -BeFalse
         $e.Stopped | Should -BeTrue
+    }
+    It 'Repair of a folder nested in one of the same kind resyncs that one' {
+        $s = New-NestedSetup
+        Mock Start-GuiDetached { }
+        # Sub is a pair inside the pair Docs: Docs's region syncs it, so Docs is the one resynced
+        $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Sub'; private = $false }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeTrue
+        Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-Resync Docs$' }
+        $p = @((Invoke-Req (New-Req 'sync.repair' @{ name = 'Sub'; private = $false } -Preview) $s.Path).data.preview)
+        $p[0] | Should -Match "^Would repair 'Sub' \(synced as part of 'Docs'\): conhost\.exe .* -Resync Docs$"
+        # the region root itself, and an encrypted folder inside it (another kind: its own region)
+        $p = @((Invoke-Req (New-Req 'sync.repair' @{ name = 'Docs'; private = $false } -Preview) $s.Path).data.preview)
+        $p[0] | Should -Match "^Would repair 'Docs': conhost\.exe .* -Resync Docs$"
+        $p = @((Invoke-Req (New-Req 'sync.repair' @{ name = 'Lock'; private = $true } -Preview) $s.Path).data.preview)
+        $p[0] | Should -Match "^Would repair 'Lock': conhost\.exe .* -Resync private:Lock$"
+        $r = Invoke-Req (New-Req 'sync.repair' @{ name = 'Lock'; private = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter { $Arguments -match '-Resync private:Lock$' }
     }
     It 'folders.remove, private.remove and private.add are unknown actions now (bad-request)' {
         $s = New-TestSetup -Private
