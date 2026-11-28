@@ -1270,6 +1270,41 @@ Describe 'Reconcile: Invoke-ReconcileMoves moves PikPak folders server-side' {
         $ix['I3'].Path | Should -Be 'Q:\P\ab'
     }
 
+    It 'a normal run logs a dropped or failed move of an encrypted folder by its Id only; plain moves keep their paths' {
+        $script:logged = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+        # Lock and Vault are encrypted (flag 1), Sub is plain inside Vault (flags 011); the first move's source is gone from PikPak,
+        # the second one's moveto fails; Plain1/Plain2 are the same two cases on plain folders.
+        Set-Remote @('pikpak:PC-Mirror/Q/P/enc-Vault/enc-Sub', 'pikpak:PC-Mirror/Q/P/Plain2')
+        $ix = Idx @{ 'I1' = (E 'Q:\P\Lock' '01'); 'I2' = (E 'Q:\P\Vault\Sub' '011'); 'I3' = (E 'Q:\P\Plain1' '00'); 'I4' = (E 'Q:\P\Plain2' '00') }
+        $plan = @{ Moves = @(
+                (M 'I1' 'Q:\P\Lock' '01' 'Q:\P\Moved\Lock' '001'),
+                (M 'I3' 'Q:\P\Plain1' '00' 'Q:\P\Moved\Plain1' '000'),
+                (M 'I2' 'Q:\P\Vault\Sub' '011' 'Q:\P\Moved\Sub' '000'),
+                (M 'I4' 'Q:\P\Plain2' '00' 'Q:\P\Moved\Plain2' '000')); Unknown = @() }
+        $script:FailMove = { param($f, $t) $true }
+        $r = Invoke-ReconcileMoves -Config $script:cfg -Plan $plan -Index $ix -LogFile $script:log
+        @($r.Dropped).Count | Should -Be 2
+        @($r.Failed).Count | Should -Be 1
+        $all = $script:logged -join "`n"
+        $all | Should -Match 'folder Id I1 is no longer on PikPak'
+        $all | Should -Match 'moving folder Id I2 failed \(\w+\)'
+        $encLines = ($script:logged | Where-Object { $_ -notmatch 'Plain' }) -join "`n"
+        $encLines | Should -Match 'I1'
+        $encLines | Should -Not -Match 'Lock|Vault|Sub|Q:\\|PC-Mirror'
+        $all | Should -Match ([regex]::Escape('Q:\P\Plain1 is no longer on PikPak (pikpak:PC-Mirror/Q/P/Plain1)'))
+    }
+
+    It 'a failed plain move still logs its paths and the error text' {
+        $script:logged = New-Object System.Collections.Generic.List[string]
+        Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+        Set-Remote @('pikpak:PC-Mirror/Q/P/Plain2')
+        $ix = Idx @{ 'I4' = (E 'Q:\P\Plain2' '00') }
+        $script:FailMove = { param($f, $t) $true }
+        $null = Invoke-ReconcileMoves -Config $script:cfg -Plan @{ Moves = @((M 'I4' 'Q:\P\Plain2' '00' 'Q:\P\Moved\Plain2' '000')); Unknown = @() } -Index $ix -LogFile $script:log
+        ($script:logged -join "`n") | Should -Match ([regex]::Escape('moving Q:\P\Plain2 to Q:\P\Moved\Plain2 failed: rclone moveto exit code 1'))
+    }
+
     It 'moves encrypted segments by their encrypted names on the plain remote' {
         Set-Remote @('pikpak:PC-Mirror/Q/P/enc-a')
         $ix = Idx @{ 'I1' = (E 'Q:\P\a' '01') }

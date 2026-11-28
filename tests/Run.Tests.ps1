@@ -2653,6 +2653,76 @@ Describe 'Invoke-MirrorRun' {
             (Get-IdIndex -Config $cfg).ContainsKey($subId) | Should -BeTrue
         }
 
+        It 'a waiting move of a folder inside an encrypted folder is logged by its Id, with no name or path' {
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }) -PrivatePaths @()
+            $lock = Join-Path $cfg.Pairs[0].Local 'Lock'
+            $vault = Join-Path $cfg.Pairs[0].Local 'Vault'
+            New-Item -ItemType Directory -Path (Join-Path $lock 'Sub') -Force | Out-Null
+            New-Item -ItemType Directory -Path $vault -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock' }, @{ Path = $vault; Name = 'Vault' })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $subId = Get-DirId (Join-Path $lock 'Sub')
+            # Sub moves from the encrypted folder Lock to the encrypted folder Vault, which is paused: the move waits
+            Move-Item -LiteralPath (Join-Path $lock 'Sub') -Destination (Join-Path $vault 'Sub')
+            $cfg.PrivatePaths[1].Paused = $true
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @($script:logged | Where-Object { $_ -match ('moving folder Id ' + $subId + ' waits: ') }).Count | Should -Be 1
+            ($script:logged -join "`n") | Should -Not -Match 'Lock|Sub'
+            ($script:logged -join "`n") | Should -Not -Match ([regex]::Escape($root))
+        }
+
+        It 'a listing failure of an encrypted folder logs its Id and the error type only; a plain one keeps its path' {
+            $script:lockId = '22222222-2222-4222-8222-222222222222'
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }) -PrivatePaths @()
+            $lock = Join-Path $root 'Lock'
+            New-Item -ItemType Directory -Path $lock -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = $script:lockId })
+            Set-Confirmed $cfg
+            $script:dirResponder = { param($x) if ($x[$x.Count - 1] -eq $script:failDir) { @{ ExitCode = 1; Output = [string[]]@() } } }
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            $script:failDir = $lock
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            @($script:logged | Where-Object { $_ -match '^reconcile: listing encrypted folder \(Id ' + $script:lockId + '\) failed \(\w+\)$' }).Count | Should -Be 1
+            ($script:logged -join "`n") | Should -Not -Match 'Lock'
+            ($script:logged -join "`n") | Should -Not -Match ([regex]::Escape($lock))
+            # a plain region: path and message as before
+            $script:logged.Clear()
+            $script:failDir = $cfg.Pairs[0].Local
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @($script:logged | Where-Object { $_ -like ('reconcile: listing ' + $cfg.Pairs[0].Local + ' failed: *') }).Count | Should -Be 1
+        }
+
+        It 'a "still parked" line for an encrypted parked entry names its Id only' {
+            $script:lockId = '22222222-2222-4222-8222-222222222222'
+            $root = New-TestRoot
+            $cfg = New-TestConfig -Root $root -Pairs @(@{ Name = 'Alpha'; Priority = 1 }) -PrivatePaths @()
+            $lock = Join-Path $root 'Lock'
+            New-Item -ItemType Directory -Path $lock -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = $script:lockId })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $idx = Get-IdIndex -Config $cfg
+            $tmp = Join-Path $lock 'Sub.pikpak-move-1a2b3c4d'
+            $pid1 = New-FolderId
+            $flags = Get-PlaceFlags -Config $cfg -Path $tmp
+            $flags | Should -Match '1'
+            $idx[$pid1] = @{ Path = $tmp; Flags = $flags; Kind = 'pair' }
+            Save-IdIndex -Config $cfg -Index $idx
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            $script:catResponder = { param($x) if ($x[0] -eq 'lsf') { @{ ExitCode = 0; Output = [string[]]@('x') } } }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @($script:logged | Where-Object { $_ -eq ('reconcile: ' + $pid1 + ' is still parked in PikPak; encrypted folder (Id ' + $script:lockId + ') waits until it is moved back') }).Count | Should -Be 1
+            ($script:logged -join "`n") | Should -Not -Match 'Lock|Sub'
+            ($script:logged -join "`n") | Should -Not -Match ([regex]::Escape($root))
+        }
+
         It 'a folder that fails the ID check gets no ID files and no move into it (checked before the reconcile pass)' {
             $id1 = '11111111-1111-4111-8111-111111111111'; $id2 = '22222222-2222-4222-8222-222222222222'
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1; Id = $id1 }, @{ Name = 'Beta'; Priority = 2; Id = $id2 })

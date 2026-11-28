@@ -116,12 +116,17 @@ function New-SyncFolder {
     $f
 }
 
+function Test-FolderLogEncrypted {
+    # True for an encrypted folder or a folder inside one: its name, path and error text stay out of every log.
+    param([Parameter(Mandatory)]$Folder)
+    ([string]$Folder['Kind'] -eq 'private') -or [bool]$Folder['InEncrypted']
+}
+
 function Get-FolderLogName {
     # How a log line names a folder: its Name for a pair; for an encrypted folder (or any folder inside one) only
     # 'encrypted folder (Id <id>)', or 'encrypted folder' when it has no Id: the log never holds its name.
     param([Parameter(Mandatory)]$Folder)
-    $encrypted = ([string]$Folder['Kind'] -eq 'private') -or [bool]$Folder['InEncrypted']
-    if (-not $encrypted) { return [string]$Folder['Name'] }
+    if (-not (Test-FolderLogEncrypted -Folder $Folder)) { return [string]$Folder['Name'] }
     $id = [string]$Folder['Id']
     if ([string]::IsNullOrWhiteSpace($id)) { return 'encrypted folder' }
     'encrypted folder (Id {0})' -f $id

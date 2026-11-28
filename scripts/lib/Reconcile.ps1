@@ -758,6 +758,14 @@ function Move-ReconcileIndexPlaces {
     }
 }
 
+function Test-ReconcileEncryptedMove {
+    # True when a move touches an encrypted folder or anything inside one: a '1' flag (an encrypted segment on the way,
+    # the folder itself included) in either place, or an encrypted-kind entry. Its log lines then name the folder only
+    # by its Id (no PC path, no exception text).
+    param([string]$FromFlags, [string]$ToFlags, [string]$Kind)
+    ($Kind -eq 'private') -or ($FromFlags.IndexOf('1') -ge 0) -or ($ToFlags.IndexOf('1') -ge 0)
+}
+
 function Invoke-ReconcileMoves {
     # Executes a Get-ReconcilePlan's moves on PikPak, strictly in plan order, with server-side `rclone moveto` on the
     # plain remote (encrypted segments are moved by their encrypted names; the crypt remote is never used). Every
@@ -818,6 +826,8 @@ function Invoke-ReconcileMoves {
         $m = $moves[$k]
         $fail = $null
         $park = $null
+        $kind = ''
+        if ($Index.ContainsKey($m.Id)) { $kind = [string]$Index[$m.Id].Kind }
         try {
             $from = ConvertTo-RawPlace -Config $Config -Path $m.FromPath -Flags $m.FromFlags -AsGiven
             $to = ConvertTo-RawPlace -Config $Config -Path $m.ToPath -Flags $m.ToFlags -Entries $Entries
@@ -827,7 +837,7 @@ function Invoke-ReconcileMoves {
                 if ($Index.ContainsKey($m.Id)) { $Index.Remove($m.Id) }
                 $dropped.Add($m)
                 $text = 'reconcile: {0} is no longer on PikPak ({1}); the move to {2} was dropped' -f $m.FromPath, $from, $m.ToPath
-                if ($LogAsId) { $text = 'reconcile: folder Id {0} is no longer on PikPak; its move was dropped' -f $m.Id }
+                if ($LogAsId -or (Test-ReconcileEncryptedMove -FromFlags $m.FromFlags -ToFlags $m.ToFlags -Kind $kind)) { $text = 'reconcile: folder Id {0} is no longer on PikPak; its move was dropped' -f $m.Id }
                 try { Write-MirrorLog -Config $Config -Message $text } catch { }
                 continue
             }
@@ -853,7 +863,7 @@ function Invoke-ReconcileMoves {
                     }
                     if (-not $back) {
                         $text = 'reconcile: {0} stays at {1}' -f $m.FromPath, $tempPath
-                        if ($LogAsId) { $text = 'reconcile: folder Id {0} stays at its temporary place' -f $m.Id }
+                        if ($LogAsId -or (Test-ReconcileEncryptedMove -FromFlags $m.FromFlags -ToFlags $m.ToFlags -Kind $kind)) { $text = 'reconcile: folder Id {0} stays at its temporary place' -f $m.Id }
                         try { Write-MirrorLog -Config $Config -Message $text } catch { }
                         Move-ReconcileIndexPlaces -Index $Index -FromPath $m.FromPath -FromFlags $m.FromFlags -ToPath $tempPath -ToFlags $m.ToFlags
                     }
@@ -915,7 +925,7 @@ function Invoke-ReconcileMoves {
         catch {
             $fail = @{ Kind = 'move-failed'; Message = ($moveFail -f $m.FromPath, $m.ToPath, $LogFile) }
             $text = 'reconcile: moving {0} to {1} failed: {2}' -f $m.FromPath, $m.ToPath, $_.Exception.Message
-            if ($LogAsId) { $text = 'reconcile: moving folder Id {0} failed ({1})' -f $m.Id, $_.Exception.GetType().Name }
+            if ($LogAsId -or (Test-ReconcileEncryptedMove -FromFlags $m.FromFlags -ToFlags $m.ToFlags -Kind $kind)) { $text = 'reconcile: moving folder Id {0} failed ({1})' -f $m.Id, $_.Exception.GetType().Name }
             try { Write-MirrorLog -Config $Config -Message $text } catch { }
         }
 
@@ -936,7 +946,7 @@ function Invoke-ReconcileMoves {
             }
             else {
                 $text = 'reconcile: {0} stays parked at {1}' -f $park.Path, $park.TempPath
-                if ($LogAsId) { $text = 'reconcile: folder Id {0} stays parked at a temporary place' -f $park.Id }
+                if ($LogAsId -or (Test-ReconcileEncryptedMove -FromFlags ([string]$park.Flags + [string]$m.FromFlags) -ToFlags $m.ToFlags -Kind $kind)) { $text = 'reconcile: folder Id {0} stays parked at a temporary place' -f $park.Id }
                 try { Write-MirrorLog -Config $Config -Message $text } catch { }
             }
         }
@@ -1065,7 +1075,8 @@ function Invoke-RunReconcile {
         catch {
             $msg = [string]$_.Exception.Message
             if ($msg.StartsWith('crypt-names-failed')) { & $skip $key 'crypt-names-failed' $msg $null; continue }
-            & $log ('listing {0} failed: {1}' -f $r.Local, $msg)
+            if (Test-FolderLogEncrypted -Folder $r) { & $log ('listing {0} failed ({1})' -f (Get-FolderLogName -Folder $r), $_.Exception.GetType().Name) }
+            else { & $log ('listing {0} failed: {1}' -f $r.Local, $msg) }
             if ($msg.StartsWith('dir-list-failed')) {
                 & $skip $key 'dir-list-failed' ('{0}: its folders could not be listed, so nothing was synced. It is tried again at the next sync. ({1})' -f $r.Name, $msg) $null
             }
@@ -1164,7 +1175,12 @@ function Invoke-RunReconcile {
                     if ($null -eq $why) { continue }
                     $held[$i] = $true
                     $again = $true
-                    & $log ('moving {0} to {1} waits: {2}' -f $m.FromPath, $m.ToPath, $why)
+                    $mKind = ''
+                    if ($Index.ContainsKey([string]$m.Id)) { $mKind = [string]$Index[[string]$m.Id].Kind }
+                    if (Test-ReconcileEncryptedMove -FromFlags ([string]$m.FromFlags) -ToFlags ([string]$m.ToFlags) -Kind $mKind) {
+                        & $log ('moving folder Id {0} waits: {1}' -f $m.Id, $why)
+                    }
+                    else { & $log ('moving {0} to {1} waits: {2}' -f $m.FromPath, $m.ToPath, $why) }
                     foreach ($o in @($fromO, $toO)) {
                         if (& $isSyncing $o) { & $skip ([string]$o.StateKey) 'move-deferred' ($deferredMsg -f $o.Name) $null }
                     }
