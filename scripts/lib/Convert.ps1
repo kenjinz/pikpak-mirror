@@ -882,7 +882,7 @@ function Invoke-MirrorFolderConversion {
         $copyText = "The old copy {0} was not deleted because {1} couldn't be written ({2}); fix that file, then delete the old copy in PikPak yourself." -f $place, $markerProblem.File, $markerProblem.Type
     }
     elseif ($deleted) { $copyText = "The old copy {0} was deleted after the new copy was checked; it is in PikPak's trash." -f $place }
-    elseif ($gone) { $copyText = "The old copy {0} was not deleted: a check refused it or it was gone already. Check it in PikPak and delete it yourself if you don't need it." -f $place }
+    elseif ($gone) { $copyText = 'The old copy {0} was not deleted (a safety check refused it, or it is gone already). See RECOVERY.md, "An old copy was not deleted", before you delete anything.' -f $place }
     elseif ($pending) { $copyText = 'The old copy {0} is deleted once the new copy is complete and checked; the upload continues at the next syncs.' -f $place }
     elseif ($DeleteOldCopy -and -not $cleaned) { $copyText = 'The old copy {0} was not deleted because the old sync state could not be cleared; delete it in PikPak yourself.' -f $place }
     else { $copyText = 'The old copy is still {0}.' -f $place }

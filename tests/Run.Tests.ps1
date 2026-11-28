@@ -2312,6 +2312,37 @@ Describe 'Invoke-MirrorRun' {
             @($script:logged | Where-Object { $_ -ceq 'Notify: Alpha: move-failed' }).Count | Should -Be 1
         }
 
+        It 'I3: a duplicate ID where one folder is inside an encrypted folder leaves no Lock or path in the log; the toast still names both' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            $a = $cfg.Pairs[0].Local
+            $lock = Join-Path (Split-Path $a -Parent) 'Lock'
+            New-Item -ItemType Directory -Path (Join-Path $a 'X'), $lock -Force | Out-Null
+            $cfg.PrivatePaths = @(@{ Path = $lock; Name = 'Lock'; Id = (New-FolderId) })
+            Set-Confirmed $cfg
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            # Alpha\X renamed to Alpha\Z, and its ID file copied into a new Lock\Y: two holders, the index at a third path
+            Rename-Item -LiteralPath (Join-Path $a 'X') -NewName 'Z'
+            New-Item -ItemType Directory -Path (Join-Path $lock 'Y') -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $a 'Z\.pikpak-id') -Destination (Join-Path $lock 'Y\.pikpak-id') -Force
+            $script:shown = New-Object System.Collections.Generic.List[string]
+            $script:logged = New-Object System.Collections.Generic.List[string]
+            Mock Send-MirrorToast -MockWith {
+                param([string]$Title, [string]$Message, $Config, [string]$LogMessage)
+                $script:shown.Add($Message)
+                $t = $Message; if (-not [string]::IsNullOrEmpty($LogMessage)) { $t = $LogMessage }
+                $script:logged.Add('Notify: ' + $t)
+            }
+            Mock Write-MirrorLog { $script:logged.Add([string]$Message) }
+            $null = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1)
+            @(Get-Issue $cfg 'Alpha')[0].Kind | Should -Be 'folder-duplicate-id'
+            @($script:shown | Where-Object { $_ -like 'Two folders carry the same ID:*' -and $_ -match 'Lock' }).Count | Should -BeGreaterThan 0
+            @($script:logged | Where-Object { $_ -ceq 'Notify: Alpha: folder-duplicate-id' }).Count | Should -Be 1
+            foreach ($l in $script:logged) {
+                $l | Should -Not -Match 'Lock'
+                $l | Should -Not -Match ([regex]::Escape($lock))
+            }
+        }
+
         It 'moves after a failed one are deferred: the regions they touch are skipped with move-deferred' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 1 },
                 @{ Name = 'Delta'; Priority = 1 }, @{ Name = 'Gamma'; Priority = 1 }, @{ Name = 'Omega'; Priority = 1 })

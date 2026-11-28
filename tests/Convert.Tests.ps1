@@ -1490,7 +1490,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r.OldCopyDeleted | Should -BeFalse
         $r.OldCopyPending | Should -BeFalse
         $r.Message | Should -Not -Match 'was deleted'
-        $r.Message | Should -Match ([regex]::Escape(('The old copy {0}{1} was not deleted: a check refused it or it was gone already. Check it in PikPak and delete it yourself if you don''t need it.' -f $place, (Get-PlainPlace -Path $script:docs))))
+        $r.Message | Should -Match ([regex]::Escape(('The old copy {0}{1} was not deleted (a safety check refused it, or it is gone already). See RECOVERY.md, "An old copy was not deleted", before you delete anything.' -f $place, (Get-PlainPlace -Path $script:docs))))
+        $r.Message | Should -Not -Match 'delete it yourself'
         # the record gone but no result from the run (it threw after step 5b): no deletion claimed either
         $script:root = New-TestRoot; $script:docs = Join-Path $script:root 'watch\Docs'
         $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
@@ -1503,6 +1504,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.OldCopyDeleted | Should -BeFalse
         $r.Message | Should -Not -Match 'was deleted'
+        $r.Message | Should -Match ([regex]::Escape('before you delete anything.'))
+        $r.Message | Should -Not -Match 'delete it yourself'
     }
 
     It 'I2: encrypting a subfolder of a synced folder records the new excludes in its region state (no "delete any plain copy" toast next run)' {

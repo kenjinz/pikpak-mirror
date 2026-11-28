@@ -148,6 +148,11 @@ Accepted, with the reason:
 - `state.json` keeps a pending record's Name (an encrypted folder's decrypted name) for the toast; `Pairs` keys already hold
   `private:<Name>`; the file is not a log.
 - The job's rclone log files name places (the purge log, the move log); they are rclone's own logs, not the app's log.
+- I2: an encrypted folder added by hand in the same plain folder before the change's first sync completes gets no
+  "delete any plain copy" toast (the job records that folder's full new exclude list) — cost: its plain copy stays in
+  PikPak until the owner deletes it; privacy only, nothing is lost.
+- M4: "Use this folder anyway" on a folder nested in one of the same kind sets the flag on the region root, so that
+  repair skips the root's PikPak ID check once; the repair is a merge and deletes nothing.
 
 ## Open owner decision
 
@@ -204,6 +209,10 @@ green.
   `Clear-GuiAcceptRemoteId` clears that key too.
 - M5 (the job claimed "deleted" for a record a guard dropped): fixed. `Invoke-MirrorRun` returns `OldCopies` (the
   `Invoke-PendingOldCopyDeletes` result); the job claims a deletion only for its Id in `Deleted`, otherwise says the
-  old copy was not deleted and should be checked in PikPak.
+  old copy was not deleted and points to RECOVERY.md before anything is deleted (re-review fix: no "delete it
+  yourself").
+- Re-review: the duplicate-ID and identity-mismatch texts of the reconcile pass (they name PC paths) are marked
+  `Encrypted` when a folder they name is (inside) an encrypted folder, so their log copy is Id and kind only; RECOVERY.md
+  says "move that folder's copy out of it, or remove that folder from the app" (stopping is not enough).
 
 Part 4 is complete: nothing is carried further.

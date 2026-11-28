@@ -262,6 +262,8 @@ function Update-DirectoryIds {
         $rkind = [string]$region.Kind
         $rid = [string]$region.Id
         if (Test-FolderId $rid) { $rid = $rid.ToLowerInvariant() } else { $rid = $null }
+        # an encrypted region or one inside an encrypted folder: a Problem naming its paths is marked Encrypted
+        $renc = ($rkind -eq 'private') -or [bool]$region.InEncrypted
         foreach ($rel in @($l.Directories)) {
             $rel = [string]$rel
             $path = $local
@@ -289,12 +291,13 @@ function Update-DirectoryIds {
                     if ([string]::IsNullOrEmpty($w)) { $w = [string]$file.Kind }
                     $problems.Add(@{
                             StateKey = [string]$region.StateKey; Path = $path; Id = $pre; Kind = 'folder-identity-mismatch'
+                            Encrypted = ($renc -or [string]$file.Kind -eq 'private')
                             Message = ('The folder {0} was set up as {1} elsewhere; it was not changed. Open PikPak Sync to sort it out.' -f $path, $w)
                         })
                 }
             }
             $all.Add(@{
-                    StateKey = [string]$region.StateKey; Rel = $rel; Path = $path; Key = $key; Kind = $rkind
+                    StateKey = [string]$region.StateKey; Rel = $rel; Path = $path; Key = $key; Kind = $rkind; Encrypted = $renc
                     IsRoot = $isRoot; SetUp = $setUp; Pre = $pre; Id = $id; Existed = ($null -ne $file)
                     Carried = ($null -ne $pre -and $pre -ceq $id); Renew = $false; Alias = $null; Minted = $false
                 })
@@ -375,6 +378,7 @@ function Update-DirectoryIds {
         }
         $problems.Add(@{
                 StateKey = $sorted[0].StateKey; Path = $sorted[0].Path; Id = $id; Kind = 'folder-duplicate-id'
+                Encrypted = ([bool]$sorted[0].Encrypted -or [bool]$sorted[1].Encrypted)
                 Message = ('Two folders carry the same ID: {0} and {1}. Open PikPak Sync to choose.' -f $sorted[0].Path, $sorted[1].Path)
             })
     }
@@ -441,7 +445,7 @@ function Update-DirectoryIds {
         if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true; $it.Minted = $true }
         try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.SetUp | Out-Null }
         catch {
-            $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Kind = 'folder-duplicate-id'; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
+            $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Kind = 'folder-duplicate-id'; Encrypted = [bool]$it.Encrypted; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
             continue
         }
         $it.Final = $id
@@ -1091,18 +1095,20 @@ function Invoke-RunReconcile {
         # 2. IDs.
         $ud = Update-DirectoryIds -Config $Config -Listings $listings.ToArray() -Index $Index -Entries $treeEntries
         $dupMsg = $null
+        $dupEnc = $false
         foreach ($p in @($ud.Problems)) {
             $kind = [string]$p.Kind
             if ([string]::IsNullOrEmpty($kind)) { $kind = 'folder-duplicate-id' }
-            if ($null -eq $dupMsg -and $kind -eq 'folder-duplicate-id' -and ([string]$p.Message).StartsWith('Two folders')) { $dupMsg = [string]$p.Message }
-            & $skip ([string]$p.StateKey) $kind ([string]$p.Message) $null
+            if ($null -eq $dupMsg -and $kind -eq 'folder-duplicate-id' -and ([string]$p.Message).StartsWith('Two folders')) { $dupMsg = [string]$p.Message; $dupEnc = [bool]$p.Encrypted }
+            # Encrypted: its text names a folder that is (inside) an encrypted one; the run logs it by kind only
+            & $skip ([string]$p.StateKey) $kind ([string]$p.Message) $null ([bool]$p.Encrypted)
         }
         if ($null -eq $dupMsg) { $dupMsg = 'Two folders carry the same ID. Open PikPak Sync to choose.' }
         foreach ($bp in @($ud.BlockedPaths)) {
             if ([string]::IsNullOrEmpty([string]$bp)) { continue }
             $o = $null
             try { $o = & $ownerOf ([string]$bp) } catch { $o = $null }
-            if ($null -ne $o) { & $skip ([string]$o.StateKey) 'folder-duplicate-id' $dupMsg $null }
+            if ($null -ne $o) { & $skip ([string]$o.StateKey) 'folder-duplicate-id' $dupMsg $null $dupEnc }
         }
         $dirs = @($ud.Dirs)
         foreach ($d in $dirs) {

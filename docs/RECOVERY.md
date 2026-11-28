@@ -286,9 +286,14 @@ same place with a scrambled name. What to do depends on why it was not deleted.
 folder's ID file*. The app found, inside the old copy or at its place, the PikPak copy of a folder you still have set up
 (a stopped folder counts too), or the ID file at the top of the old copy belongs to another folder. Deleting it by hand
 would delete that folder's copy as well. Do not delete it: first check in PikPak which folder you sync is inside it, and
-move or stop that folder. Stopping alone keeps that folder's copy where it is, so delete the old copy only once nothing
-you have set up (stopped folders included) is inside it or uses its place; when the ID file at its top is another
-folder's, leave it alone. The app does not try this old copy again.
+move that folder's copy out of it, or remove that folder from the app. Stopping that folder is not enough: its copy stays
+inside. Delete the old copy only once nothing you have set up (stopped folders included) is inside it or uses its place;
+when the ID file at its top is another folder's, leave it alone. The app does not try this old copy again.
+
+The change's own notification can also end with *was not deleted (a safety check refused it, or it is gone already)*:
+the first sync after the change dropped the old copy without deleting it. Either a safety check refused it (then the
+notification above, *a folder you sync is inside it...*, came with it: follow that paragraph) or the old copy was no
+longer in PikPak (nothing to do). Look in PikPak before you delete anything.
 
 **Nothing to do yet** when there was no notification about the old copy: the new copy is not finished (a big folder
 uploads over several days within the daily limit, and a stopped or paused folder keeps both copies until it syncs
