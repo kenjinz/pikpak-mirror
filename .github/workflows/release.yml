@@ -52,6 +52,8 @@ jobs:
       # dev-mode window that looks for a dev server.
       - name: Build the app
         working-directory: gui/src-tauri
+        env:
+          PIKPAK_BUILD_CHANNEL: release
         run: cargo tauri build --no-bundle
 
       - name: Name the file and write its SHA-256

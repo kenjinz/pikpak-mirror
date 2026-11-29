@@ -16,7 +16,7 @@ use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 pub struct AppState {
     pub repo_root: Option<PathBuf>,
     pub preview_setup: bool,
-    /// "PikPak Sync", or "PikPak Sync (dev · <folder>)" when the scripts are not the app's own engine.
+    /// Display name including the development suffix for local builds.
     pub app_name: String,
 }
 
@@ -71,13 +71,15 @@ fn window_state_flags() -> StateFlags {
 fn main() {
     let preview_setup = has_flag("--preview-setup");
     let start_minimized = has_flag("--minimized");
-    // PIKPAK_BACKUP_REPO, then the folders above the exe (a dev build), then the engine the exe carries.
+    // PIKPAK_BACKUP_REPO, then the folders above the exe, then the engine the exe carries.
     let repo_root = bridge::resolve_repo_root().or_else(engine::embedded_root);
     if repo_root.is_none() {
         bridge::log("start-up: no repo folder with scripts\\Invoke-GuiAction.ps1 was found and the built-in scripts could not be unpacked");
     }
-    // Scripts from the repo or a worktree (not the app's own engine): a dev build, named as such.
-    let dev = engine::dev_label(repo_root.as_deref(), engine::engine_root().as_deref());
+    let dev = engine::build_label(
+        env!("PIKPAK_BUILD_CHANNEL"),
+        option_env!("PIKPAK_BUILD_BRANCH"),
+    );
     let app_name = engine::app_name(dev.as_deref());
 
     tauri::Builder::default()

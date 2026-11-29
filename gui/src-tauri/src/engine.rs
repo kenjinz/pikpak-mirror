@@ -209,28 +209,18 @@ pub fn embedded_root_in(root: &Path, bundle: &Bundle, log: &dyn Fn(&str)) -> Opt
 /// The app's name as shown in the window title, tray and app bar.
 pub const APP_NAME: &str = "PikPak Sync";
 
-fn same_folder(a: &Path, b: &Path) -> bool {
-    let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
-    key(a) == key(b)
-}
-
-/// `Some(folder name)` when the app runs scripts from somewhere other than its own engine folder
-/// (`engine`): a dev build started from the repo or a worktree. `None` for the app's own engine.
-pub fn dev_label(repo_root: Option<&Path>, engine: Option<&Path>) -> Option<String> {
-    let root = repo_root?;
-    if engine.is_some_and(|e| same_folder(root, e)) {
+/// The branch label for a development build, with `dev` as the fallback.
+pub fn build_label(channel: &str, branch: Option<&str>) -> Option<String> {
+    if channel == "release" {
         return None;
     }
-    let name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
-    Some(name)
+    Some(branch.filter(|name| !name.is_empty()).unwrap_or("dev").to_owned())
 }
 
-/// "PikPak Sync", or "PikPak Sync (dev · <folder>)" for a dev build.
+/// The release name or the name with a development suffix.
 pub fn app_name(dev_label: Option<&str>) -> String {
     match dev_label {
+        Some("dev") => format!("{APP_NAME} (dev)"),
         Some(label) => format!("{APP_NAME} (dev \u{b7} {label})"),
         None => APP_NAME.to_string(),
     }
@@ -491,29 +481,28 @@ mod tests {
     }
 
     #[test]
-    fn dev_label_is_none_for_the_apps_own_engine() {
-        let engine = PathBuf::from(r"C:\Users\u\AppData\Local\PikPakSync");
-        assert_eq!(dev_label(Some(&engine), Some(&engine)), None);
-        // Different spelling of the same folder (case, trailing backslash, slashes).
-        let spelled = PathBuf::from(r"c:/users/U/AppData/Local/pikpaksync\");
-        assert_eq!(dev_label(Some(&spelled), Some(&engine)), None);
-        assert_eq!(dev_label(None, Some(&engine)), None, "no scripts at all is not a dev build");
+    fn release_build_has_no_label() {
+        assert_eq!(build_label("release", Some("main")), None);
+        assert_eq!(build_label("release", None), None);
     }
 
     #[test]
-    fn dev_label_names_the_repo_or_worktree_folder() {
-        let engine = PathBuf::from(r"C:\Users\u\AppData\Local\PikPakSync");
-        let repo = PathBuf::from(r"G:\pikpak-mirror");
-        let worktree = PathBuf::from(r"G:\pikpak-mirror\.worktrees\my-feature");
-        assert_eq!(dev_label(Some(&repo), Some(&engine)).as_deref(), Some("pikpak-mirror"));
-        assert_eq!(dev_label(Some(&worktree), Some(&engine)).as_deref(), Some("my-feature"));
-        assert_eq!(dev_label(Some(&repo), None).as_deref(), Some("pikpak-mirror"), "no LOCALAPPDATA");
+    fn local_build_label_uses_the_branch() {
+        assert_eq!(build_label("", Some("feature-x")).as_deref(), Some("feature-x"));
+        assert_eq!(build_label("", Some("main")).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn local_build_without_a_branch_uses_dev() {
+        assert_eq!(build_label("", None).as_deref(), Some("dev"));
+        assert_eq!(build_label("", Some("")).as_deref(), Some("dev"));
     }
 
     #[test]
     fn app_name_marks_a_dev_build() {
         assert_eq!(app_name(None), "PikPak Sync");
-        assert_eq!(app_name(Some("my-feature")), "PikPak Sync (dev \u{b7} my-feature)");
+        assert_eq!(app_name(Some("main")), "PikPak Sync (dev \u{b7} main)");
+        assert_eq!(app_name(Some("dev")), "PikPak Sync (dev)");
     }
 
     #[test]

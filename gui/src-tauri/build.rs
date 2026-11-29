@@ -6,9 +6,45 @@
 //! (FNV-1a 64 of every path and content, in sorted path order, as 16 hex digits).
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, fs};
 
 const CONFIG_FILES: [&str; 2] = ["config/mirror.config.sample.psd1", "config/filters.txt"];
+
+fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git").current_dir(repo).args(args).output().ok()?;
+    output.status.success().then_some(())?;
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    Some(stdout.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn watch_git_path(repo: &Path, name: &str) {
+    if let Some(path) = git(repo, &["rev-parse", "--git-path", name]) {
+        let path = repo.join(path);
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+fn emit_build_identity(repo: &Path) {
+    println!("cargo:rerun-if-env-changed=PIKPAK_BUILD_CHANNEL");
+    let channel = env::var("PIKPAK_BUILD_CHANNEL").unwrap_or_default();
+    println!("cargo:rustc-env=PIKPAK_BUILD_CHANNEL={channel}");
+    if channel == "release" {
+        return;
+    }
+
+    // Resolve HEAD through Git so a linked worktree watches its own HEAD file.
+    watch_git_path(repo, "HEAD");
+    let head_ref = git(repo, &["symbolic-ref", "--quiet", "HEAD"]);
+    let branch = head_ref.as_deref().and_then(|head| head.strip_prefix("refs/heads/"));
+    if let Some(name) = branch {
+        watch_git_path(repo, &format!("refs/heads/{name}"));
+        watch_git_path(repo, "packed-refs");
+    }
+    println!("cargo:rustc-env=PIKPAK_BUILD_BRANCH={}", branch.unwrap_or_default());
+}
 
 fn collect_scripts(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
@@ -38,6 +74,7 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // gui/src-tauri -> gui -> repo root
     let repo = manifest.parent().and_then(Path::parent).expect("repo root above gui/src-tauri");
+    emit_build_identity(repo);
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_scripts(&repo.join("scripts"), "scripts", &mut files);
