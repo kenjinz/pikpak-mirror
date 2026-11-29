@@ -5,7 +5,7 @@
 
 import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPreviewAll } from './bridge.js';
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
-import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, giveNewId, chooseSameId } from './folders.js';
+import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, chooseSameId } from './folders.js';
 import {
   normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
   newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
@@ -15,7 +15,7 @@ import { startPendingRun, resolvePendingRun } from './run-status.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
-import { pikpakTip, copyPikpakName } from './pikpak-name.js';
+import { pikpakTip } from './pikpak-name.js';
 import { settingsScreen, wireSettings, settingsTrayChanged } from './settings.js';
 
 // ===== confirm box ==================================================================================
@@ -26,7 +26,7 @@ let confirmResolve = null;
  * Shows the in-page box. choices: [{key, text, danger?, disabled?}]; the last one is the primary button.
  * Resolves the chosen key, or '' when the box was cancelled (Cancel, Escape, another box replacing it).
  */
-function openBox({ title, body = [], cancel = 'Cancel', choices }) {
+function openBox({ title, body = [], cancel = 'Cancel', choices, bindOk }) {
   const dlg = $('#confirmBox');
   if (confirmResolve) { confirmResolve(''); confirmResolve = null; }
   $('#confirmTitle').textContent = title;
@@ -44,6 +44,7 @@ function openBox({ title, body = [], cancel = 'Cancel', choices }) {
   okBtn.dataset.key = last.key;
   okBtn.disabled = !!last.disabled;
   okBtn.classList.toggle('danger', !!last.danger);
+  if (bindOk) bindOk(text => { okBtn.textContent = text; });
   $('#confirmCancel').textContent = cancel;
   dlg.returnValue = '';
   return new Promise(resolve => {
@@ -55,8 +56,8 @@ function openBox({ title, body = [], cancel = 'Cancel', choices }) {
 }
 
 /** In-page confirm. body: array of nodes. Resolves true only when the OK button was pressed. */
-function confirmBox({ title, body = [], ok = 'OK', cancel = 'Cancel', danger = false }) {
-  return openBox({ title, body, cancel, choices: [{ key: 'ok', text: ok, danger }] }).then(k => k === 'ok');
+function confirmBox({ title, body = [], ok = 'OK', cancel = 'Cancel', danger = false, bindOk }) {
+  return openBox({ title, body, cancel, choices: [{ key: 'ok', text: ok, danger }], bindOk }).then(k => k === 'ok');
 }
 
 /** A box with more than one way forward (choices as in openBox). Resolves the chosen key, or null on cancel. */
@@ -626,7 +627,6 @@ function openFolderMenu(row, button, f) {
     }
     if (f.TopLevel) items.push(['Remove from list', () => forgetFolder(f), null, running]);
   } else {
-    if (f.Private) items.push(['Copy PikPak folder name', () => copyPikpakFolder(f)]);
     if (canRepair(f)) items.push(['Repair', () => repairFolder(f), null, running]);
     // A paused folder can't be changed (the change syncs it one last time first): Resume it first.
     if (!f.Paused) {
@@ -634,7 +634,6 @@ function openFolderMenu(row, button, f) {
         ? ['Remove encryption', () => changeKind(f.Local, 'plain'), null, running]
         : ['Make encrypted', () => changeKind(f.Local, 'encrypted'), null, running]);
     }
-    items.push(['Give a new ID', () => giveNewId(f), null, running]);
     items.push(f.Paused
       ? ['Resume', () => pauseFolder(f, false), null, running]
       : ['Pause syncing', () => pauseFolder(f, true), null, running]);
@@ -672,16 +671,6 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenus(); });
 
-/** Copies the encrypted folder's scrambled name in PikPak, to find it on the PikPak website. */
-async function copyPikpakFolder(f) {
-  try {
-    const text = await copyPikpakName(f.Name);
-    say('foldersMsg', 'Copied ' + text + '. That is ' + f.Name + ' on the PikPak website.', 'done');
-  } catch (e) {
-    say('foldersMsg', 'The PikPak name of ' + f.Name + " couldn't be worked out or copied. Try again.", 'problem');
-  }
-}
-
 async function openFolder(path) {
   try {
     await openPath(path);
@@ -708,6 +697,20 @@ async function addEncrypted(btn) {
   } finally {
     btn.disabled = false;
   }
+}
+
+async function chooseFolderSync(btn) {
+  if (home.configBusy) return;
+  const choice = await chooseBox({
+    title: 'Add folder',
+    body: [
+      h('p', {}, h('b', { text: 'Standard sync' }), h('br'), 'Files upload as they are and can be opened in the PikPak app.'),
+      h('p', {}, h('b', { text: 'Encrypted sync' }), h('br'), 'Files are encrypted on this PC before upload. You can also choose a folder inside a synced folder.')
+    ],
+    choices: [{ key: 'encrypted', text: 'Encrypted sync' }, { key: 'standard', text: 'Standard sync' }]
+  });
+  if (choice === 'standard') await addFolder();
+  if (choice === 'encrypted') await addEncrypted(btn);
 }
 
 /**
@@ -1184,8 +1187,7 @@ function wire() {
   wireSetup();
   wireRestore();
   wireSettings();
-  $('#addFolder').addEventListener('click', () => addFolder());
-  $('#addEncrypted').addEventListener('click', ev => addEncrypted(ev.currentTarget));
+  $('#addFolder').addEventListener('click', ev => chooseFolderSync(ev.currentTarget));
   $('#openPikpak').addEventListener('click', ev => openPikpak(ev.currentTarget));
   $('#restoreSearch').addEventListener('input', renderRestore);
   // The tray's Sync now / Pause run outside the page: look at the status again afterwards.

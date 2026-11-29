@@ -7,7 +7,8 @@ function Get-MirrorStatus {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)]$State,
-        [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][datetime]$Now,
+        [switch]$SkipPrivateConfirmation
     )
 
     $usedGB = [double]0
@@ -54,6 +55,10 @@ function Get-MirrorStatus {
         }
     })
 
+    $privateConfirmed = $null
+    if (-not $SkipPrivateConfirmation) {
+        $privateConfirmed = ($State.PrivateConfirmedHash -eq (Get-PrivatePathsHash -Config $Config))
+    }
     [pscustomobject]@{
         LastSuccess      = $State.LastSuccess
         Month            = $State.Month
@@ -61,7 +66,7 @@ function Get-MirrorStatus {
         BudgetGB         = $Config['MonthlyBudgetGB']
         DayUsedGB        = $dayUsedGB
         DayBudgetGB      = (Get-DailyBudgetGB -Config $Config)
-        PrivateConfirmed = ($State.PrivateConfirmedHash -eq (Get-PrivatePathsHash -Config $Config))
+        PrivateConfirmed = $privateConfirmed
         # The config is still on the older flat PikPak layout: nothing syncs until the migration has been done.
         LayoutMigrationNeeded = ([string]$Config['Layout'] -cne 'tree')
         Pairs            = $rows

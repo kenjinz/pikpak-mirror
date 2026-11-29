@@ -140,26 +140,61 @@ export function pauseFolder(f, pause) {
 /** The rows under folder f (their paths lie inside f's). */
 const rowsUnder = f => hooks.rows().filter(x => x !== f && normPath(x.Local).startsWith(normPath(f.Local) + '\\'));
 
-/** Stop sync: a box first; nothing is deleted and Start sync undoes it. */
+/** Stop sync and optionally delete the PikPak copy. */
 export function stopFolder(f) {
   return locked(async () => {
     say(MSG, '');
     const n = rowsUnder(f).filter(x => !x.Stopped).length;
     const body = [
-      p('Nothing is deleted: the folder stays on this PC, and its copy stays in PikPak.'),
+      p('Your files on this PC will stay in place.'),
       p('New and changed files in it are no longer synced. It stays on Home, marked Stopped, so you can start it again.')
     ];
     if (n > 0) body.push(p('The ' + n + (n === 1 ? ' set-up folder inside it stops too.' : ' set-up folders inside it stop too.')));
-    const ok = await hooks.confirmBox({ title: 'Stop syncing ' + f.Name + '?', body, ok: 'Stop sync', danger: true });
+    const del = h('input', { type: 'checkbox' });
+    const hint = p('This deletes the PikPak copy of the folder and the copies of any folders inside it.');
+    hint.hidden = true;
+    body.push(h('label', { class: 'check' }, del, h('span', { text: 'Also delete this folder from PikPak' })), hint);
+    const ok = await hooks.confirmBox({
+      title: 'Stop syncing ' + f.Name + '?', body, ok: 'Stop sync', danger: true,
+      bindOk: setText => del.addEventListener('change', () => {
+        hint.hidden = !del.checked;
+        setText(del.checked ? 'Stop sync and delete from PikPak' : 'Stop sync');
+      })
+    });
     if (!ok) return;
     say(MSG, 'Stopping ' + f.Name + ELLIPSIS, 'busy');
+    const args = { name: f.Name, private: !!f.Private };
+    let r;
     try {
-      const r = await callFull('folders.stop', { name: f.Name, private: !!f.Private });
-      doneWithWarning(r, f.Name + ' is stopped. Nothing was deleted.');
-      await hooks.refresh();
+      r = await callFull('folders.stop', del.checked ? { ...args, deleteRemote: true } : args);
     } catch (e) {
       say(MSG, messageOf(e, "That folder couldn't be stopped. Try again."), 'problem');
+      return;
     }
+    await hooks.refresh();
+    const remote = r.data?.remote;
+    if (remote?.error) {
+      const failed = `${f.Name} is stopped. ${remote.error}`;
+      say(MSG, [failed, r.warning].filter(Boolean).join(' '), 'problem');
+      const retry = await hooks.chooseBox({
+        title: 'PikPak copy could not be deleted', body: [p(failed), p('Your files on this PC are still in place.')],
+        choices: [{ key: 'retry', text: 'Retry deleting from PikPak', danger: true }], cancel: 'Close'
+      });
+      if (retry !== 'retry') return;
+      say(MSG, 'Deleting the PikPak copy' + ELLIPSIS, 'busy');
+      try {
+        r.data.remote = await call('folders.deleteRemote', args);
+      } catch (e) {
+        const reason = messageOf(e, 'The PikPak copy could not be deleted.');
+        say(MSG, [`${f.Name} is stopped. ${reason}`, r.warning].filter(Boolean).join(' '), 'problem');
+        return;
+      }
+    }
+    const outcome = r.data?.remote;
+    let done = f.Name + ' is stopped. Nothing was deleted.';
+    if (outcome?.deleted) done = f.Name + ' is stopped and its PikPak copy was deleted. Your files on this PC are unchanged.';
+    if (outcome?.alreadyGone) done = f.Name + ' is stopped. Its PikPak copy was already gone. Your files on this PC are unchanged.';
+    doneWithWarning(r, done);
   });
 }
 
@@ -464,7 +499,7 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
           let why = messageOf(e2, 'it could not be added.');
           if (!/[.!?]$/.test(why)) why += '.';
           say(MSG, "'" + a.name + "' now uses " + b.path + ' and keeps its place in PikPak. ' + a.path
-            + " was not added, so it isn't synced: " + why + ' You can add it again with Add a folder.', 'problem');
+            + " was not added, so it isn't synced: " + why + ' You can add it again with Add folder.', 'problem');
         }
       }
     }

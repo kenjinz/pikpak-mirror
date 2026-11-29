@@ -97,6 +97,7 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         "migration.run" => Duration::from_secs(60 * 60),
         "private.remoteList"
         | "private.deleteRemote"
+        | "folders.deleteRemote"
         | "private.download"
         | "private.reconnect"
         | "folders.locate"
@@ -106,6 +107,7 @@ pub fn action_timeout(action: &str, args: &Value) -> Duration {
         | "setup.usekey"
         | "private.usekey"
         | "migration.preview" => Duration::from_secs(300),
+        "folders.stop" if args["deleteRemote"].as_bool() == Some(true) => Duration::from_secs(300),
         // One level of a synced folder from the PC listing (the listing itself gives up after 10 s).
         "folders.tree" => Duration::from_secs(45),
         "folders.size" => {
@@ -137,6 +139,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "folders.pause"
             | "folders.resume"
             | "folders.stop"
+            | "folders.deleteRemote"
             | "folders.stopInside"
             | "folders.start"
             | "folders.forget"
@@ -510,6 +513,7 @@ mod tests {
             "folders.pause",
             "folders.resume",
             "folders.stop",
+            "folders.deleteRemote",
             "folders.stopInside",
             "folders.start",
             "folders.forget",

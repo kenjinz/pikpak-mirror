@@ -1,13 +1,13 @@
 // The scrambled folder an encrypted folder has in PikPak (PC-Mirror/<its place in the tree>/<scrambled>, the
-// folders above it plain unless they are encrypted too): a hover tooltip on Home and Settings, and "Copy PikPak
-// folder name". The bridge works it out from the recovery key on this PC
+// folders above it plain unless they are encrypted too): a hover tooltip on Home and Settings.
+// The bridge works it out from the recovery key on this PC
 // (private.pikpakNames) without contacting PikPak. Answers are kept in memory only, for this window's life:
 // nothing is written to disk, and nothing pairs a real name with its scrambled one outside the encryption.
 
-import { call, copyText } from './bridge.js';
+import { call } from './bridge.js';
 
 const known = new Map();     // Name -> 'PC-Mirror/.../<scrambled>'
-const failed = new Set();    // names the last lookup couldn't answer (no tooltip text, Copy says so)
+const failed = new Set();    // names the last lookup couldn't answer
 let pending = null;          // the lookup in flight: Promise
 
 /** Looks up the names not known yet (one bridge call for all of them). Resolves when they are known or failed. */
@@ -40,13 +40,4 @@ export function pikpakTip(el, name) {
   fill();
   if (!known.has(name)) lookUp([name]).then(fill);
   return el;
-}
-
-/** Copies the encrypted folder's PikPak name. Resolves the copied text; throws when it can't be worked out or copied. */
-export async function copyPikpakName(name) {
-  if (!known.has(name)) { failed.delete(name); await lookUp([name]); }
-  if (!known.has(name)) throw new Error('unknown');
-  const text = known.get(name);
-  await copyText(text);
-  return text;
 }

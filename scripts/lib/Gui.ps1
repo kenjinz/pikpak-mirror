@@ -119,6 +119,26 @@ function Get-GuiRunHeadline {
     $null
 }
 
+function Get-GuiPrivateUnconfirmedHeadline {
+    param($Issues, [string]$Result, [hashtable]$Config, $State, $Finished, [datetime]$Now)
+    if ($Result -ne 'failed' -or @($Issues).Count -eq 0) { return $null }
+    foreach ($issue in $Issues) {
+        if ($null -eq $issue -or $issue['Kind'] -ne 'private-unconfirmed' -or $null -ne $issue['Pair']) { return $null }
+    }
+
+    $confirmed = $false
+    try { $confirmed = ($State.PrivateConfirmedHash -eq (Get-PrivatePathsHash -Config $Config)) }
+    catch { }
+    $title = 'Sync skipped'
+    $when = Format-GuiWhen $Finished $Now
+    if ($when) { $title += " $when" }
+    $detail = 'Your encrypted folder list needs confirmation before syncing can continue. No files were changed.'
+    if ($confirmed) {
+        $detail = 'The last sync was skipped because your list of encrypted folders needed confirming. It is confirmed now, so you can sync again.'
+    }
+    @{ Situation = 'private-unconfirmed'; Tone = 'warn'; Title = $title; Detail = $detail }
+}
+
 function Get-GuiStatus {
     # Pure: the ONE Home message plus folder rows.
     # Never reports "in sync" after a failed or missing run: the situation order below enforces that.
@@ -143,7 +163,7 @@ function Get-GuiStatus {
     $aboutError = $null; if ($about.ContainsKey('Error')) { $aboutError = $about['Error'] }
     $configErrors = @(); if ($Facts.ContainsKey('ConfigErrors')) { $configErrors = @(@($Facts['ConfigErrors']) | Where-Object { $_ }) }
 
-    $mstat = Get-MirrorStatus -Config $Config -State $State -Now $Now
+    $mstat = Get-MirrorStatus -Config $Config -State $State -Now $Now -SkipPrivateConfirmation
     $info = $State.LastRunInfo
     $result = $null; $issues = @()
     if ($null -ne $info) {
@@ -446,6 +466,12 @@ function Get-GuiStatus {
         return (& $set 'signed-out' 'bad' 'PikPak signed you out' "Sign in again so syncing can carry on. Your files on this PC and in PikPak are fine.")
     }
     if ($null -ne $runHeadline) {
+        if ($activity.Kind -eq 'finished' -and $run.Result -eq 'failed' -and @($run.Done.Keys).Count -eq 0) {
+            $finished = $run.Finished
+            if (-not $finished -and $null -ne $info) { $finished = $info['Finished'] }
+            $warning = Get-GuiPrivateUnconfirmedHeadline -Issues $issues -Result $run.Result -Config $Config -State $State -Finished $finished -Now $Now
+            if ($null -ne $warning) { $runHeadline = $warning }
+        }
         if ($runHeadline.Situation -eq 'ok' -and $run.Scope -in @('some', 'repair', 'convert')) {
             # A scoped run can succeed while LastRunInfo retains another folder's issue.
             $outstanding = $folders | Where-Object { $_.Pill -eq 'Needs attention' -and $run.Order -notcontains $_.RunToken } | Select-Object -First 1
@@ -498,6 +524,10 @@ function Get-GuiStatus {
 
     if ($null -ne $info -and -not $gatedResult -and (($result -ne 'ok' -and $result -ne 'budget-stopped' -and -not $isPausedResult) -or ($isPausedResult -and $realIssues.Count -gt 0))) {
         # 'failed', or an empty/unknown Result: never treated as success.
+        if ($null -eq $activity -and $result -eq 'failed') {
+            $warning = Get-GuiPrivateUnconfirmedHeadline -Issues $issues -Result $result -Config $Config -State $State -Finished $info['Finished'] -Now $Now
+            if ($null -ne $warning) { return (& $set $warning.Situation $warning.Tone $warning.Title $warning.Detail) }
+        }
         $firstIssue = $null; if ($realIssues.Count -gt 0) { $firstIssue = $realIssues[0] } elseif ($issues.Count -gt 0) { $firstIssue = $issues[0] }
         $title = "Your last sync didn't finish"
         $detail = 'Open the details to see what went wrong.'

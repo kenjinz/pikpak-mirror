@@ -969,7 +969,8 @@ function Find-ConfiguredInsideRawPlace {
         [string]$LogFile,
         [switch]$AllowStopped,
         [switch]$IgnoreTop,
-        [scriptblock]$Runner
+        [scriptblock]$Runner,
+        [object[]]$ProtectedPlaces
     )
     if ($null -eq $Runner) { $Runner = { param([string[]]$A) Invoke-RcloneOutput -Arguments $A } }
     $remote = [string]$Config['Remote']
@@ -979,27 +980,37 @@ function Find-ConfiguredInsideRawPlace {
     $encName = Get-FolderMarkerName -Kind 'private'
     $inside = @{ Inside = $true; TopId = $null }
 
-    $places = $null
-    try { $places = @(Get-ConfiguredRawPlaces -Config $Config -LogFile $LogFile -SkipStopped:$AllowStopped) }
-    catch {
-        try { $_.Exception.Data['Stage'] = 'places' } catch { }
-        throw
+    # Stop-and-delete supplies the entries outside the confirmed stopped subtree, including independent stopped entries.
+    $scoped = $PSBoundParameters.ContainsKey('ProtectedPlaces')
+    $places = $ProtectedPlaces
+    if (-not $scoped) {
+        try { $places = @(Get-ConfiguredRawPlaces -Config $Config -LogFile $LogFile -SkipStopped:$AllowStopped) }
+        catch {
+            try { $_.Exception.Data['Stage'] = 'places' } catch { }
+            throw
+        }
     }
     foreach ($p in $places) {
         if (([string]$p.Raw).StartsWith($RawPath + '/', [StringComparison]::OrdinalIgnoreCase)) { return $inside }
     }
 
     $encMarker = $null
-    try { $encMarker = [string](ConvertTo-EncryptedNames -Config $Config -Names @($encName) -LogFile $LogFile)[$encName] }
-    catch { $encMarker = $null }
-    if ([string]::IsNullOrEmpty($encMarker)) {
-        throw (New-RemoteCheckError 'the encrypted marker name could not be had' 'Checking an encrypted folder in PikPak failed: the encrypted marker name could not be had.')
+    $checkEncryptedMarkers = -not $scoped -or @($places | Where-Object { $_.Folder.Id }).Count -gt 0
+    if ($checkEncryptedMarkers) {
+        try { $encMarker = [string](ConvertTo-EncryptedNames -Config $Config -Names @($encName) -LogFile $LogFile)[$encName] }
+        catch { $encMarker = $null }
+        if ([string]::IsNullOrEmpty($encMarker)) {
+            throw (New-RemoteCheckError 'the encrypted marker name could not be had' 'Checking an encrypted folder in PikPak failed: the encrypted marker name could not be had.')
+        }
     }
     $base = Join-RemotePath $remote @($mirrorRoot, $RawPath)
-    $lsf = @('lsf', '-R', '--files-only', '--include', ('**/' + $plainName), '--include', ('**/' + $encMarker))
-    # -IgnoreTop: the top markers are listed for sure ('/<name>' matches at the top only), so only a marker that is
-    # there is read
-    if ($IgnoreTop) { $lsf += @('--include', ('/' + $plainName), '--include', ('/' + $encMarker)) }
+    $lsf = @('lsf', '-R', '--files-only', '--include', ('**/' + $plainName))
+    if ($checkEncryptedMarkers) { $lsf += @('--include', ('**/' + $encMarker)) }
+    # Include the top markers explicitly when reading their IDs or when checking for another owner's marker there.
+    if ($IgnoreTop -or $scoped) {
+        $lsf += @('--include', ('/' + $plainName))
+        if ($checkEncryptedMarkers) { $lsf += @('--include', ('/' + $encMarker)) }
+    }
     $list = & $Runner ($lsf + @($base))
     # exit 3: the folder is not there (any more), so nothing is inside it
     if ($list.ExitCode -eq 3) { return @{ Inside = $false; TopId = $null } }
@@ -1012,9 +1023,9 @@ function Find-ConfiguredInsideRawPlace {
         $f = ([string]$line).Trim()
         $kind = $null; $dir = $null
         if ($f -ceq $plainName) { $kind = 'plain'; $dir = '' }
-        elseif ($IgnoreTop -and $f -ceq $encMarker) { $kind = 'encrypted'; $dir = '' }
+        elseif (($IgnoreTop -or $scoped) -and $checkEncryptedMarkers -and $f -ceq $encMarker) { $kind = 'encrypted'; $dir = '' }
         elseif ($f.EndsWith('/' + $plainName, [StringComparison]::Ordinal)) { $kind = 'plain'; $dir = $f.Substring(0, $f.Length - $plainName.Length - 1) }
-        elseif ($f.EndsWith('/' + $encMarker, [StringComparison]::Ordinal)) { $kind = 'encrypted'; $dir = $f.Substring(0, $f.Length - $encMarker.Length - 1) }
+        elseif ($checkEncryptedMarkers -and $f.EndsWith('/' + $encMarker, [StringComparison]::Ordinal)) { $kind = 'encrypted'; $dir = $f.Substring(0, $f.Length - $encMarker.Length - 1) }
         if ($null -eq $kind) { continue }
         # -IgnoreTop: the top markers are read below for TopId only, never counted
         if ($IgnoreTop -and $dir -eq '') { if (-not $tops.Contains($kind)) { $tops.Add($kind) }; continue }

@@ -219,10 +219,101 @@ Describe 'Get-GuiStatus' {
         $r.Title | Should -Match 'Beta'; $r.Detail | Should -Be 'Beta needs repair'
     }
     It 'a failed run with no pair issues is attention, not ok, even with a recent LastSuccess' {
-        $info = @{ Result = 'failed'; Issues = @(@{ Pair = $null; Kind = 'private-unconfirmed'; Message = 'x' }) }
+        $info = @{ Result = 'failed'; Issues = @(@{ Pair = $null; Kind = 'remote-failed'; Message = 'x' }) }
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'attention'; $r.Tone | Should -Be 'bad'
         $r.Title | Should -Not -BeNullOrEmpty; $r.Detail | Should -Be 'x'
+    }
+    Context 'encrypted folder confirmation warning' {
+        BeforeEach {
+            $cfg.PrivatePaths = @(@{ Path = (Join-Path $cfg.Pairs[0].Local 'Vault'); Name = 'Vault' })
+            $script:gatedState = New-GuiState (Get-Ago 2) @{
+                Result = 'failed'; Finished = (Get-Ago 1)
+                Issues = @(@{ Pair = $null; Kind = 'private-unconfirmed'; Message = 'Run Confirm-PrivatePaths.ps1.' })
+            }
+        }
+
+        It 'shows the skipped warning when confirmation is absent' {
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'private-unconfirmed'
+            $r.Tone | Should -Be 'warn'
+            $r.Title | Should -Be 'Sync skipped today at 12:45'
+            $r.Detail | Should -Be 'Your encrypted folder list needs confirmation before syncing can continue. No files were changed.'
+        }
+
+        It 'explains when the list has been confirmed since the skipped run' {
+            $gatedState.PrivateConfirmedHash = Get-PrivatePathsHash -Config $cfg
+            $gatedState.LastRunInfo.Finished = $null
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Tone | Should -Be 'warn'
+            $r.Title | Should -Be 'Sync skipped'
+            $r.Detail | Should -Match 'confirmed now'
+            $r.Detail | Should -Not -Match '\.ps1'
+        }
+
+        It 'uses the finished activity time for an isolated failure before any folder ran' {
+            $facts.Activity = @{ Kind = 'finished'; Run = @{
+                Phase = 'done'; Scope = 'all'; Result = 'failed'; Order = @(); Done = @{}; Finished = (Get-Ago 0.5)
+            } }
+            $gatedState.PrivateConfirmedHash = 'older-hash'
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'private-unconfirmed'
+            $r.Tone | Should -Be 'warn'
+            $r.Title | Should -Be 'Sync skipped today at 13:15'
+            $r.Detail | Should -Be 'Your encrypted folder list needs confirmation before syncing can continue. No files were changed.'
+        }
+
+        It 'keeps mixed issues in the generic attention status' {
+            $gatedState.LastRunInfo.Issues = @(@{ Pair = 'Alpha'; Kind = 'needs-repair'; Message = 'Alpha needs repair.' }) + $gatedState.LastRunInfo.Issues
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'attention'
+            $r.Tone | Should -Be 'bad'
+            $r.Detail | Should -Be 'Alpha needs repair.'
+        }
+
+        It 'keeps the activity error when a folder outcome was recorded' {
+            $alpha = Get-TextHash -Lines @('pair', 'alpha')
+            $facts.Activity = @{ Kind = 'finished'; Run = @{
+                Phase = 'done'; Scope = 'all'; Result = 'failed'; Order = @($alpha); Done = @{ $alpha = 'synced' }
+                Finished = (Get-Ago 1)
+            } }
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'attention'
+            $r.Tone | Should -Be 'bad'
+            $r.Detail | Should -Match '1 of 1 folder synced'
+        }
+
+        It 'keeps the earlier <Situation> status' -ForEach @(
+            @{ Situation = 'running'; Mode = 'active' }
+            @{ Situation = 'running'; Mode = 'process' }
+            @{ Situation = 'interrupted'; Mode = 'interrupted' }
+            @{ Situation = 'paused'; Mode = 'disabled' }
+            @{ Situation = 'all-stopped'; Mode = 'Stopped' }
+            @{ Situation = 'all-paused'; Mode = 'Paused' }
+            @{ Situation = 'signed-out'; Mode = 'auth' }
+        ) {
+            switch ($Mode) {
+                { $_ -in @('active', 'interrupted') } {
+                    $facts.Activity = @{ Kind = $Mode; Run = @{
+                        Phase = 'checking'; Scope = 'all'; Result = 'failed'; Order = @(); Done = @{}; Started = (Get-Ago 1)
+                    } }
+                }
+                'process' { $facts.SyncRunning = $true }
+                'disabled' { $facts.TaskEnabled = $false }
+                'auth' { $facts.About.Error = 'auth' }
+                { $_ -in @('Stopped', 'Paused') } {
+                    foreach ($entry in @($cfg.Pairs) + @($cfg.PrivatePaths)) { $entry[$Mode] = $true }
+                }
+            }
+            (Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts).Situation | Should -Be $Situation
+        }
+
+        It 'keeps the unconfirmed wording when the current list cannot be checked' {
+            Mock Get-PrivatePathsHash { throw 'fixture hash failure' }
+            $r = Get-GuiStatus -Config $cfg -State $gatedState -Now $Now -Facts $facts
+            $r.Tone | Should -Be 'warn'
+            $r.Detail | Should -Be 'Your encrypted folder list needs confirmation before syncing can continue. No files were changed.'
+        }
     }
     It 'never: no state.json at all gives a readable title' {
         $state = Get-MirrorState -StateDir (Join-Path $TestDrive 'nowhere')

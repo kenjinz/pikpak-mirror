@@ -1,4 +1,8 @@
 BeforeAll {
+    # Direct Pester runs bypass run.ps1, so isolate expanded default state and log paths here too.
+    $script:SavedLocalAppData = $env:LOCALAPPDATA
+    $env:LOCALAPPDATA = Join-Path $TestDrive 'LocalAppData'
+    $null = New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force
     . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
     # No test of this file may read the user's rclone config (it holds a live account): an rclone call that is not
     # mocked (cryptdecode for encrypted names, say) reads an empty throwaway config in $TestDrive instead. Every
@@ -60,6 +64,7 @@ BeforeAll {
 }
 
 AfterAll {
+    $env:LOCALAPPDATA = $script:SavedLocalAppData
     Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
     if ($script:SavedRcloneEnv) {
         foreach ($k in @($script:SavedRcloneEnv.Keys)) { Set-Item -LiteralPath ('Env:' + $k) -Value $script:SavedRcloneEnv[$k] }
@@ -898,6 +903,7 @@ Describe 'Invoke-GuiRequest' {
             foreach ($k in 'ArchiveRoot', 'CacheDir', 'WatchRoots', 'IgnoredFolders') { $raw.ContainsKey($k) | Should -BeFalse -Because $k }
             @($cfg.Pairs)[0].Local | Should -Be $pics
             (Get-RawMirrorConfig -Path $cfgPath).StateDir | Should -Be '%LOCALAPPDATA%\PikPakMirror'
+            $cfg.StateDir | Should -Be (Join-Path $TestDrive 'LocalAppData\PikPakMirror')
         }
         It 'setup.finish without a restore writes Layout tree and derives every pair Remote from its path' {
             $root = Join-Path $TestDrive 'fresh-tree'
@@ -5011,9 +5017,10 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             $c = New-RestoreCase
             $script:Remotes = @('pikpak:', 'private:')
             $vault = Join-Path $c.Root 'Locked'
+            $stateDir = Join-Path $c.Root 'state'
             # What restore.js sends after setup.scan said 'tree' and setup.usekey listed the encrypted folders from their ID files.
             $restore = @{
-                settings = @{ Layout = 'tree' }
+                settings = @{ Layout = 'tree'; StateDir = $stateDir }
                 pairs = @(@{ Name = 'Music'; Local = $c.Music; Remote = 'D/Music'; Id = $script:Gid2; Priority = 3 })
                 privatePaths = @(@{ Path = $vault; Name = 'L1'; Id = $script:Gid3 })
                 encryptedPairs = @(); globalFilters = ''; keySkipped = $false
@@ -5031,8 +5038,11 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             $priv[0].Name | Should -Be 'L1'
             $priv[0].Id | Should -Be $script:Gid3
             $priv[0].Path | Should -Be $vault
-            @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $cfgPath)) | Should -BeNullOrEmpty
-            (Get-MirrorStatus -Config (Get-MirrorConfig -Path $cfgPath) -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
+            $cfg = Get-MirrorConfig -Path $cfgPath
+            $cfg.StateDir | Should -Be $stateDir
+            (Get-MirrorState -StateDir $stateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config $cfg)
+            @(Test-MirrorConfig -Config $cfg) | Should -BeNullOrEmpty
+            (Get-MirrorStatus -Config $cfg -State (New-MirrorState) -Now (Get-Date)).LayoutMigrationNeeded | Should -BeFalse
         }
 
         It 'ConvertTo-GuiRestoredEncryptedPairs rewrites a moved pair''s Remote only in the tree layout' {
@@ -5387,6 +5397,150 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         Test-Path -LiteralPath (Join-Path $s.Lock 'b.txt') | Should -BeTrue
         Should -Invoke Invoke-RcloneOutput -Times 0 -Exactly
         Should -Invoke Invoke-Rclone -Times 0 -Exactly
+    }
+    Context 'folders.stop with PikPak deletion' {
+        BeforeEach {
+            $script:stopPurgeExit = 0
+            $script:stopListing = @()
+            $script:photosRaw = 'encPhotos'
+            Mock ConvertTo-EncryptedNames {
+                $namesByPlain = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+                foreach ($n in $Names) {
+                    $namesByPlain[$n] = if ($n -ceq 'Photos') { $script:photosRaw } else { 'enc' + $n }
+                }
+                $namesByPlain
+            }
+            Mock Invoke-GuiRclone { New-RcloneResult -Output $script:stopListing } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Mock Invoke-Rclone { New-RcloneResult -ExitCode $script:stopPurgeExit } -ParameterFilter { $Arguments[0] -eq 'purge' }
+        }
+        It 'purges the stopped subtree and keeps the PC files' {
+            $s = New-NestedSetup
+            $file = Join-Path $s.Lock 'keep.txt'
+            [IO.File]::WriteAllText($file, 'keep')
+            $target = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.remote.deleted | Should -BeTrue
+            (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+            [IO.File]::ReadAllText($file) | Should -BeExactly 'keep'
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq $target }
+        }
+        It 'refuses an independently configured equal or enclosing PikPak path before saving' -ForEach @(
+            @{ Nested = $false }, @{ Nested = $true }
+        ) {
+            $s = New-TestSetup -Tree -Private
+            $script:photosRaw = 'dOcS'
+            if ($Nested) {
+                $sub = Join-Path $s.Docs 'Sub'
+                Set-TestRaw $s { param($raw)
+                    $raw.Pairs[0].Local = $sub
+                    $raw.Pairs[0].Remote = Get-PlainPlace -Path $sub
+                }
+            }
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'keeps the stop saved when an independent PikPak folder is inside the target' {
+            $s = New-TestSetup -Tree -Private
+            $script:photosRaw = 'dOcS'
+            $sub = Join-Path $s.Docs 'Sub'
+            Set-TestRaw $s { param($raw)
+                $raw.Pairs[0].Local = $sub
+                $raw.Pairs[0].Remote = Get-PlainPlace -Path $sub
+                $raw.Pairs[0].Stopped = $true
+            }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Photos'; private = $true; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $r.data.remote.error | Should -Not -BeNullOrEmpty
+            (Get-TestEntry $s 'Photos' -Private).Stopped | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'keeps the stop saved when the top marker belongs to a different configured folder' {
+            $s = New-TestSetup -Tree -Private
+            $id = New-FolderId
+            Set-TestRaw $s { param($raw) $raw.Pairs[0].Id = $id }
+            $script:stopMarker = '{"app":"pikpak-mirror","version":1,"id":"' + $id + '","kind":"encrypted","name":"Fixture"}'
+            $script:stopListing = @('enc.pikpak-encrypted.json')
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:stopMarker) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Photos'; private = $true; deleteRemote = $true }) $s.Path
+            $r.data.saved | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $r.data.remote.error | Should -Match 'another configured folder'
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'purges an encrypted folder through the plain remote with the scrambled name' {
+            $s = New-TestSetup -Tree -Private
+            $script:photosRaw = 'zq9k2'
+            $target = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Root) + '/zq9k2'
+            Mock Write-GuiLog { }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Photos'; private = $true; deleteRemote = $true }) $s.Path
+            $r.data.remote.deleted | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[1] -eq $target }
+            Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match 'Photos' }
+        }
+        It 'refuses a drive-root target before saving' {
+            $s = New-TestSetup -Tree
+            $driveRoot = [IO.Path]::GetPathRoot($s.Docs)
+            Set-TestRaw $s { param($raw)
+                $raw.Pairs[0].Local = $driveRoot
+                $raw.Pairs[0].Remote = Get-PlainPlace -Path $driveRoot
+            }
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.error.code | Should -Be 'refused'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'refuses deletion during a sync before saving' {
+            $s = New-TestSetup -Tree
+            Mock Test-SyncRunning { $true }
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.error.code | Should -Be 'locked'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'refuses an unresolved name before saving' {
+            $s = New-TestSetup -Tree -Private
+            Mock ConvertTo-EncryptedNames { throw 'crypt-names-failed: missing name for Photos' }
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Photos'; private = $true; deleteRemote = $true }) $s.Path
+            $r.error.code | Should -Be 'remote-failed'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
+        It 'previews the stop and deletion without saving or listing the remote' {
+            $s = New-TestSetup -Tree
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeFalse
+            $r.data.preview.Count | Should -Be 2
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+            Should -Invoke Invoke-GuiRclone -Times 0 -Exactly
+        }
+        It 'reports a saved stop after purge failure and returns already gone when the guarded retry finds it gone' {
+            $s = New-TestSetup -Tree
+            $script:stopPurgeExit = 1
+            (Invoke-Req (New-Req 'folders.deleteRemote' @{ name = 'Docs' }) $s.Path).error.code | Should -Be 'refused'
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $r.data.remote.error | Should -Not -BeNullOrEmpty
+            (Get-TestEntry $s 'Docs').Stopped | Should -BeTrue
+            $script:stopPurgeExit = 3
+            $retry = Invoke-Req (New-Req 'folders.deleteRemote' @{ name = 'Docs' }) $s.Path
+            $retry.ok | Should -BeTrue
+            $retry.data.alreadyGone | Should -BeTrue
+            Should -Invoke Invoke-Rclone -Times 2 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' }
+        }
     }
     It 'folders.stop of an encrypted folder inside a synced one writes its missing encrypted ID file' {
         $s = New-NestedSetup

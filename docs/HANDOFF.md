@@ -46,6 +46,10 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   root, Node 22.7 or newer). Decisions D1-D13, rulings, accepted limits and "Carry to 4c/4d":
   [the 4b carry-over note](superpowers/notes/2026-11-25-mirror-tree-part4b-carryover.md) (it also holds 4a's rulings and
   deferred minors).
+- Home's **Add folder** offers standard and encrypted sync. The folder menu keeps the sync controls and the encrypted
+  name tooltip remains on the row. **Stop sync** can also delete the PikPak copy on the tree layout. The engine saves
+  the stop first, checks other configured folders' places and markers, then purges the remote path. If deletion fails
+  after saving, Home shows that the folder is stopped and offers one immediate retry of the deletion.
 - **To try on the dev build (small test folders under 1 MB, never the live data):** stop a folder, delete a file on the
   PC, sync, then **Start sync** and see the file come back; stop a parent holding a set-up folder and use **Start sync
   for all subfolders**; add a parent over a folder you set up as the other kind and read the add box's list; try

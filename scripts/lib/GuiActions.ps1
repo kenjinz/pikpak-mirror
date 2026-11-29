@@ -401,6 +401,7 @@ function Invoke-GuiRequest {
             'folders.pause' { $fn = 'Invoke-GuiActionFoldersPause' }
             'folders.resume' { $fn = 'Invoke-GuiActionFoldersResume' }
             'folders.stop' { $fn = 'Invoke-GuiActionFoldersStop' }
+            'folders.deleteRemote' { $fn = 'Invoke-GuiActionFoldersDeleteRemote' }
             'folders.stopInside' { $fn = 'Invoke-GuiActionFoldersStopInside' }
             'folders.start' { $fn = 'Invoke-GuiActionFoldersStart' }
             'folders.forget' { $fn = 'Invoke-GuiActionFoldersForget' }
@@ -911,8 +912,8 @@ function Invoke-GuiActionFoldersResume {
 }
 
 # ----- Stop sync, Start sync, Remove from list ---------------------------------------------------------
-# Stop sets Stopped on the folder and on every configured folder under it: none of them syncs, both sides are left
-# alone, nothing is deleted. Start clears it (on the folder, or with all on everything under it too) and marks each
+# Stop sets Stopped on the folder and on every configured folder under it, with an optional PikPak purge.
+# Start clears it (on the folder, or with all on everything under it too) and marks each
 # folder that then syncs on its own for a resync (a merge that deletes nothing). Remove from list drops a stopped
 # top-level entry and leaves every file, marker and ID file where it is.
 
@@ -955,6 +956,38 @@ function Invoke-GuiActionFoldersStop {
     $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
     if ($of.Tree.Stopped) { throw (New-GuiException 'refused' ("'{0}' is stopped already." -f $sel.Name)) }
     Assert-GuiNotSyncing $Ctx
+    $delete = Get-GuiArg $Ctx 'deleteRemote' $false
+    if ($delete -isnot [bool]) { throw (New-GuiException 'bad-request' 'The delete option must be true or false.') }
+    if (-not $delete) { return (Save-GuiFoldersStopped -Ctx $Ctx -Of $of -Name $sel.Name) }
+
+    if (Test-GuiPreview $Ctx) {
+        $plan = Get-GuiFolderDeletePlan -Ctx $Ctx -Of $of
+        $result = Save-GuiFoldersStopped -Ctx $Ctx -Of $of -Name $sel.Name -DeleteRemote
+        $result.preview += ('Would delete {0} in PikPak.' -f $plan.Target)
+        return $result
+    }
+    $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
+    try {
+        $plan = Get-GuiFolderDeletePlan -Ctx $Ctx -Of $of
+        $result = Save-GuiFoldersStopped -Ctx $Ctx -Of $of -Name $sel.Name
+        try {
+            $Ctx.Config = Get-MirrorConfig -Path $Ctx.ConfigPath
+            $saved = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
+            $result.remote = Invoke-GuiFolderRemoteDelete -Ctx $Ctx -Of $saved -ExpectedRaw $plan.Raw
+        }
+        catch {
+            $reason = 'The PikPak copy could not be checked or deleted.'
+            if ($null -ne (Get-GuiErrorCode $_.Exception)) { $reason = Get-GuiErrorMessage $_.Exception }
+            $result.remote = @{ deleted = $false; alreadyGone = $false; error = $reason }
+        }
+        $result
+    }
+    finally { Exit-MirrorLock -Handle $lock }
+}
+
+function Save-GuiFoldersStopped {
+    param([hashtable]$Ctx, [hashtable]$Of, [string]$Name, [switch]$DeleteRemote)
     $trees = @(@($of.Tree) + @($of.Under))
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     Set-GuiRawStopped -Raw $raw -Trees $trees -Stopped $true
@@ -963,7 +996,9 @@ function Invoke-GuiActionFoldersStop {
     if (Test-GuiPreview $Ctx) {
         $inside = ''
         if ($of.Under.Count -gt 0) { $inside = ' and the {0} set-up folder(s) inside it' -f $of.Under.Count }
-        return @{ saved = $false; preview = [string[]]@(("Would stop syncing '{0}'{1}. Nothing is deleted on this PC or in PikPak." -f $sel.Name, $inside)) }
+        $tail = 'Nothing is deleted on this PC or in PikPak.'
+        if ($DeleteRemote) { $tail = 'Files on this PC stay in place.' }
+        return @{ saved = $false; preview = [string[]]@(("Would stop syncing '{0}'{1}. {2}" -f $Name, $inside, $tail)) }
     }
     # A stopped encrypted folder needs its ID file, or a synced folder around it would pick it up readable.
     $warnings = @()
@@ -985,6 +1020,78 @@ function Invoke-GuiActionFoldersStop {
     }
     if ($warnings.Count -gt 0) { $Ctx.Warning = ($warnings -join ' ') }
     @{ saved = $true; stopped = $names }
+}
+
+function Get-GuiFolderDeletePlan {
+    param([hashtable]$Ctx, [hashtable]$Of, [switch]$RequireStopped)
+    Assert-GuiTreeLayout -Ctx $Ctx
+    $tree = $Of.Tree
+    if ($RequireStopped -and -not $tree.Stopped) {
+        throw (New-GuiException 'refused' 'Stop syncing this folder before deleting its PikPak copy.')
+    }
+    if ($tree.Kind -eq 'private') { Assert-GuiPrivateRemote -Ctx $Ctx }
+    $name = [string]$tree.Entry['Name']
+    $unresolved = 'A configured folder has no verifiable PikPak location.'
+    $places = @(Get-GuiConfiguredRawPlaces -Ctx $Ctx -AllKinds -FailedMessage $unresolved)
+    $selected = @($places | Where-Object { $_.Folder.Kind -ceq $tree.Kind -and $_.Folder.Name -ceq $name })
+    if ($selected.Count -ne 1) { throw (New-GuiException 'remote-failed' $unresolved) }
+    foreach ($place in $places) {
+        if ($place.Folder.PlaceError -or -not (Test-RemoteRawPath -RawPath $place.Raw)) {
+            throw (New-GuiException 'remote-failed' $unresolved)
+        }
+    }
+    $raw = [string]$selected[0].Raw
+    if ($raw.Split('/').Count -lt 2) {
+        throw (New-GuiException 'refused' 'A whole drive cannot be deleted from PikPak here.')
+    }
+
+    $covered = @{}
+    foreach ($item in (@($tree) + @($Of.Under))) {
+        if (-not $RequireStopped -or $item.Stopped) { $covered[(Get-GuiTreeStateKey -TreeEntry $item)] = $true }
+    }
+    $protected = @($places | Where-Object { -not $covered.ContainsKey($_.Folder.StateKey) })
+    foreach ($place in $protected) {
+        $other = [string]$place.Raw
+        if ((Test-GuiSameRawPath $raw $other) -or $raw.StartsWith($other + '/', [StringComparison]::OrdinalIgnoreCase)) {
+            throw (New-GuiException 'refused' 'Another configured folder shares or contains this PikPak location.')
+        }
+    }
+    @{ Raw = $raw; Target = (Join-RemotePath $Ctx.Config.Remote @($Ctx.Config.MirrorRoot, $raw)); Protected = $protected }
+}
+
+function Invoke-GuiFolderRemoteDelete {
+    param([hashtable]$Ctx, [hashtable]$Of, [string]$ExpectedRaw)
+    $plan = Get-GuiFolderDeletePlan -Ctx $Ctx -Of $Of -RequireStopped
+    if ($ExpectedRaw -and -not (Test-GuiSameRawPath $ExpectedRaw $plan.Raw)) {
+        throw (New-GuiException 'refused' 'The PikPak location changed after Stop sync. Check the folder before deleting its copy.')
+    }
+    if (Test-GuiPreview $Ctx) {
+        return @{ deleted = $false; alreadyGone = $false; preview = @(('Would delete {0} in PikPak.' -f $plan.Target)) }
+    }
+    Assert-GuiNothingSyncedInside -Ctx $Ctx -RawPath $plan.Raw -Label ([string]$Of.Tree.Entry['Name']) `
+        -LogLabel 'stop-delete-check' -ProtectedPlaces $plan.Protected
+    $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'stop-delete'
+    Write-GuiLog $Ctx.Config ('Deleting {0} in PikPak' -f $plan.Target)
+    $purge = [string[]](New-PurgeArgs -Target $plan.Target -LogFile $log)
+    try { $result = Invoke-Rclone -Arguments $purge }
+    catch { throw (New-GuiException 'remote-failed' 'The PikPak copy could not be deleted. Try again.') }
+    Write-GuiLog $Ctx.Config ('Delete of {0} ended with exit {1}' -f $plan.Target, $result.ExitCode)
+    if ($result.ExitCode -ne 0 -and $result.ExitCode -ne 3) {
+        throw (New-GuiException 'remote-failed' 'The PikPak copy could not be deleted. Try again.')
+    }
+    @{ deleted = ($result.ExitCode -eq 0); alreadyGone = ($result.ExitCode -eq 3); error = $null }
+}
+
+function Invoke-GuiActionFoldersDeleteRemote {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    Assert-GuiNotSyncing $Ctx
+    $sel = Get-GuiFolderSelection $Ctx
+    $of = Get-GuiTreeOf -Config $Ctx.Config -Sel $sel
+    if (Test-GuiPreview $Ctx) { return (Invoke-GuiFolderRemoteDelete -Ctx $Ctx -Of $of) }
+    $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
+    try { Invoke-GuiFolderRemoteDelete -Ctx $Ctx -Of $of }
+    finally { Exit-MirrorLock -Handle $lock }
 }
 
 function Get-GuiStopInsideLink {
@@ -2837,14 +2944,20 @@ function Assert-GuiNothingSyncedInside {
     # -AllowStopped: a stopped configured folder (own flag or a folder above it) neither matches a place nor an Id, so
     # a purge of a stopped folder is not held up by stopped folders inside it; a folder that is not stopped still counts.
     param([Parameter(Mandatory)][hashtable]$Ctx, [Parameter(Mandatory)][string]$RawPath, [Parameter(Mandatory)][string]$Label,
-        [string]$LogLabel = 'delete-encrypted-check', [switch]$AllowStopped)
+        [string]$LogLabel = 'delete-encrypted-check', [switch]$AllowStopped, [object[]]$ProtectedPlaces)
     $cfg = $Ctx.Config
     $refused = "'{0}' holds a folder that is still synced on this PC; stop that folder first." -f $Label
     $unchecked = "The encrypted folder couldn't be checked in PikPak. Try again."
     $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label $LogLabel
     $runner = { param([string[]]$A) Invoke-GuiRclone -RcloneArgs $A }
     $found = $null
-    try { $found = Find-ConfiguredInsideRawPlace -Config $cfg -RawPath $RawPath -LogFile $log -AllowStopped:$AllowStopped -Runner $runner }
+    $scope = @{}
+    if ($PSBoundParameters.ContainsKey('ProtectedPlaces')) {
+        $scope.ProtectedPlaces = $ProtectedPlaces
+        $refused = 'This PikPak location contains a copy belonging to another configured folder.'
+        $unchecked = 'The folder could not be checked in PikPak. Try again.'
+    }
+    try { $found = Find-ConfiguredInsideRawPlace -Config $cfg -RawPath $RawPath -LogFile $log -AllowStopped:$AllowStopped -Runner $runner @scope }
     catch {
         $ex = $_.Exception
         if ([string]$ex.Data['Stage'] -eq 'places') {
