@@ -23,35 +23,36 @@ import { settingsScreen, wireSettings, settingsTrayChanged } from './settings.js
 let confirmResolve = null;
 
 /**
- * Shows the in-page box. choices: [{key, text, danger?, disabled?}]; the last one is the primary button.
+ * Shows the in-page box. choices: [{key, text, danger?, disabled?}].
+ * The primary key defaults to the last choice. Focus starts on Cancel unless focus is 'primary'.
  * Resolves the chosen key, or '' when the box was cancelled (Cancel, Escape, another box replacing it).
  */
-function openBox({ title, body = [], cancel = 'Cancel', choices, bindOk }) {
+function openBox({ title, body = [], cancel = 'Cancel', choices, bindOk, primary, focus = 'cancel' }) {
   const dlg = $('#confirmBox');
   if (confirmResolve) { confirmResolve(''); confirmResolve = null; }
   $('#confirmTitle').textContent = title;
   $('#confirmBody').replaceChildren(...body.filter(Boolean));
   const okBtn = $('#confirmOk');
   $$('#confirmBox .choice').forEach(b => b.remove());
-  for (const c of choices.slice(0, -1)) {
-    okBtn.before(h('button', {
-      class: 'btn choice' + (c.danger ? ' danger' : ''), text: c.text, disabled: !!c.disabled,
-      onclick: () => dlg.close(c.key)
-    }));
-  }
-  const last = choices[choices.length - 1];
-  okBtn.textContent = last.text;
-  okBtn.dataset.key = last.key;
-  okBtn.disabled = !!last.disabled;
-  okBtn.classList.toggle('danger', !!last.danger);
+  const selected = choices.find(c => c.key === primary) || choices[choices.length - 1];
+  const buttons = choices.map(c => c === selected ? okBtn : h('button', {
+    class: 'btn choice' + (c.danger ? ' danger' : ''), text: c.text, disabled: !!c.disabled,
+    onclick: () => dlg.close(c.key)
+  }));
+  okBtn.parentElement.append(...buttons);
+  okBtn.textContent = selected.text;
+  okBtn.dataset.key = selected.key;
+  okBtn.disabled = !!selected.disabled;
+  okBtn.classList.toggle('danger', !!selected.danger);
   if (bindOk) bindOk(text => { okBtn.textContent = text; });
-  $('#confirmCancel').textContent = cancel;
+  const cancelBtn = $('#confirmCancel');
+  cancelBtn.textContent = cancel;
   dlg.returnValue = '';
   return new Promise(resolve => {
     confirmResolve = resolve;
     if (dlg.open) dlg.close();
     dlg.showModal();
-    $('#confirmCancel').focus();
+    (focus === 'primary' && !okBtn.disabled ? okBtn : cancelBtn).focus();
   });
 }
 
@@ -61,8 +62,8 @@ function confirmBox({ title, body = [], ok = 'OK', cancel = 'Cancel', danger = f
 }
 
 /** A box with more than one way forward (choices as in openBox). Resolves the chosen key, or null on cancel. */
-function chooseBox({ title, body = [], cancel = 'Cancel', choices }) {
-  return openBox({ title, body, cancel, choices }).then(k => (k && k !== 'cancel' ? k : null));
+function chooseBox({ title, body = [], cancel = 'Cancel', choices, primary, focus }) {
+  return openBox({ title, body, cancel, choices, primary, focus }).then(k => (k && k !== 'cancel' ? k : null));
 }
 
 function initConfirmBox() {
@@ -699,16 +700,27 @@ async function addEncrypted(btn) {
   }
 }
 
+const ADD_MODE_KEY = 'pikpak.addMode';
+
 async function chooseFolderSync(btn) {
   if (home.configBusy) return;
+  let addMode = 'encrypted';
+  try {
+    if (localStorage.getItem(ADD_MODE_KEY) === 'standard') addMode = 'standard';
+  } catch { /* Storage can be unavailable. */ }
   const choice = await chooseBox({
     title: 'Add folder',
     body: [
       h('p', {}, h('b', { text: 'Standard sync' }), h('br'), 'Files upload as they are and can be opened in the PikPak app.'),
       h('p', {}, h('b', { text: 'Encrypted sync' }), h('br'), 'Files are encrypted on this PC before upload. You can also choose a folder inside a synced folder.')
     ],
-    choices: [{ key: 'encrypted', text: 'Encrypted sync' }, { key: 'standard', text: 'Standard sync' }]
+    choices: [{ key: 'standard', text: 'Standard sync' }, { key: 'encrypted', text: 'Encrypted sync' }],
+    primary: addMode,
+    focus: 'primary'
   });
+  if (!choice) return;
+  try { localStorage.setItem(ADD_MODE_KEY, choice); }
+  catch { /* The choice still applies to this add. */ }
   if (choice === 'standard') await addFolder();
   if (choice === 'encrypted') await addEncrypted(btn);
 }

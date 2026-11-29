@@ -10,8 +10,8 @@ import { normPath, stopInsideCount, stopInsideText } from './tree.js';
 const HOME_MSG = 'foldersMsg';
 // Where this file's progress lines go: Home's line, or Settings' while its Add encrypted folder runs this flow.
 let MSG = HOME_MSG;
-// True while Settings' Add encrypted folder runs the add flow: the folder is added encrypted, and folders.add gets
-// reviewed (its box showed the plain-copy check, so a folder inside a synced folder may be added).
+// True during an explicit encrypted add: the folder is added encrypted, and folders.add gets
+// reviewed after the plain-copy check so a folder inside a synced folder may be added.
 let fromSettings = false;
 const DASH = String.fromCharCode(0x2014); // em dash
 
@@ -38,7 +38,7 @@ async function locked(fn) {
 
 const p = text => h('p', { text });
 
-/** folders.add, marked reviewed when Settings' Add encrypted folder runs the flow. */
+/** folders.add, marked reviewed during an explicit encrypted add. */
 const addCall = args => callFull('folders.add', fromSettings ? { ...args, reviewed: true } : args);
 const samePath = (a, b) => String(a || '').replace(/[\\/]+$/, '').toLowerCase() === String(b || '').replace(/[\\/]+$/, '').toLowerCase();
 
@@ -540,8 +540,8 @@ export function addFolder() {
 }
 
 /**
- * Settings, Add encrypted folder (path already picked, not a synced folder itself): the same recognition as Home's
- * Add a folder, with the tick forced on and the plain-copy check of private.review in the box. msgId: Settings' line.
+ * Add an explicitly selected encrypted folder (path already picked). Use the same folder recognition as a
+ * standard add, with encryption forced on and any concerns from private.review shown before adding.
  */
 export function addEncryptedFolder(path, msgId) {
   if (hooks.isBusy()) {
@@ -659,11 +659,18 @@ async function addNew(id, size) {
   await addWith({ path: id.path, encrypted }, null);
 }
 
-/** Settings' new encrypted folder: the tick is on and fixed. A synced ID file means a new ID. */
+/** Explicit encrypted add. A synced ID file means a new ID and needs confirmation. */
 async function addNewEncrypted(id, size) {
   const c = id.configured;
   const claimed = (id.case === 'copy' || id.case === 'moved') && c && !c.private;
   const wasSynced = claimed || (!!id.marker && id.kind !== 'encrypted');
+  const inside = insideNotes(id, 'encrypted');
+  const extra = asList(id.extraNotes).filter(Boolean);
+  if (!wasSynced && !id.warning && !inside.length && !extra.length) {
+    await addWith({ path: id.path, encrypted: true },
+      id.path + ' is added as an encrypted folder (' + sizeWords(size) + '). It is locked with your recovery key and synced from the next sync on.');
+    return;
+  }
   const ok = await hooks.confirmBox({
     title: 'Make this folder encrypted?',
     body: [
@@ -674,8 +681,8 @@ async function addNewEncrypted(id, size) {
         ? p("This folder has the ID of the synced folder '" + c.name + "'. It will be added as a new encrypted folder with its own ID.")
         : wasSynced ? p('This folder was synced normally before. Encrypted, it gets a new ID; its old copy in PikPak stays where it is.') : null,
       id.warning ? h('p', { class: 'small', text: String(id.warning) }) : null,
-      ...insideNotes(id, 'encrypted'),
-      ...asList(id.extraNotes)
+      ...inside,
+      ...extra
     ],
     ok: 'Make encrypted'
   });
