@@ -18,12 +18,28 @@ BeforeAll {
     $script:BridgeScript = (Resolve-Path (Join-Path $PSScriptRoot '..\scripts\Invoke-GuiAction.ps1')).ProviderPath
     $script:Now = [datetime]'2026-10-25T13:45:10'
 
+    function Get-ShortTestRoot {
+        # Bisync includes the local path and its tree spelling in each listing name.
+        # Give path-sensitive fixtures a short alias to Pester's isolated TestDrive.
+        if ($script:ShortTestDrive) { return ($script:ShortTestDrive + '\') }
+        $inUse = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 2) })
+        foreach ($drive in 'Z:', 'Y:', 'X:', 'W:', 'V:', 'U:') {
+            if ($inUse -contains $drive -or (Get-PSDrive -Name $drive[0] -ErrorAction SilentlyContinue)) { continue }
+            & subst.exe $drive $TestDrive | Out-Null
+            if ($LASTEXITCODE -ne 0) { continue }
+            $script:ShortTestDrive = $drive
+            return ($drive + '\')
+        }
+        throw 'Could not map a short drive path for the bisync test fixtures.'
+    }
+
     function New-TestSetup {
         # A valid config file with one pair (Docs) in a fresh folder under TestDrive.
         # -Private adds one encrypted folder, Photos.
         # -Tree: the config is already on the tree layout (Layout 'tree', each pair's Remote follows its path).
-        param([switch]$Private, [switch]$Tree)
-        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        param([switch]$Private, [switch]$Tree, [switch]$ShortRoot)
+        $base = if ($ShortRoot) { Get-ShortTestRoot } else { $TestDrive }
+        $root = Join-Path $base ([guid]::NewGuid().ToString('N'))
         $docs = Join-Path $root 'Docs'; $pics = Join-Path $root 'Pics'; $other = Join-Path $root 'Other'
         New-Item -ItemType Directory -Path $docs, $pics, $other, (Join-Path $docs 'Sub') -Force | Out-Null
         $cfg = @{
@@ -64,6 +80,10 @@ BeforeAll {
 }
 
 AfterAll {
+    if ($script:ShortTestDrive) {
+        & subst.exe $script:ShortTestDrive /D | Out-Null
+        $script:ShortTestDrive = $null
+    }
     $env:LOCALAPPDATA = $script:SavedLocalAppData
     Remove-Item -LiteralPath Env:RCLONE_CONFIG -ErrorAction SilentlyContinue
     if ($script:SavedRcloneEnv) {
@@ -1821,7 +1841,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             Should -Invoke Write-GuiLog -Times 2 -Exactly -ParameterFilter { $Message -like 'Recorded *' }
         }
         It 'folders.identify returns insideByKind, insideComplete, insideProblem and longPaths for both kinds' {
-            $s = New-TestSetup -Tree
+            $s = New-TestSetup -Tree -ShortRoot
             $parent = Join-Path $s.Root ('Parent' + ('L' * 110)); $lock = Join-Path $parent 'Lock'; $open = Join-Path $parent 'Open'; $kept = Join-Path $parent 'Kept'
             New-Item -ItemType Directory -Path $lock, $open, $kept -Force | Out-Null
             Write-DirectoryId -Path $lock -Id (New-FolderId) -Kind 'private' -Set $true | Out-Null
@@ -5344,8 +5364,8 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         }
         function New-NestedSetup {
             # Docs (pair) > Docs\Sub (pair) and Docs\Lock (encrypted), each with an Id. -Stopped stops all three.
-            param([switch]$Stopped, [switch]$Private)
-            $s = New-TestSetup -Tree -Private:$Private
+            param([switch]$Stopped, [switch]$Private, [switch]$ShortRoot)
+            $s = New-TestSetup -Tree -Private:$Private -ShortRoot:$ShortRoot
             $sub = Join-Path $s.Docs 'Sub'; $lock = Join-Path $s.Docs 'Lock'
             New-Item -ItemType Directory -Path $lock -Force | Out-Null
             $stop = [bool]$Stopped
@@ -5676,7 +5696,7 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         Test-Path -LiteralPath (Join-Path $s.Photos '.pikpak-encrypted.json') | Should -BeTrue
     }
     It 'folders.forget removes the state record and the bisync listings of the removed entry only' {
-        $s = New-NestedSetup -Stopped -Private
+        $s = New-NestedSetup -Stopped -Private -ShortRoot
         Set-TestRaw $s { param($raw) @($raw.PrivatePaths | Where-Object { $_.Name -eq 'Photos' })[0].Stopped = $true }
         Set-TestState $s { param($st) foreach ($k in 'Docs', 'Sub', 'private:Photos') { $st.Pairs[$k] = @{ Seeded = $true; AcceptRemoteId = $true } } }
         $folders = @(Get-SyncFolders -Config (Get-MirrorConfig -Path $s.Path))

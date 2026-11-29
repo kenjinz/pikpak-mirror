@@ -112,7 +112,7 @@ Describe 'Get-DefaultConfigPath' {
 
     It 'falls back to the config next to the scripts when LOCALAPPDATA is not set' {
         $env:LOCALAPPDATA = ''
-        Get-DefaultConfigPath -ScriptsRoot 'G:\repo' | Should -BeExactly 'G:\repo\config\mirror.config.psd1'
+        Get-DefaultConfigPath -ScriptsRoot $TestDrive | Should -BeExactly "$TestDrive\config\mirror.config.psd1"
     }
 }
 
