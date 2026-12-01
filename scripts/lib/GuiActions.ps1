@@ -390,6 +390,7 @@ function Invoke-GuiRequest {
         $needsConfig = $true
         switch -CaseSensitive ($ctx.Action) {
             'status' { $fn = 'Invoke-GuiActionStatus' }
+            'activity.get' { $fn = 'Invoke-GuiActionActivityGet' }
             'about' { $fn = 'Invoke-GuiActionAbout' }
             'config.get' { $fn = 'Invoke-GuiActionConfigGet' }
             'config.save' { $fn = 'Invoke-GuiActionConfigSave' }
@@ -480,6 +481,46 @@ function Invoke-GuiRequest {
 
 # ===== Actions: Home ================================================================================
 
+function Invoke-GuiActionActivityGet {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $stateDir = $Ctx.Config.StateDir
+    $snapshot = Get-RunStatus -StateDir $stateDir
+    $state = Get-MirrorState -StateDir $stateDir
+    $run = Resolve-RunActivity -Snapshot $snapshot -LastRunInfo $state.LastRunInfo
+    $id = [string](Get-GuiArg $Ctx 'runId' '')
+    if ($id -and $id -cnotmatch '^[0-9a-f]{32}$') { throw (New-GuiException 'bad-request' 'Invalid run ID.') }
+    $since = 0L
+    if (-not [long]::TryParse([string](Get-GuiArg $Ctx 'since' '0'), [ref]$since) -or $since -lt 0) {
+        throw (New-GuiException 'bad-request' 'Invalid activity cursor.')
+    }
+    $limit = 50
+    if (-not [int]::TryParse([string](Get-GuiArg $Ctx 'limit' '50'), [ref]$limit)) {
+        throw (New-GuiException 'bad-request' 'Invalid activity page size.')
+    }
+    $filter = [string](Get-GuiArg $Ctx 'filter' 'all')
+    if ($filter -cnotin @('all', 'failed', 'ok', 'synced')) { throw (New-GuiException 'bad-request' 'Invalid activity filter.') }
+    $type = [string](Get-GuiArg $Ctx 'type' 'all')
+    if ($type -cnotin @('all', 'transfer', 'removal', 'conversion')) { throw (New-GuiException 'bad-request' 'Invalid activity type.') }
+    $sort = [string](Get-GuiArg $Ctx 'sort' 'oldest')
+    if ($sort -cnotin @('oldest', 'newest')) { throw (New-GuiException 'bad-request' 'Invalid activity sort.') }
+    $before = [string](Get-GuiArg $Ctx 'before' '')
+    if ($before -and $before -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z:(?:[ef][0-9]{16}|c[0-9a-f]{32})$') {
+        throw (New-GuiException 'bad-request' 'Invalid activity boundary.')
+    }
+    $folder = [string](Get-GuiArg $Ctx 'folder' '')
+    if ($folder -and $folder -cnotmatch '^[0-9a-f]{64}$') { throw (New-GuiException 'bad-request' 'Invalid activity folder.') }
+    $currentId = [string]$run.Run.RunId
+    $latest = -not $id
+    if ($latest) { $id = $currentId }
+    $cursorRunId = [string](Get-GuiArg $Ctx 'cursorRunId' '')
+    $includeEvents = Get-GuiArg $Ctx 'events' $true
+    if ($includeEvents -isnot [bool]) { throw (New-GuiException 'bad-request' 'Invalid activity events option.') }
+    $view = Get-ActivityView -StateDir $stateDir -RunId $id -Since $since -Limit $limit -Filter $filter -Folder $folder -IncludeEvents $includeEvents -Sort $sort -Before $before -Type $type -IncludeConversions:$latest -Latest:$latest -Active:($run.Kind -eq 'active') -CursorRunId $cursorRunId
+    $view.currentRunId = $currentId
+    $view.run = $run
+    $view
+}
+
 function Invoke-GuiActionStatus {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $cfg = $Ctx.Config
@@ -520,6 +561,12 @@ function Invoke-GuiActionStatus {
     }
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
+    $conversions = @(Get-ConversionActivity $cfg.StateDir)
+    $status['ConversionActive'] = @($conversions | Where-Object Kind -eq 'active').Count -gt 0
+    $status['ConversionStamp'] = (@($conversions | ForEach-Object { $_.Id + ':' + $_.Updated + ':' + $_.Kind }) -join '|')
+    $purge = Get-LatestPurgeActivity $cfg.StateDir
+    $status['PurgeActive'] = $null -ne $purge -and $purge.Kind -eq 'active'
+    $status['PurgeStamp'] = if ($purge) { $purge.Id + ':' + $purge.Updated + ':' + $purge.Kind } else { '' }
     $status
 }
 
@@ -1059,6 +1106,24 @@ function Get-GuiFolderDeletePlan {
     @{ Raw = $raw; Target = (Join-RemotePath $Ctx.Config.Remote @($Ctx.Config.MirrorRoot, $raw)); Protected = $protected }
 }
 
+function Invoke-GuiActivityPurge {
+    param([hashtable]$Ctx, [string[]]$Arguments, [string]$Name, [bool]$Private)
+    $job = $null
+    $outcome = 'failed'
+    try { $job = New-PurgeActivity -StateDir $Ctx.Config.StateDir -Name $Name -Private $Private } catch { }
+    try {
+        $result = Invoke-Rclone -Arguments $Arguments
+        if ($null -ne $result -and $null -ne $result.ExitCode) {
+            if ($result.ExitCode -eq 0) { $outcome = 'removed' }
+            elseif ($result.ExitCode -eq 3) { $outcome = 'already-gone' }
+        }
+        return $result
+    }
+    finally {
+        try { Set-ActivityJob $job -Phase done -Outcome $outcome } catch { }
+    }
+}
+
 function Invoke-GuiFolderRemoteDelete {
     param([hashtable]$Ctx, [hashtable]$Of, [string]$ExpectedRaw)
     $plan = Get-GuiFolderDeletePlan -Ctx $Ctx -Of $Of -RequireStopped
@@ -1073,7 +1138,9 @@ function Invoke-GuiFolderRemoteDelete {
     $log = Get-GuiMigrationLogFile -Ctx $Ctx -Label 'stop-delete'
     Write-GuiLog $Ctx.Config ('Deleting {0} in PikPak' -f $plan.Target)
     $purge = [string[]](New-PurgeArgs -Target $plan.Target -LogFile $log)
-    try { $result = Invoke-Rclone -Arguments $purge }
+    try {
+        $result = Invoke-GuiActivityPurge -Ctx $Ctx -Arguments $purge -Name ([string]$Of.Tree.Entry['Name']) -Private ($Of.Tree.Kind -eq 'private')
+    }
     catch { throw (New-GuiException 'remote-failed' 'The PikPak copy could not be deleted. Try again.') }
     Write-GuiLog $Ctx.Config ('Delete of {0} ended with exit {1}' -f $plan.Target, $result.ExitCode)
     if ($result.ExitCode -ne 0 -and $result.ExitCode -ne 3) {
@@ -3024,7 +3091,7 @@ function Invoke-GuiActionPrivateDeleteRemote {
     $log = New-RunLogFile -Context @{ StateDir = $Ctx.Config.StateDir; Now = $Ctx.Now; LogCounter = 0 } -Label 'delete-encrypted'
     $purge = [string[]](New-PurgeArgs -Target $target -LogFile $log)
     Write-GuiLog $Ctx.Config ('Deleting {0} in PikPak (rclone purge, log {1})' -f $target, $log)
-    $p = Invoke-Rclone -Arguments $purge
+    $p = Invoke-GuiActivityPurge -Ctx $Ctx -Arguments $purge -Name ([string]$row.Found.Label) -Private $true
     Write-GuiLog $Ctx.Config ('Delete of {0} ended with exit {1}' -f $target, $p.ExitCode)
     if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3) {
         throw (New-GuiException 'remote-failed' "The encrypted folder couldn't be deleted in PikPak. Try again.")

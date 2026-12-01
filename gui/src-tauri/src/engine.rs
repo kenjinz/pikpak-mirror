@@ -549,6 +549,7 @@ mod tests {
         let paths: Vec<&str> = bundle.files.iter().map(|(p, _)| *p).collect();
         for needed in [
             BRIDGE_REL,
+            "scripts/lib/Activity.ps1",
             "scripts/lib/GuiActions.ps1",
             "config/mirror.config.sample.psd1",
             "config/filters.txt",

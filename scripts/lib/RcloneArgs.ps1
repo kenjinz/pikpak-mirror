@@ -118,7 +118,7 @@ function New-BisyncArgs {
         '--resilient',
         '--recover',
         '--use-json-log',
-        '--stats', '30s',
+        '--stats', '2s',
         '--stats-log-level', 'NOTICE',
         '--log-level', 'INFO',
         '--log-file', $LogFile

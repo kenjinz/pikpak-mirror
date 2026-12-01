@@ -1,0 +1,7 @@
+{"level":"info","msg":"Synching Path1 \"C:\\fixture\\pc\\\" with Path2 \"C:\\fixture\\cloud\\\"","source":"bisync/operations.go:238"}
+{"level":"info","msg":"- Path1             File was deleted                            - gone.txt","source":"bisync/deltas.go:188"}
+{"level":"info","msg":"Applying changes","source":"bisync/operations.go:381"}
+{"level":"info","msg":"- Path2             Queue delete                                - C:\\fixture\\cloud\\gone.txt","source":"bisync/deltas.go:451"}
+{"level":"info","msg":"- Path1             Do queued copies to                         - Path2","source":"bisync/deltas.go:503"}
+{"level":"info","msg":"Moved (server-side)","object":"gone.txt","objectType":"*local.Object","source":"operations/operations.go:495"}
+{"level":"info","msg":"Moved into backup dir","object":"gone.txt","objectType":"*local.Object","source":"operations/operations.go:581"}

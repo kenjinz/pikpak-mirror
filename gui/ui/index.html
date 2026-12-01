@@ -305,6 +305,30 @@
 
 </div>
 
+<aside class="activity" id="syncActivity" hidden>
+  <button class="btn activity-toggle" type="button" aria-expanded="false" aria-controls="syncActivityPanel">Sync activity</button>
+  <span class="activity-announcement" aria-live="polite"></span>
+  <section class="activity-panel" id="syncActivityPanel" aria-label="Sync activity" hidden>
+    <div class="row-actions">
+      <button type="button" class="btn btn-quiet activity-help" hidden>Repair on Home</button>
+    </div>
+    <section class="activity-current" aria-label="Current folder activity" hidden></section>
+    <section class="activity-conversion" aria-label="Folder encryption activity" hidden></section>
+    <section class="activity-removal" aria-label="Folder removal activity" hidden></section>
+    <div class="activity-tabs" role="tablist" aria-label="File activity"></div>
+    <div id="activityFilePanel" role="tabpanel" aria-labelledby="activity-tab-synced" tabindex="0">
+      <p class="activity-empty small"></p>
+      <ul class="activity-events"></ul>
+      <p class="activity-omitted small" hidden></p>
+      <p class="activity-missing-failures small" hidden></p>
+    </div>
+    <div class="row-actions activity-paging" hidden>
+      <button type="button" class="btn btn-quiet activity-prev">Previous files</button>
+      <button type="button" class="btn btn-quiet activity-next">More files</button>
+    </div>
+  </section>
+</aside>
+
 <!-- recovery key sheet: only printed, never on screen; filled just before printing and emptied afterwards -->
 <div class="key-sheet" id="keySheet" aria-hidden="true"></div>
 

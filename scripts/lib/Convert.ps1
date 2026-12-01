@@ -611,7 +611,8 @@ function Invoke-MirrorFolderConversion {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateSet('encrypted', 'plain')][string]$To,
         [switch]$DeleteOldCopy,
-        [Parameter(Mandatory)][datetime]$Now
+        [Parameter(Mandatory)][datetime]$Now,
+        $ActivityJob
     )
     $start = Get-Date
     $at = { $Now + ((Get-Date) - $start) }
@@ -625,9 +626,12 @@ function Invoke-MirrorFolderConversion {
     $sameFile = { [Convert]::ToBase64String($fileBefore) -ceq [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) }
     # Logs name the folder by its Id only (D12); a type, never an exception's text (it may hold a path).
     $idText = 'unknown'
+    $conversionOutcome = 'unchanged'
+    $conversionOldCopy = ''
     $log = { param($m) try { Write-MirrorLog -Config $cfg -Message ('Change of kind: folder Id {0} {1}' -f $idText, $m) } catch { } }
     $finish = {
         param([bool]$Changed, [string]$Message, [bool]$Deleted, [bool]$Pending)
+        Set-ConversionActivity $ActivityJob -Phase done -Outcome $conversionOutcome -OldCopy $conversionOldCopy
         $word = 'not changed'
         if ($Changed) { $word = 'changed' }
         Send-MirrorToast -Title $title -Message $Message -Config $cfg -LogMessage ('Change of kind of folder Id {0}: {1}' -f $idText, $word)
@@ -642,6 +646,7 @@ function Invoke-MirrorFolderConversion {
     catch { return (& $notChanged $_.Exception.Message) }
     $idText = [string]$plan.Id
     $name = [string]$plan.From.Name
+    Set-ConversionActivity $ActivityJob -Phase checking -Name $name
     $place = [string]$plan.OldCopyPlace
     $oldKind = [string]$plan.From.Kind
     $errs = @(Test-ConversionConfig -Config $plan.NewConfig)
@@ -675,6 +680,7 @@ function Invoke-MirrorFolderConversion {
     # 3. Last sync of every region the change touches (D11).
     $lastKeys = [string[]]@(@($plan.LastSyncKeys) | Where-Object { $_ })
     if ($lastKeys.Count -gt 0) {
+        Set-ConversionActivity $ActivityJob -Phase last-sync
         $r1 = Invoke-MirrorRun -Config $cfg -Now (& $at) -OnlyFolders $lastKeys -Scope convert
         foreach ($k in $lastKeys) {
             $why = Get-ConversionRunProblem -Result $r1 -Key $k
@@ -710,6 +716,7 @@ function Invoke-MirrorFolderConversion {
             return (& $notChanged 'the settings were changed in the meantime. Try again.')
         }
         # 5. The set-up folders inside keep their kind and are moved in PikPak (D8), not uploaded again.
+        Set-ConversionActivity $ActivityJob -Phase switching
         $done = @()
         $mlog = $null
         if (@($plan.Moves | Where-Object { $_ }).Count -gt 0) {
@@ -718,6 +725,7 @@ function Invoke-MirrorFolderConversion {
             if (-not $mv.Ok) {
                 & $log ('not changed: the folders set up inside it could not be moved in PikPak (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
                 if (-not $mv.MovedBack) {
+                    $conversionOutcome = 'attention'
                     & $log ('moving the set-up folders inside it back failed (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
                     return (& $notChanged ("the folders set up inside it couldn't be moved in PikPak ({0}), and some that were already moved couldn't be moved back. The settings were not changed, but PikPak needs sorting out: open PikPak Sync (log: {1})." -f $mv.Message, $mlog))
                 }
@@ -738,12 +746,14 @@ function Invoke-MirrorFolderConversion {
         if ($null -ne $saveErr) {
             & $log 'not changed: the new settings could not be saved'
             if ($done.Count -gt 0 -and -not (Undo-ConversionInsideMoves -Config $cfg -Moved $done -LogFile $mlog)) {
+                $conversionOutcome = 'attention'
                 & $log ('moving the set-up folders inside it back failed (log {0})' -f [IO.Path]::GetFileName([string]$mlog))
                 $saveErr += '; the folders set up inside it could not all be moved back in PikPak, open PikPak Sync to sort it out'
             }
             return (& $notChanged ('the new settings could not be saved ({0}).' -f $saveErr))
         }
         $switched = $true
+        Set-ConversionActivity $ActivityJob -Phase switching -Switched
         $newKindWord = 'synced'
         if ($plan.NewKind -eq 'private') { $newKindWord = 'encrypted' }
         & $log ('switched to {0}' -f $newKindWord)
@@ -802,6 +812,7 @@ function Invoke-MirrorFolderConversion {
                 $recorded = $true
             }
             Save-MirrorState -StateDir $newCfg.StateDir -State $state
+            if ($recorded) { Set-ConversionActivity $ActivityJob -Phase switching -OldCopy pending }
             if ($forgot -gt 0) { & $log ('forgot {0} item(s) of its old sync state' -f $forgot) }
             if ($recorded) { & $log 'old copy recorded: deleted once the new copy is verified' }
             $cleaned = $true
@@ -834,19 +845,23 @@ function Invoke-MirrorFolderConversion {
     $newKeys = [string[]]@(@($plan.NewSyncKeys) | Where-Object { $_ })
     # what the first sync's step 5b did with the old copies (Invoke-PendingOldCopyDeletes result; $null: unknown)
     $oldCopies = $null
+    $firstSynced = $false
     if (-not $cleaned) {
         # The old state was not cleared: a run now could treat the folder with stale state. It waits for the next sync.
         $syncText = 'The first {0} sync did not run because the old sync state could not be cleared; it runs at the next sync.' -f $kindWord
     }
     else {
         try {
+            Set-ConversionActivity $ActivityJob -Phase first-sync
             if ($null -eq $newCfg) { $newCfg = Get-MirrorConfig -Path $ConfigPath }
             $syncText = 'It was synced in its new form.'
+            $firstSynced = $newKeys.Count -eq 0
             if ($newKeys.Count -gt 0) {
                 $r2 = Invoke-MirrorRun -Config $newCfg -Now (& $at) -OnlyFolders $newKeys -Scope convert
                 if ($null -ne $r2 -and $null -ne $r2.PSObject.Properties['OldCopies']) { $oldCopies = $r2.OldCopies }
                 $probs = @(@(foreach ($k in $newKeys) { Get-ConversionRunProblem -Result $r2 -Key $k }) | Where-Object { $null -ne $_ })
                 $noErr = @(@($r2.Errors) | Where-Object { $_ }).Count -eq 0
+                $firstSynced = $probs.Count -eq 0
                 if ($probs.Count -eq 0) { $syncText = 'It was synced in its new form.' }
                 elseif (@($r2.Skipped) -contains 'locked') { $syncText = ('The first {0} sync did not run (a sync is running); it runs at the next sync.' -f $kindWord) }
                 elseif (@($r2.Skipped) -contains 'budget' -and $noErr) { $syncText = 'Its upload continues at the next syncs (transfer limit).' }
@@ -861,6 +876,7 @@ function Invoke-MirrorFolderConversion {
 
     # The old copy, from the state after the first sync: still recorded = pending; gone = deleted only when the first
     # sync's step 5b says it deleted this folder's old copy (a guard or a missing place drops a record unpurged).
+    Set-ConversionActivity $ActivityJob -Phase finishing
     $deleted = $false
     $pending = $false
     $gone = $false
@@ -905,6 +921,10 @@ function Invoke-MirrorFolderConversion {
     $parts.Add($copyText)
     foreach ($p in $problems) { $parts.Add($p) }
     $parts.Add($syncText)
+    $conversionOutcome = if ($firstSynced -and $null -eq $markerProblem -and $problems.Count -eq 0) { 'changed' } else { 'follow-up' }
+    if ($gone -or ($DeleteOldCopy -and -not $pending -and -not $deleted)) { $conversionOutcome = 'follow-up' }
+    $conversionOldCopy = if ($deleted) { 'removed' } elseif ($pending) { 'pending' }
+        elseif ($DeleteOldCopy) { 'unverified' } else { 'kept' }
     & $finish $true ($parts.ToArray() -join ' ') $deleted $pending
 }
 

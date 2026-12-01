@@ -31,8 +31,97 @@ function Get-TransferredBytesFromLog {
     return [long][Math]::Max($statsBytes, $copiedBytes)
 }
 
+function Read-ActivityLines {
+    # Byte offsets make paging and tailing independent of StreamReader read-ahead.
+    param([string]$Path, [long]$Offset, [scriptblock]$OnLine)
+    $stream = $null
+    try {
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $end = $stream.Length
+        if ($Offset -lt 0 -or $Offset -gt $end) { return $Offset }
+        $stream.Position = $Offset
+        $buffer = [byte[]]::new(65536)
+        $pending = $null
+        $discard = $false
+        while ($stream.Position -lt $end) {
+            $base = $stream.Position
+            $count = $stream.Read($buffer, 0, [int][Math]::Min($buffer.Length, $end - $base))
+            if ($count -eq 0) { break }
+            $from = 0
+            while ($from -lt $count) {
+                $lf = [Array]::IndexOf($buffer, [byte]10, $from, ($count - $from))
+                $to = if ($lf -lt 0) { $count } else { $lf }
+                if (-not $discard) {
+                    # Decode only complete lines, including a multibyte sequence split across reads.
+                    if ($lf -ge 0 -and -not $pending) {
+                        $line = [Text.Encoding]::UTF8.GetString($buffer, $from, ($to - $from)).TrimEnd([char]13)
+                    }
+                    else {
+                        if (-not $pending) { $pending = [IO.MemoryStream]::new() }
+                        $pending.Write($buffer, $from, ($to - $from))
+                        if ($pending.Length -gt 524288) { $discard = $true }
+                        elseif ($lf -ge 0) { $line = [Text.Encoding]::UTF8.GetString($pending.ToArray()).TrimEnd([char]13) }
+                    }
+                }
+                if ($lf -lt 0) { break }
+                $Offset = $base + $lf + 1
+                if (-not $discard -and -not (& $OnLine $line $Offset)) { return $Offset }
+                $pending = $null
+                $discard = $false
+                $from = $lf + 1
+            }
+        }
+    }
+    catch [IO.FileNotFoundException] { }
+    catch [IO.DirectoryNotFoundException] { }
+    finally { if ($null -ne $stream) { $stream.Dispose() } }
+    return $Offset
+}
+
+function Start-RcloneTracked {
+    param([string]$Executable, [string[]]$Arguments, [string]$LogFile, [scriptblock]$OnProgress, [scriptblock]$OnProgressTick)
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo.FileName = $Executable
+    $process.StartInfo.Arguments = ($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' '
+    $process.StartInfo.UseShellExecute = $false
+    $process.StartInfo.WorkingDirectory = (Get-Location).ProviderPath
+    $process.StartInfo.CreateNoWindow = $true
+    $process.StartInfo.RedirectStandardOutput = $true
+    $process.StartInfo.RedirectStandardError = $true
+    $offset = 0L
+    $tracking = @{ Enabled = $true }
+    try {
+        $null = $process.Start()
+        $stdout = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        do {
+            $exited = $process.WaitForExit(900)
+            if ($tracking.Enabled) {
+                try {
+                    $offset = Read-ActivityLines -Path $LogFile -Offset $offset -OnLine {
+                        param($line, $next)
+                        try { $obj = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+                        catch { return $true }
+                        try { if ($null -ne $obj) { $null = & $OnProgress $obj } }
+                        catch { $tracking.Enabled = $false; return $false }
+                        return $true
+                    }
+                }
+                catch { $tracking.Enabled = $false }
+            }
+            # Publish pending activity even when rclone is quiet. This also runs after the final drain.
+            if ($OnProgressTick) {
+                try { $null = & $OnProgressTick }
+                catch { }
+            }
+        } until ($exited)
+        return $process.ExitCode
+    }
+    finally { $process.Dispose() }
+}
+
 function Invoke-Rclone {
-    param([Parameter(Mandatory)][string[]]$Arguments)
+    param([Parameter(Mandatory)][string[]]$Arguments, [scriptblock]$OnProgress, [scriptblock]$OnProgressTick)
     $logFile = $null
     $i = [array]::IndexOf($Arguments, '--log-file')
     if ($i -ge 0 -and ($i + 1) -lt $Arguments.Count) { $logFile = $Arguments[$i + 1] }
@@ -46,8 +135,19 @@ function Invoke-Rclone {
     $global:LASTEXITCODE = 0
     $exit = 0
     try {
-        & rclone @Arguments | Out-Null
-        $exit = [int]$global:LASTEXITCODE
+        $exe = $null
+        if ($OnProgress -and $logFile) {
+            $command = Get-Command rclone -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($command -and $command.CommandType -eq 'Application') { $exe = $command.Source }
+        }
+        if ($exe) {
+            $exit = Start-RcloneTracked -Executable $exe -Arguments $Arguments -LogFile $logFile -OnProgress $OnProgress -OnProgressTick $OnProgressTick
+            $global:LASTEXITCODE = $exit
+        }
+        else {
+            & rclone @Arguments | Out-Null
+            $exit = [int]$global:LASTEXITCODE
+        }
     } catch [System.Management.Automation.CommandNotFoundException] {
         $exit = 127
     }

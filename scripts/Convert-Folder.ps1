@@ -19,11 +19,19 @@ if ([string]::IsNullOrEmpty($ConfigPath)) {
 }
 
 $config = $null
+$activityJob = $null
 try {
     $config = Get-MirrorConfig -Path $ConfigPath
-    $result = Invoke-MirrorFolderConversion -ConfigPath $ConfigPath -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy -Now (Get-Date)
+    $activityName = ($Path.TrimEnd([char[]]@('/', '\')) -split '[\\/]')[-1]
+    $activityJob = New-ConversionActivity -StateDir $config.StateDir -Name $activityName -To $To -DeleteOldCopy ([bool]$DeleteOldCopy)
+    $result = Invoke-MirrorFolderConversion -ConfigPath $ConfigPath -Path $Path -To $To -DeleteOldCopy:$DeleteOldCopy -Now (Get-Date) -ActivityJob $activityJob
 }
 catch {
+    if ($null -ne $activityJob) {
+        $outcome = if ($activityJob.Data.Switched) { 'follow-up' }
+            elseif ($activityJob.Data.Phase -eq 'switching') { 'attention' } else { 'unchanged' }
+        Set-ConversionActivity $activityJob -Phase done -Outcome $outcome
+    }
     # The toast names the folder; the log keeps only the exception's type (an encrypted folder's path or name must
     # never reach the log).
     $text = 'Changing {0} stopped: {1}' -f $Path, $_.Exception.Message

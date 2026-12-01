@@ -391,6 +391,7 @@ function Invoke-MirrorRun {
     if ($Scope) { $scopeName = $Scope }
     elseif ($partial) { $scopeName = 'some' }
     $runStatus = $null
+    $activity = $null
     $runTokens = @{}
     $state = $null
     $index = $null
@@ -398,6 +399,9 @@ function Invoke-MirrorRun {
     try {
         $runStatus = New-RunStatus -Started $Now -Scope $scopeName
         $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+        if ($null -ne $runStatus) {
+            $activity = New-ActivityJournal -StateDir $Config.StateDir -RunId $runStatus.RunId -Started $runStatus.Started
+        }
         # A *.lck left in the bisync workdir is from an interrupted run: we hold the only lock.
         $null = Clear-StaleBisyncLocks -Config $Config
         # 2. State and config validation.
@@ -510,6 +514,10 @@ function Invoke-MirrorRun {
                 })
                 $runStatus.Phase = 'reconciling'
                 $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
+                foreach ($folder in $folders) {
+                    Register-ActivityFolder $activity $runTokens[[string]$folder.StateKey] $folder.Name (Test-FolderLogEncrypted -Folder $folder)
+                }
+                Save-ActivityJournal $activity -Force
             }
             catch {
                 # Token generation is for reporting only.
@@ -579,6 +587,7 @@ function Invoke-MirrorRun {
                 $skipped.Add($key)
                 & $addIssue $name 'crypt-names-failed' $msg $null $isPrivate
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
+                Complete-ActivityFolder $activity $token 'failed' $msg
                 continue
             }
             # It has no place in PikPak at all (an encrypted folder at a drive root): nothing is synced.
@@ -589,6 +598,7 @@ function Invoke-MirrorRun {
                 $skipped.Add($key)
                 & $addIssue $name 'place-invalid' $msg $null $isPrivate
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
+                Complete-ActivityFolder $activity $token 'failed' $msg
                 continue
             }
             if (-not (Test-Path -LiteralPath $folder.Local -PathType Container)) {
@@ -599,6 +609,7 @@ function Invoke-MirrorRun {
                 $skipped.Add($key)
                 & $addIssue $name 'folder-missing' $msg $null $isPrivate
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'skipped'
+                Complete-ActivityFolder $activity $token 'skipped' $msg
                 continue
             }
             # The folder at its path is not (or may not be) the one that was set up (Test-FolderIdReadOnly, checked
@@ -610,6 +621,7 @@ function Invoke-MirrorRun {
                 $errors.Add($problem.Message)
                 & $addIssue $name $problem.Kind $problem.Message $null $isPrivate
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
+                Complete-ActivityFolder $activity $token 'failed' $problem.Message
                 continue
             }
             # The reconcile pass could not settle it (a listing, ID, search or move problem): no bisync this run, its
@@ -625,10 +637,12 @@ function Invoke-MirrorRun {
                 }
                 & $addIssue $name $s.Kind $s.Message $s.Log $isPrivate
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome 'failed'
+                Complete-ActivityFolder $activity $token 'failed' $s.Message
                 continue
             }
             if ($remaining -le 0) { $stopped = $true; break }
             $folderOutcome = 'failed'
+            $msg = $null
             if ($token) {
                 $runStatus.Current = $token
                 $null = Write-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus
@@ -651,6 +665,7 @@ function Invoke-MirrorRun {
                 if ($hasId) {
                     $problem = Test-FolderIdBeforeSync -Folder $folder -PairState $ps -AllFolders $all -Now $Now
                     if ($null -ne $problem) {
+                        $msg = $problem.Message
                         & $notify $key $problem.Kind $problem.Message
                         $errors.Add($problem.Message)
                         & $addIssue $name $problem.Kind $problem.Message $null $isPrivate
@@ -679,6 +694,7 @@ function Invoke-MirrorRun {
                     $mlog = New-RunLogFile -Context $ctx -Label ('marker-' + $labelName)
                     $problem = Test-RemoteFolderIdBeforeSync -Folder $folder -LogFile $mlog
                     if ($null -ne $problem) {
+                        $msg = $problem.Message
                         $ilog = $null
                         $emsg = $problem.Message
                         if ($problem.Kind -eq 'other') { $ilog = $mlog; $emsg = '{0} ({1})' -f $problem.Message, $mlog }
@@ -735,7 +751,13 @@ function Invoke-MirrorRun {
                     }
                 }
                 $log = New-RunLogFile -Context $ctx -Label ('bisync-' + $labelName)
-                $r = Invoke-Rclone -Arguments @(New-BisyncArgs -Config $Config -Folder $folder -FiltersFile $filter.Path -Date $Now `
+                $activityArgs = @{}
+                if ($activity -and $token) {
+                    Start-ActivityFolder $activity $token $name (Test-FolderLogEncrypted -Folder $folder)
+                    $activityArgs.OnProgress = { param($obj) Update-ActivityFromLogObject $activity $token $obj }
+                    $activityArgs.OnProgressTick = { Save-ActivityFailures $activity }
+                }
+                $r = Invoke-Rclone @activityArgs -Arguments @(New-BisyncArgs -Config $Config -Folder $folder -FiltersFile $filter.Path -Date $Now `
                         -BudgetBytes $remaining -Resync:$resync -LogFile $log)
                 if ($r.ExitCode -eq 0) {
                     $folderOutcome = 'synced'
@@ -832,6 +854,8 @@ function Invoke-MirrorRun {
             }
             finally {
                 Complete-RunFolder -StateDir $Config.StateDir -Snapshot $runStatus -Token $token -Outcome $folderOutcome
+                $activityReason = if ($folderOutcome -eq 'failed') { $msg } else { '' }
+                Complete-ActivityFolder $activity $token $folderOutcome $activityReason
             }
         }
         if ($stopped) {
@@ -995,6 +1019,7 @@ function Invoke-MirrorRun {
             throw
         }
         finally {
+            Complete-ActivityRun $activity $snapshotResult
             try { Complete-RunStatus -StateDir $Config.StateDir -Snapshot $runStatus -Result $snapshotResult }
             finally { Exit-MirrorLock -Handle $lock }
         }

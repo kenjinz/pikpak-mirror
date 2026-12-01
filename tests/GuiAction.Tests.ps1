@@ -2719,6 +2719,9 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.data.deleted | Should -BeTrue
             Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq "pikpak:PC-Mirror/$raw" }
             Should -Invoke Write-GuiLog -Times 0 -ParameterFilter { $Message -match '(?<!enc-)Photos|Inner' }
+            $job = Get-LatestPurgeActivity (Join-Path $s.Root 'state')
+            $job.Outcome | Should -BeExactly 'removed'
+            $job.Private | Should -BeTrue
         }
         It 'private.deleteRemote deletes a folder that is stopped through the folder above it' {
             $s = New-TestSetup -Private -Tree
@@ -5444,6 +5447,11 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
             (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
             [IO.File]::ReadAllText($file) | Should -BeExactly 'keep'
             Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq $target }
+            $view = Invoke-Req (New-Req 'activity.get' @{ filter = 'synced'; sort = 'newest'; type = 'removal' }) $s.Path
+            $view.data.events.Count | Should -Be 1
+            $view.data.events[0].Path | Should -BeExactly 'Docs'
+            $view.data.events[0].Scope | Should -BeExactly 'folder'
+            $view.data.events[0].Outcome | Should -BeExactly 'removed'
         }
         It 'refuses an independently configured equal or enclosing PikPak path before saving' -ForEach @(
             @{ Nested = $false }, @{ Nested = $true }
@@ -5544,6 +5552,7 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
             [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
             Should -Invoke Invoke-Rclone -Times 0 -Exactly
             Should -Invoke Invoke-GuiRclone -Times 0 -Exactly
+            Get-LatestPurgeActivity (Join-Path $s.Root 'state') | Should -BeNullOrEmpty
         }
         It 'reports a saved stop after purge failure and returns already gone when the guarded retry finds it gone' {
             $s = New-TestSetup -Tree
@@ -5555,11 +5564,44 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
             $r.data.remote.deleted | Should -BeFalse
             $r.data.remote.error | Should -Not -BeNullOrEmpty
             (Get-TestEntry $s 'Docs').Stopped | Should -BeTrue
+            (Get-LatestPurgeActivity (Join-Path $s.Root 'state')).Outcome | Should -BeExactly 'failed'
             $script:stopPurgeExit = 3
             $retry = Invoke-Req (New-Req 'folders.deleteRemote' @{ name = 'Docs' }) $s.Path
             $retry.ok | Should -BeTrue
             $retry.data.alreadyGone | Should -BeTrue
             Should -Invoke Invoke-Rclone -Times 2 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' }
+            $removal = @{ filter = 'all'; sort = 'newest'; type = 'removal' }
+            $view = (Invoke-Req (New-Req 'activity.get' $removal) $s.Path).data
+            $view.events.Count | Should -Be 1
+            $view.events[0].Outcome | Should -BeExactly 'already-gone'
+            $removal.filter = 'synced'
+            (Invoke-Req (New-Req 'activity.get' $removal) $s.Path).data.events.Count | Should -Be 0
+        }
+        It 'exposes an active folder purge before rclone returns and records a thrown purge as failed' {
+            $s = New-TestSetup -Tree
+            $script:purgeFixtureState = Join-Path $s.Root 'state'
+            $script:purgeDuringCall = $null
+            Mock Invoke-Rclone {
+                $ctx = @{ Config = @{ StateDir = $script:purgeFixtureState }; Args = @{ sort = 'newest'; type = 'removal' } }
+                $script:purgeDuringCall = Invoke-GuiActionActivityGet -Ctx $ctx
+                throw 'raw failure detail that must not be in activity'
+            } -ParameterFilter { $Arguments[0] -eq 'purge' }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs'; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $script:purgeDuringCall.purge.Kind | Should -BeExactly 'active'
+            $script:purgeDuringCall.purge.Phase | Should -BeExactly 'deleting'
+            $script:purgeDuringCall.events.Count | Should -Be 0
+            $job = Get-LatestPurgeActivity $script:purgeFixtureState
+            $job.Outcome | Should -BeExactly 'failed'
+            ($job | ConvertTo-Json) | Should -Not -Match 'raw failure detail|PC-Mirror|pikpak:'
+        }
+        It 'does not journal stop alone or a refused deletion' {
+            $s = New-TestSetup -Tree
+            (Invoke-Req (New-Req 'folders.deleteRemote' @{ name = 'Docs' }) $s.Path).error.code | Should -BeExactly 'refused'
+            (Invoke-Req (New-Req 'folders.stop' @{ name = 'Docs' }) $s.Path).ok | Should -BeTrue
+            Get-LatestPurgeActivity (Join-Path $s.Root 'state') | Should -BeNullOrEmpty
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
         }
     }
     It 'folders.stop of an encrypted folder inside a synced one writes its missing encrypted ID file' {

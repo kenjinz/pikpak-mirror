@@ -3,7 +3,7 @@
 // setup.js (and restore.js for an earlier install's folders); Settings lives in settings.js.
 // No inline handlers (the CSP blocks them): every handler is attached with addEventListener.
 
-import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPreviewAll } from './bridge.js';
+import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPreviewAll, watchPurgeRequests } from './bridge.js';
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
 import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, chooseSameId } from './folders.js';
 import {
@@ -12,6 +12,7 @@ import {
   attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
+import { canStartSync, initSyncActivity } from './activity.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
@@ -162,6 +163,24 @@ const home = {
 };
 
 const isRunning = () => !!home.status && (home.status.SyncRunning || home.status.Situation === 'running');
+const syncActivity = initSyncActivity($('#syncActivity'), {
+  onExpand: () => { if (isRunning()) pollSoon(); },
+  getFolderEligibility: token => {
+    if (home.error) return null;
+    const row = statusRows().find(folder => folder.RunToken === token);
+    if (!row) return null;
+    return {
+      available: !row.Paused && !row.Stopped && !row.Missing && !ID_ISSUES.includes(row.IssueKind),
+      repair: ['needs-repair', 'delete-safety', 'stuck-upload'].includes(row.IssueKind),
+      canRepair: canRepair(row) && !row.Paused && !row.Stopped && !row.Missing
+    };
+  },
+  onFolderHelp: token => {
+    go('home');
+    const row = statusRows().find(folder => folder.RunToken === token);
+    if (row) revealFolder(row);
+  }
+});
 
 function showHome() {
   renderHome();
@@ -196,17 +215,21 @@ function pollStatus() {
       const pending = resolvePendingRun(home.pendingRun, home.error ? null : home.status, home.lastPoll);
       if (pending !== 'starting') {
         home.pendingRun = null;
-        if (pending === 'timeout') say('homeMsg', "PikPak Sync couldn't confirm that the sync started. Check the status or try again.", 'problem');
+        if (pending === 'timeout') {
+          const message = "PikPak Sync couldn't confirm that the sync started. Check the status or try again.";
+          say('homeMsg', message, 'problem');
+        }
       }
     }
     if (app.current === 'home') renderHome();
+    syncActivity.refresh(home.status, home.pendingRun);
     updateTray();
   })().finally(() => {
     home.inflight = null;
     if (home.again) { home.again = false; pollStatus(); return; }
-    const fast = isRunning() || Date.now() < home.fastUntil;
+    const fast = isRunning() || home.status?.ConversionActive || Date.now() < home.fastUntil;
     clearTimeout(home.timer);
-    home.timer = setTimeout(pollStatus, home.pendingRun ? 3000 : fast ? 10000 : 60000);
+    home.timer = setTimeout(pollStatus, home.pendingRun || (fast && !document.hidden && syncActivity.expanded) ? 3000 : fast ? 10000 : 60000);
   });
   return home.inflight;
 }
@@ -216,6 +239,7 @@ function pollSoon() {
   clearTimeout(home.timer);
   home.timer = setTimeout(pollStatus, 3000);
 }
+watchPurgeRequests(syncActivity.onPurgeRequest);
 
 function onWindowBack() {
   if (home.started && Date.now() - home.lastPoll > 3000) pollStatus();
@@ -275,7 +299,7 @@ function renderStatusBlock() {
       actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'sign-in', text: 'Sign in again', onclick: () => go('setup', { signin: true }) }));
     } else if (s.Situation === 'config-error') {
       actions.push(h('button', { class: 'btn btn-primary', 'data-focus-key': 'settings', text: 'Open settings', onclick: () => go('settings') }));
-    } else if (!isRunning()) {
+    } else if (canStartSync(s, home.pendingRun, home.error)) {
       const broken = asList(s.Folders).find(canRepair);
       if (s.Situation === 'attention' && broken) {
         actions.push(h('button', { class: 'btn', 'data-focus-key': 'repair', text: 'Repair ' + broken.Name, onclick: () => repairFolder(broken) }));
@@ -303,25 +327,29 @@ function renderBackupNote() {
 }
 
 async function backUpNow() {
-  if (home.pendingRun) return;
+  if (!canStartSync(home.status, home.pendingRun, home.error)) return;
   const request = startPendingRun(home.error ? null : home.status, Date.now());
   home.pendingRun = request;
   say('homeMsg', '');
+  syncActivity.refresh(home.status, home.pendingRun);
   renderStatusBlock();
   pollSoon();
   try {
     const result = await call('sync.start');
     if (result?.started === false && home.pendingRun === request) {
       home.pendingRun = null;
-      say('homeMsg', asList(result.preview).join(' '), 'quiet');
+      const message = asList(result.preview).join(' ');
+      say('homeMsg', message, 'quiet');
     }
   } catch (e) {
     if (!e?.timedOut && home.pendingRun === request) {
       home.pendingRun = null;
-      say('homeMsg', messageOf(e, "The sync couldn't start. Try again."), 'problem');
+      const message = messageOf(e, "The sync couldn't start. Try again.");
+      say('homeMsg', message, 'problem');
     }
   } finally {
     if (app.current === 'home') renderStatusBlock();
+    syncActivity.refresh(home.status, home.pendingRun);
   }
 }
 

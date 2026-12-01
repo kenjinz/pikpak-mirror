@@ -14,6 +14,17 @@ const TIMED_OUT = Object.freeze({
 
 // Preview mode (app started with --preview-setup): every call asks for a preview.
 let previewAll = false;
+let refreshAfterPurge;
+
+// Read-side polling hint only. The Activity journal determines whether deletion actually started.
+export function watchPurgeRequests(refresh) {
+  refreshAfterPurge = refresh;
+}
+
+function requestPurgeRefresh(delta) {
+  try { refreshAfterPurge?.(delta); }
+  catch { /* UI polling must not affect the purge. */ }
+}
 
 // Actions that change the config: once one has worked (not under preview), the folder list backup in PikPak is
 // brought up to date in the background (backup.push uploads only when the list changed).
@@ -54,12 +65,17 @@ export function invoke(cmd, args = {}) {
 export async function callFull(action, args = {}, { preview } = {}) {
   let envelope;
   const asPreview = preview === true || previewAll;
+  const purge = !asPreview && (action === 'folders.deleteRemote' || action === 'private.deleteRemote' ||
+    (action === 'folders.stop' && args?.deleteRemote === true));
+  if (purge) requestPurgeRefresh(1);
   try {
     envelope = await invoke('gui_action', { action, args: args || {}, preview: asPreview });
   } catch (e) {
     // The rejection is the Rust side's own text ("internal: ..."), never the request or its secrets.
     console.error('gui_action ' + action + ' failed:', e);
     throw e === 'internal: timed out' ? { ...TIMED_OUT } : { ...HELPER_FAILED };
+  } finally {
+    if (purge) requestPurgeRefresh(-1);
   }
   if (envelope && envelope.ok === true) {
     if (!asPreview && PUSH_AFTER.has(action)) pushBackup();

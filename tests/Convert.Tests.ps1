@@ -1289,7 +1289,8 @@ Describe 'Invoke-MirrorFolderConversion' {
         [void]$script:pk.Add($keptFrom)
         $before = [IO.File]::ReadAllBytes($j.Path)
         Mock Save-MirrorConfig { @('disk full') }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $job = New-ConversionActivity -StateDir $j.Cfg.StateDir -Name 'Docs' -To encrypted -DeleteOldCopy $true
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now -ActivityJob $job
         $r.Changed | Should -BeFalse
         $r.Message | Should -BeExactly 'Docs was not changed: the new settings could not be saved (disk full).'
         $m = @(Get-Moves)
@@ -1298,6 +1299,9 @@ Describe 'Invoke-MirrorFolderConversion' {
         $script:pk.Contains($keptFrom) | Should -BeTrue
         [IO.File]::ReadAllBytes($j.Path) | Should -Be $before
         $script:runs.Count | Should -Be 1
+        $activity = @(Get-ConversionActivity $j.Cfg.StateDir)[0]
+        $activity.Outcome | Should -Be 'unchanged'
+        $activity.Switched | Should -BeFalse
     }
 
     It 'a missing source in PikPak (never synced) is no failure' {
@@ -1340,7 +1344,8 @@ Describe 'Invoke-MirrorFolderConversion' {
     It 'a failed marker write: changed, but no pending old copy, and the message names the file' {
         $j = New-Job -Pairs @(@{ Name = 'Docs'; Dir = 'Docs' })
         Mock Write-FolderMarker { throw (New-Object UnauthorizedAccessException 'denied') }
-        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
+        $job = New-ConversionActivity -StateDir $j.Cfg.StateDir -Name 'Docs' -To encrypted -DeleteOldCopy $true
+        $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now -ActivityJob $job
         $r.Changed | Should -BeTrue
         $r.OldCopyPending | Should -BeFalse
         $r.OldCopyDeleted | Should -BeFalse
@@ -1350,6 +1355,10 @@ Describe 'Invoke-MirrorFolderConversion' {
         ($script:logs -join "`n") | Should -Match 'UnauthorizedAccessException'
         ($script:logs -join "`n") | Should -Not -Match ([regex]::Escape($script:root))
         $script:runs.Count | Should -Be 2
+        $activity = @(Get-ConversionActivity $j.Cfg.StateDir)[0]
+        $activity.Outcome | Should -Be 'follow-up'
+        $activity.Switched | Should -BeTrue
+        $activity.OldCopy | Should -Be 'unverified'
     }
 
     It 'records the pending old copy with the old raw place, and drops one at the new place (changed back)' {

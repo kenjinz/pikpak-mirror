@@ -56,6 +56,25 @@ h4.section { font-size:14px; font-weight:600; margin:1.1rem 0 .4rem; }
 .msg.done { color:var(--teal); font-weight:600; }
 .msg.problem { background:var(--warn-soft); color:var(--warn); border-radius:6px; padding:.55rem .75rem; }
 
+/* Sync activity */
+.activity { position:fixed; z-index:6; inset:auto .9rem .9rem auto; display:flex; flex-direction:column-reverse; align-items:flex-end; gap:.4rem; max-inline-size:calc(100vw - 1.8rem); }
+.activity-toggle { max-inline-size:min(520px, 100%); border-radius:999px; box-shadow:0 2px 10px var(--shadow); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.activity-panel { inline-size:min(380px, calc(100vw - 1.8rem)); max-block-size:60vh; overflow:auto; padding:.8rem; border:1px solid var(--field-line); border-radius:10px; background:var(--paper); box-shadow:0 4px 18px var(--shadow); overflow-wrap:anywhere; }
+.activity-panel ul { list-style:none; margin:0; padding:0; }
+.activity-panel li { padding:.4rem 0; }
+.activity-panel li + li { border-top:1px solid var(--line); }
+.activity-current, .activity-conversion, .activity-removal { margin-top:.4rem; padding:.4rem 0; }
+.activity-current .activity-files { margin-top:.3rem; padding-inline-start:.65rem; }
+.activity-panel progress { inline-size:100%; block-size:.5rem; accent-color:var(--teal); }
+.activity-tabs { display:flex; gap:.3rem; border-top:1px solid var(--line); margin-top:.4rem; padding-top:.3rem; }
+.activity-tabs [aria-selected=true] { background:var(--teal-soft); }
+.activity-announcement { position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%); }
+@media (prefers-reduced-motion:reduce) {
+  .activity-panel progress:indeterminate { appearance:none; border:0; border-radius:999px; background:var(--track); }
+  .activity-panel progress:indeterminate::-webkit-progress-inner-element { display:none; }
+}
+@media print { .activity { display:none; } }
+
 /* welcome (setup) */
 .promises { list-style:none; padding:0; margin:0 0 1.25rem; display:flex; flex-direction:column; gap:.5rem; }
 .promises li { background:var(--paper); border:1px solid var(--line); border-radius:8px; padding:.6rem .85rem; }

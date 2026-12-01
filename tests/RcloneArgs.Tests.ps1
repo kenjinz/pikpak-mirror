@@ -53,7 +53,7 @@ Describe 'New-BisyncArgs' {
             @('--filters-file', 'C:\State\filters\Music.txt'),
             @('--workdir', 'C:\State\PikPakMirror\bisync'),
             @('--max-lock', '2h'),
-            @('--stats-log-level', 'NOTICE'), @('--stats', '30s'),
+            @('--stats-log-level', 'NOTICE'), @('--stats', '2s'),
             @('--log-file', 'C:\logs\run.log')
         )
         foreach ($p in $pairs) {
@@ -173,7 +173,7 @@ Describe 'New-BisyncArgs keeps a pair unchanged' {
             '--backup-dir1', 'D:\.pikpak-holding\2026-10-24\Music', '--backup-dir2', 'pikpak:PC-Holding/2026-10-24/Music',
             '--max-transfer', '8589934592B', '--cutoff-mode', 'cautious', '--bwlimit', '18:00,2M:off 23:00,off',
             '--filters-file', 'C:\State\filters\Music.txt', '--ignore-case', '--workdir', 'C:\State\PikPakMirror\bisync',
-            '--max-lock', '2h', '--check-access', '--resilient', '--recover', '--use-json-log', '--stats', '30s',
+            '--max-lock', '2h', '--check-access', '--resilient', '--recover', '--use-json-log', '--stats', '2s',
             '--stats-log-level', 'NOTICE', '--log-level', 'INFO', '--log-file', 'C:\logs\run.log',
             # Added on purpose for every synced folder (a pair's identity now hashes its RemotePath, see Get-FolderIdentity).
             '--exclude-if-present', '.pikpak-encrypted.json', '--resync')

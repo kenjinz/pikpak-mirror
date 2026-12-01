@@ -2,6 +2,24 @@
 
 Last updated 2026-11-28. Read this first when you pick the project up again.
 
+## Sync Activity
+
+The desktop panel shows the current folder's phase and measured progress for its active files. The comparison
+phase has no reliable total. Synced, Failed, and All show recent transfers, confirmed removals, and folder
+encryption changes. The type selector filters the latest view, and Repair on Home links to the affected
+folder when available. An empty sync leaves the most recent file activity visible.
+
+The engine keeps ten runs of local snapshots and file events under `StateDir\activity`. Each run keeps
+up to 2,000 successful file events and 1,000 observed error events. A separate snapshot holds up to
+1,000 unresolved failures. A matching successful copy clears its unresolved failure. The panel reports
+history truncation and additional errors it could not track. Encrypted folders' readable filenames in
+the panel come from this local history. The latest view also includes recent conversion jobs, with up to
+20 shown from separate local snapshots under `activity\convert`. These show the job's actual phase,
+whether the folder settings switched, and the known status of old-copy cleanup.
+
+Explicit PikPak folder removal shows an indeterminate folder-level job and its confirmed outcome.
+The latest such job appears with the file history and remains visible after an empty sync.
+
 ## The folder tree (branch `mirror-tree`, not merged yet)
 
 Design: [the spec](superpowers/specs/2026-11-22-mirror-tree-design.md); decisions in the part 1-3 carry-over notes
