@@ -398,6 +398,25 @@ Describe 'Backup: privacy of pairs inside encrypted folders' {
         @($cfg.PrivatePaths).Count | Should -Be 1
     }
 
+    It 'restores OwnRegion from both readable and encrypted folder lists' {
+        $raw = New-NestedConfig
+        $raw.Pairs[0].OwnRegion = $true
+        $raw.Pairs[1].OwnRegion = $true
+        $raw.PrivatePaths[0].OwnRegion = $true
+        $raw.PrivatePaths[0].Id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        $docs = ConvertTo-BackupDocuments -RawConfig $raw -Now $script:Now
+        $plain = ConvertFrom-BackupText -Text $docs.Plain -Kind plain
+        $encrypted = ConvertFrom-BackupText -Text $docs.Encrypted -Kind encrypted
+        $restored = New-RestoreConfig -Settings $plain.Config -Pairs @($plain.Config.Pairs) -PrivatePaths @($encrypted.PrivatePaths) -EncryptedPairs @($encrypted.Pairs) `
+            -Defaults @{} -PathExists { $true }
+        ($restored.Pairs | Where-Object Name -eq 'P').OwnRegion | Should -BeTrue
+        ($restored.Pairs | Where-Object Name -eq 'B').OwnRegion | Should -BeTrue
+        $restored.PrivatePaths[0].OwnRegion | Should -BeTrue
+        ($restored.Pairs | Where-Object Name -eq 'Music').ContainsKey('OwnRegion') | Should -BeFalse
+        $guiEntries = Get-GuiRestoreEntries -Ctx @{ Args = @{ entries = $encrypted.PrivatePaths } }
+        $guiEntries[0].OwnRegion | Should -BeTrue
+    }
+
     It 'restores from the readable backup alone without the pair' {
         $docs = ConvertTo-BackupDocuments -RawConfig (New-NestedConfig) -GlobalFilters '' -Now $script:Now -PcName 'A' -AppVersion '1'
         $p = ConvertFrom-BackupText -Text $docs.Plain -Kind plain

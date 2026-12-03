@@ -410,15 +410,16 @@ function Get-EncryptedNameBatch {
 }
 
 function Test-TreeRegionRoot {
-    # Internal: a tree entry starts a region when it is not Stopped and its nearest enclosing entry has the other
-    # kind or there is none.
+    # An active entry starts a region when it owns one explicitly, has no parent, or has a parent of another kind.
     param([Parameter(Mandatory)][hashtable]$TreeEntry)
-    (-not $TreeEntry.Stopped) -and ($null -eq $TreeEntry.Parent -or $TreeEntry.Parent.Kind -ne $TreeEntry.Kind)
+    $ownRegion = $TreeEntry.Entry['OwnRegion']
+    (-not $TreeEntry.Stopped) -and
+        ($null -eq $TreeEntry.Parent -or $TreeEntry.Parent.Kind -ne $TreeEntry.Kind -or ($ownRegion -is [bool] -and $ownRegion))
 }
 
 function Get-TreeRegionRoot {
     # The tree entry whose region syncs -TreeEntry: itself when it is a region root, else the nearest enclosing entry
-    # that is one (a same-kind nested entry is synced by its parent's region). $null when -TreeEntry is (effectively)
+    # that is one (a same-kind nested entry without ownership inherits a region). $null when -TreeEntry is (effectively)
     # Stopped: nothing syncs it.
     param([Parameter(Mandatory)][hashtable]$TreeEntry)
     if ($TreeEntry.Stopped) { return $null }
@@ -540,7 +541,7 @@ function Get-AddTreePlan {
 
 function Get-SyncRegions {
     # The Get-SyncFolders items (same order) that are region roots (Test-TreeRegionRoot). Each gets Excludes: one
-    # @{ PcRel; EncLeaf; Encrypted } per entry strictly inside it that is a region root of the other kind or is
+    # @{ PcRel; EncLeaf; Encrypted } per entry strictly inside it that is another region root or is
     # (effectively) Stopped or Paused, skipping entries inside an excluded one, sorted by PcRel (ordinal, case-
     # insensitive). EncLeaf (the encrypted leaf name) is set only for an encrypted entry excluded from a plain
     # region. A region whose place or excludes could not get encrypted names has CryptError (the message), never
@@ -555,7 +556,7 @@ function Get-SyncRegions {
         if (-not (Test-TreeRegionRoot -TreeEntry $t)) { continue }
         $cands = @($entries | Where-Object {
                 $_.Key.Length -gt $t.Key.Length -and $_.Key.StartsWith($t.Key, [StringComparison]::Ordinal) -and
-                ((($_.Kind -ne $t.Kind) -and (Test-TreeRegionRoot -TreeEntry $_)) -or $_.Stopped -or $_.Paused)
+                ($_.Stopped -or $_.Paused -or (Test-TreeRegionRoot -TreeEntry $_))
             })
         $items = New-Object System.Collections.Generic.List[hashtable]
         $tCount = @(Get-TreeSpelledSegments -Entries $entries -Path $t.Local).Count

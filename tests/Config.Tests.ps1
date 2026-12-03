@@ -442,6 +442,23 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         } | Should -BeNullOrEmpty
     }
 
+    It 'rejects a non-boolean OwnRegion on either kind of entry' {
+        $errs = @(Get-Errors @{
+            Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = 'D/X'; Priority = 1; OwnRegion = 'false' })
+            PrivatePaths = @(@{ Name = 'S'; Path = 'D:\S'; OwnRegion = 1 })
+        })
+        $errs.Count | Should -Be 2
+        $errs | Should -Contain "Pair 'X' OwnRegion must be `$true or `$false."
+        $errs | Should -Contain "Private path 'D:\S' OwnRegion must be `$true or `$false."
+    }
+
+    It 'accepts OwnRegion = $true and $false' {
+        Get-Errors @{
+            Pairs = @(@{ Name = 'X'; Local = 'D:\X'; Remote = 'D/X'; Priority = 1; OwnRegion = $true })
+            PrivatePaths = @(@{ Name = 'S'; Path = 'D:\S'; OwnRegion = $false })
+        } | Should -BeNullOrEmpty
+    }
+
     It "Layout must be 'tree' when present" {
         $errs = @(Get-Errors @{ Layout = 'flat' })
         $errs.Count | Should -Be 1

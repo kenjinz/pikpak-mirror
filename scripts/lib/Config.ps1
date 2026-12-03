@@ -200,6 +200,7 @@ function Test-MirrorConfig {
         if ($pair.ContainsKey('Paused') -and $pair['Paused'] -isnot [bool]) { $errors.Add("$label Paused must be `$true or `$false.") }
         if ($pair.ContainsKey('PausedForKey') -and $pair['PausedForKey'] -isnot [bool]) { $errors.Add("$label PausedForKey must be `$true or `$false.") }
         if ($pair.ContainsKey('Stopped') -and $pair['Stopped'] -isnot [bool]) { $errors.Add("$label Stopped must be `$true or `$false.") }
+        if ($pair.ContainsKey('OwnRegion') -and $pair['OwnRegion'] -isnot [bool]) { $errors.Add("$label OwnRegion must be `$true or `$false.") }
 
         $v = [string]$pair.Local
         if (-not [string]::IsNullOrWhiteSpace($v) -and ($v -notmatch '^[A-Za-z]:\\' -or $v.Contains('%'))) {
@@ -256,6 +257,7 @@ function Test-MirrorConfig {
         if ($priv.ContainsKey('Id') -and -not (Test-FolderId ([string]$priv['Id']))) { $errors.Add("Private path '$v' has an invalid Id '$($priv['Id'])'.") }
         if ($priv.ContainsKey('Paused') -and $priv['Paused'] -isnot [bool]) { $errors.Add("Private path '$v' Paused must be `$true or `$false.") }
         if ($priv.ContainsKey('Stopped') -and $priv['Stopped'] -isnot [bool]) { $errors.Add("Private path '$v' Stopped must be `$true or `$false.") }
+        if ($priv.ContainsKey('OwnRegion') -and $priv['OwnRegion'] -isnot [bool]) { $errors.Add("Private path '$v' OwnRegion must be `$true or `$false.") }
         $key = $name.Trim().ToLowerInvariant()
         if ($key -eq '_holding') { $errors.Add("Private path '$v' uses the reserved name '_holding'.") }
         if ($key -ne '') {

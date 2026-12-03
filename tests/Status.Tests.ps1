@@ -291,6 +291,15 @@ Describe 'Get-MirrorStatus: nested and stopped folders' {
         (& $script:row $s 'Top' $false).Seeded | Should -BeFalse
         (& $script:row $s 'Kept' $false).Seeded | Should -BeFalse
     }
+    It 'a nested owned row reads its own seed state' {
+        $script:cfg.Pairs[1].OwnRegion = $true
+        $state = New-MirrorState
+        $state.Pairs['Top'] = @{ Seeded = $true }
+        $state.Pairs['Kept'] = @{ Seeded = $false }
+        $s = Get-MirrorStatus -Config $script:cfg -State $state -Now $script:Now
+        (& $script:row $s 'Top' $false).Seeded | Should -BeTrue
+        (& $script:row $s 'Kept' $false).Seeded | Should -BeFalse
+    }
     It 'an entry under a stopped parent is stopped, and a stopped row keeps what its own key says' {
         $script:cfg.Pairs[0].Stopped = $true
         $state = New-MirrorState
