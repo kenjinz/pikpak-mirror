@@ -74,6 +74,45 @@ Describe 'New-RegionFilterRules' {
         @(New-RegionFilterRules -Region $region -GlobalRulesPath $script:globalFile)[0] | Should -Be '- /In/**'
     }
 
+    It 'keeps the <Layout> parent filter identical when a stopped child starts as owned' -ForEach @(
+        @{ Layout = 'plain'; ParentEncrypted = $false; ChildEncrypted = $false; Excludes = @('- /Child/**') }
+        @{ Layout = 'encrypted'; ParentEncrypted = $true; ChildEncrypted = $true; Excludes = @('- /Child/**') }
+        @{ Layout = 'EncLeaf'; ParentEncrypted = $false; ChildEncrypted = $true; Excludes = @('- /Child/**', '- /enc-Child/**') }
+    ) {
+        $script:TreeCryptCache = @{}
+        Mock Invoke-RcloneOutput {
+            $separator = [array]::IndexOf($Arguments, '--')
+            $names = @($Arguments | Select-Object -Skip ($separator + 1))
+            [pscustomobject]@{ ExitCode = 0; Output = @($names | ForEach-Object { "$_ `t enc-$_" }) }
+        }
+        $cfg = @{
+            Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            Pairs = @(); PrivatePaths = @()
+        }
+        if ($ParentEncrypted) {
+            $cfg.PrivatePaths += @{ Name = 'Parent'; Path = 'D:\Parent' }
+        } else {
+            $cfg.Pairs += @{ Name = 'Parent'; Local = 'D:\Parent'; Priority = 1 }
+        }
+        if ($ChildEncrypted) {
+            $child = @{ Name = 'Child'; Path = 'D:\Parent\Child'; Stopped = $true }
+            $cfg.PrivatePaths += $child
+        } else {
+            $child = @{ Name = 'Child'; Local = 'D:\Parent\Child'; Priority = 1; Stopped = $true }
+            $cfg.Pairs += $child
+        }
+
+        $before = Get-SyncRegions -Config $cfg | Where-Object Name -eq 'Parent'
+        $beforeRules = @(New-RegionFilterRules -Region $before -GlobalRulesPath $script:globalFile)
+        ($beforeRules -join "`n") | Should -BeExactly (($Excludes + @('- *.tmp', '- Thumbs.db')) -join "`n")
+
+        $child.Stopped = $false
+        $child.OwnRegion = $true
+        $after = Get-SyncRegions -Config $cfg | Where-Object Name -eq 'Parent'
+        $afterRules = @(New-RegionFilterRules -Region $after -GlobalRulesPath $script:globalFile)
+        ($afterRules -join "`n") | Should -BeExactly ($beforeRules -join "`n")
+    }
+
     It 'no longer has New-PairFilterRules' {
         Get-Command New-PairFilterRules -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
     }

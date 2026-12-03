@@ -1,6 +1,6 @@
 # PikPak Sync: where the project stands and what's next
 
-Last updated 2026-11-28. Read this first when you pick the project up again.
+Last updated 2026-12-02. Read this first when you pick the project up again.
 
 ## Sync Activity
 
@@ -19,6 +19,42 @@ whether the folder settings switched, and the known status of old-copy cleanup.
 
 Explicit PikPak folder removal shows an indeterminate folder-level job and its confirmed outcome.
 The latest such job appears with the file history and remains visible after an empty sync.
+
+## First sync after Add or Start
+
+On `feat/targeted-add-start-sync`, saving **Add folder** or **Start sync** requests an immediate merge for the
+eligible regions the action adds or starts. A region is a folder and the descendants covered by its sync session.
+The launch uses just the saved region keys. **Sync now** and the scheduled task still run the full mirror.
+
+- **Add folder** targets the new folder and any eligible independent regions created by that Add. **Keep both**
+  targets the newly added folder. Adding under an active parent of the same kind gives the child its own region.
+  The former owner rebuilds its comparison history with the child excluded on the next full run. Previously
+  independent descendants stay independent and are omitted from the immediate launch. Formerly inherited
+  descendants are included in the new folder's subtree.
+- **Start sync** clears the selected folder's stop. A same-kind child started under an active parent gets its own
+  region while the parent's existing exclusion stays in place. Start also includes any owned or other-kind regions
+  that become eligible when the selected stop is lifted. Descendants with their own stop stay excluded.
+  **Start sync for all subfolders** also clears descendant stops. A same-kind descendant started under a parent being
+  started in the same action normally inherits that parent's session. Existing independent regions stay separate.
+- A stopped ancestor blocks Add or Start underneath it. A pause covers the subtree and a saved Add or Start under
+  that pause waits for Resume, with the first merge still guarded. Each session excludes nested independent,
+  stopped, and paused subtrees on both sides. A plain region excludes an encrypted child under both its PC name and
+  its encrypted remote name.
+- Preview and cancellation launch nothing. Missing or stale targets, pauses, a busy sync, budget limits, or more
+  than 100 distinct target keys can leave saved work for a later run. The first run lists and syncs only its eligible
+  targets. If it cannot resolve a folder ID or move safely within the scope, it defers that region to the next
+  eligible full run. The immediate path never starts a full run on its own.
+- Affected regions keep their pending merge and collision guard until a successful sync, including after an
+  interruption. The guard also runs when **Sync now** or the schedule picks up the pending merge. It renames the
+  PikPak version of a conflicting file when the merge would overwrite it, so both versions can be kept. Ambiguous
+  comparisons, failed or unverified renames, and excessive conflicts defer the merge for attention.
+
+An older build ignores `OwnRegion` and `GuardedResync`. After a downgrade, a same-kind owned child can rejoin the
+parent's filter and leave its own comparison history unused. The parent rebuilds its listings in an unguarded merge
+where the PC version can overwrite a same-name PikPak version. The newer build carries ownership in folder-list
+backups.
+
+The small owner checks for this worktree are recorded in [Open requirements](OPEN-REQUIREMENTS.md#targeted-first-sync-owner-checks).
 
 ## The folder tree (branch `mirror-tree`, not merged yet)
 

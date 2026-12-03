@@ -16,7 +16,7 @@ let fromSettings = false;
 const DASH = String.fromCharCode(0x2014); // em dash
 
 // From app.js: confirmBox(opts) -> bool, chooseBox(opts) -> key | null, rows() (status Folders),
-// isBusy(), setBusy(on), refresh() (status now), refreshSoon() (a run just started).
+// isBusy(), setBusy(on), refresh() (status now), startTargetedSync(keys), refreshSoon() (a run just started).
 let hooks = null;
 
 export function initFolderBoxes(x) {
@@ -226,15 +226,44 @@ function doneWithWarning(r, doneText) {
   say(MSG, doneText + ' ' + r.warning, 'problem');
 }
 
+/** Refresh the saved folder before requesting a sync. Report the save even if the launch is refused. */
+async function syncAfter(r, doneText, startedDetail = '') {
+  const preview = asList(r.data?.preview);
+  if (preview.length) {
+    sayResult(r.data, doneText);
+    return;
+  }
+  try {
+    await hooks.refresh();
+  } catch (e) {
+    // The save succeeded. Status polling will retry independently of the launch.
+  }
+  const keys = r.data?.syncTargets;
+  let sync = null;
+  if (Array.isArray(keys) && keys.length > 0 &&
+      keys.every(key => typeof key === 'string' && key.trim() && !key.includes('\0'))) {
+    try {
+      sync = await hooks.startTargetedSync(keys);
+    } catch {
+      sync = { started: false, message: "PikPak Sync couldn't confirm that the sync started. Check the status." };
+    }
+  }
+  const deferred = [...asList(r.data?.syncDeferred), ...asList(sync?.syncDeferred), ...asList(sync?.dropped)]
+    .filter(item => item?.reason)
+    .map(item => [item.name || item.key, item.reason].filter(Boolean).join(': '));
+  const outcome = sync?.started ? 'A sync has started.' + startedDetail : sync?.preview?.join(' ') || sync?.message;
+  say(MSG, [doneText, outcome, ...deferred, r.warning].filter(Boolean).join(' '),
+    (sync && !sync.started) || deferred.length || r.warning ? 'problem' : 'done');
+}
+
 /** Start sync (all: also every stopped folder inside it). No box: the first sync merges both sides and deletes nothing. */
 export function startFolder(f, all) {
   return locked(async () => {
     say(MSG, 'Starting ' + f.Name + ELLIPSIS, 'busy');
     try {
       const r = await callFull('folders.start', { name: f.Name, private: !!f.Private, all: all === true });
-      const tail = ' The first sync merges both sides and deletes nothing.';
-      doneWithWarning(r, all === true ? f.Name + ' and the folders inside it are started.' + tail : f.Name + ' is started.' + tail);
-      await hooks.refresh();
+      const done = all === true ? f.Name + ' and the folders inside it are started.' : f.Name + ' is started.';
+      await syncAfter(r, done, ' The first sync merges both sides and deletes nothing.');
     } catch (e) {
       say(MSG, messageOf(e, "That folder couldn't be started. Try again."), 'problem');
     }
@@ -484,7 +513,8 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
       sayResult(r, fresh.path + ' has a new ID. It is uploaded as a new folder from the next sync on.');
     } else if (keeper === 'a') {
       const r = await addCall({ path: b.path, encrypted, newId: true });
-      doneWithWarning(r, b.path + ' is added with a new ID. It is uploaded as a new folder from the next sync on.');
+      await syncAfter(r, b.path + ' is added with a new ID.');
+      return;
     } else {
       // b takes over a's ID and place (a Locate that keeps the PikPak place), then a is added as a new folder.
       const r = await call('folders.locate', { name: a.name, private: a.private, path: b.path, movePikpak: false, force: false, alsoLocate: [] });
@@ -494,7 +524,8 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
         // The locate is done; a failed add must say plainly that a's old folder is not synced now.
         try {
           const r2 = await addCall({ path: a.path, encrypted, newId: true });
-          doneWithWarning(r2, a.name + ' now uses ' + b.path + ', and ' + a.path + ' is added with a new ID. Both are synced from the next sync on.');
+          await syncAfter(r2, a.name + ' now uses ' + b.path + ', and ' + a.path + ' is added with a new ID.');
+          return;
         } catch (e2) {
           let why = messageOf(e2, 'it could not be added.');
           if (!/[.!?]$/.test(why)) why += '.';
@@ -668,7 +699,7 @@ async function addNewEncrypted(id, size) {
   const extra = asList(id.extraNotes).filter(Boolean);
   if (!wasSynced && !id.warning && !inside.length && !extra.length) {
     await addWith({ path: id.path, encrypted: true },
-      id.path + ' is added as an encrypted folder (' + sizeWords(size) + '). It is locked with your recovery key and synced from the next sync on.');
+      id.path + ' is added as an encrypted folder (' + sizeWords(size) + ').');
     return;
   }
   const ok = await hooks.confirmBox({
@@ -688,7 +719,7 @@ async function addNewEncrypted(id, size) {
   });
   if (!ok) return;
   await addWith(wasSynced ? { path: id.path, encrypted: true, newId: true } : { path: id.path, encrypted: true },
-    id.path + ' is encrypted now. It is synced from the next sync on.');
+    id.path + ' is added as an encrypted folder.');
 }
 
 async function addMoved(id, size) {
@@ -742,7 +773,7 @@ async function addReconnect(id) {
     else if (pk.matches && id.marker && id.marker.id) args.id = id.marker.id;
     await addWith(args, id.path + ' is reconnected' + (encrypted ? ' as an encrypted folder' : '') + '. The first sync merges both sides and deletes nothing.');
   } else if (choice === 'new') {
-    await addWith({ path: id.path, encrypted, newId: true }, id.path + ' is added with a new ID. It is uploaded as a new folder from the next sync on.');
+    await addWith({ path: id.path, encrypted, newId: true }, id.path + ' is added with a new ID.');
   }
 }
 
@@ -750,8 +781,7 @@ async function addWith(args, doneText) {
   say(MSG, 'Adding ' + args.path + ELLIPSIS, 'busy');
   try {
     const r = await addCall(args);
-    doneWithWarning(r, doneText || (args.path + (args.encrypted ? ' is added as an encrypted folder.' : ' is added.') + ' It is synced from the next sync on.'));
-    await hooks.refresh();
+    await syncAfter(r, doneText || args.path + (args.encrypted ? ' is added as an encrypted folder.' : ' is added.'));
   } catch (e) {
     say(MSG, messageOf(e, "That folder couldn't be added. Try again."), 'problem');
   }

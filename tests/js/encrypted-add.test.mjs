@@ -4,7 +4,7 @@ import { addEncryptedFolder, initFolderBoxes } from '../../gui/ui/folders.js';
 
 const path = 'D:\\Docs';
 
-async function add(t, { identified = {}, warning, review = {}, errors = {} } = {}) {
+async function add(t, { identified = {}, warning, review = {}, errors = {}, saved = { syncTargets: ['private:Vault'] } } = {}) {
   class Element {
     children = [];
     append(child) { this.children.push(child); }
@@ -12,12 +12,12 @@ async function add(t, { identified = {}, warning, review = {}, errors = {} } = {
   }
 
   const msg = new Element();
-  const result = { adds: [], boxes: [], refreshes: 0, msg };
+  const result = { adds: [], boxes: [], refreshes: 0, order: [], launches: [], msg };
   const responses = {
     'folders.identify': { ok: true, data: { case: 'new', path, ...identified }, warning },
     'private.review': { ok: true, data: review },
     'folders.size': { ok: true, data: { bytes: 2048, complete: true } },
-    'folders.add': { ok: true },
+    'folders.add': { ok: true, data: saved },
     'backup.push': { ok: true }
   };
   t.mock.method(globalThis, 'setTimeout', () => 0);
@@ -28,7 +28,10 @@ async function add(t, { identified = {}, warning, review = {}, errors = {} } = {
   };
   globalThis.window = {
     __TAURI__: { core: { invoke: async (_cmd, { action, args }) => {
-      if (action === 'folders.add') result.adds.push(args);
+      if (action === 'folders.add') {
+        result.order.push(action);
+        result.adds.push(args);
+      }
       if (errors[action]) return { ok: false, error: { message: errors[action] } };
       return responses[action];
     } } }
@@ -43,6 +46,12 @@ async function add(t, { identified = {}, warning, review = {}, errors = {} } = {
     isBusy: () => busy,
     setBusy: value => { busy = value; },
     refresh: async () => { result.refreshes++; },
+    startSync: async () => { result.order.push('sync.start'); return { started: true }; },
+    startTargetedSync: async keys => {
+      result.order.push('sync.startTargets');
+      result.launches.push(keys);
+      return { started: true };
+    },
     confirmBox: async box => { result.boxes.push(box); return false; }
   });
   await addEncryptedFolder(path, 'foldersMsg');
@@ -50,11 +59,23 @@ async function add(t, { identified = {}, warning, review = {}, errors = {} } = {
 }
 
 test('a clean explicit encrypted add saves and refreshes without a second confirmation', async t => {
-  const { adds, boxes, refreshes, msg } = await add(t);
+  const { adds, boxes, refreshes, order, launches, msg } = await add(t);
   assert.deepEqual(boxes, []);
   assert.deepEqual(adds, [{ path, encrypted: true, reviewed: true }]);
   assert.equal(refreshes, 1);
+  assert.deepEqual(order, ['folders.add', 'sync.startTargets']);
+  assert.deepEqual(launches, [['private:Vault']]);
   assert.match(msg.textContent, /added as an encrypted folder \(2 KB\)/);
+});
+
+test('a deferred Settings add explains why and never starts a full sync', async t => {
+  const { refreshes, order, launches, msg } = await add(t, { saved: {
+    syncTargets: [], syncDeferred: [{ name: 'Vault', reason: "Syncs when 'Parent' is resumed." }]
+  } });
+  assert.equal(refreshes, 1);
+  assert.deepEqual(order, ['folders.add']);
+  assert.deepEqual(launches, []);
+  assert.match(msg.textContent, /added as an encrypted folder.*Parent.*resumed/);
 });
 
 for (const [reason, input] of Object.entries({
@@ -69,9 +90,10 @@ for (const [reason, input] of Object.entries({
   'a long path': { identified: { longPaths: { encrypted: [{ path, length: 256 }] } } }
 })) {
   test(`an explicit encrypted add still asks about ${reason} and honors Cancel`, async t => {
-    const { adds, boxes } = await add(t, input);
+    const { adds, boxes, order } = await add(t, input);
     assert.deepEqual(boxes.map(box => box.title), ['Make this folder encrypted?']);
     assert.deepEqual(adds, []);
+    assert.deepEqual(order, []);
   });
 }
 
@@ -85,9 +107,10 @@ for (const action of ['folders.identify', 'private.review']) {
 }
 
 test('a refused encrypted save reports its error without retrying as standard', async t => {
-  const { adds, boxes, refreshes, msg } = await add(t, { errors: { 'folders.add': 'Recovery key required' } });
+  const { adds, boxes, refreshes, order, msg } = await add(t, { errors: { 'folders.add': 'Recovery key required' } });
   assert.deepEqual(boxes, []);
   assert.deepEqual(adds, [{ path, encrypted: true, reviewed: true }]);
   assert.equal(refreshes, 0);
+  assert.deepEqual(order, ['folders.add']);
   assert.equal(msg.textContent, 'Recovery key required');
 });

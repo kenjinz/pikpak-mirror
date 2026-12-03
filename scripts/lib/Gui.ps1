@@ -175,6 +175,7 @@ function Get-GuiStatus {
     # Private flag (an issue saved before the flag existed is a pair's), so same-named folders stay apart.
     $folders = New-Object System.Collections.Generic.List[object]
     $anyFirstIncomplete = $false
+    $anyWaitingToSync = $false
     $missingDrives = @(); if ($Facts.ContainsKey('MissingDrives')) { $missingDrives = @(@($Facts['MissingDrives']) | Where-Object { $_ } | ForEach-Object { ([string]$_).Substring(0, 1).ToUpperInvariant() }) }
     $missingLocal = $Facts['MissingLocal']
     $runWait = $null
@@ -206,6 +207,7 @@ function Get-GuiStatus {
             $coverageActive = $isActive -and $run.Current -eq (Get-RunFolderToken -Kind $Owner.Kind -Name $coverageName)
         }
         $progress = $null; $progressDetail = $null
+        $resyncPending = $null -ne $Pair -and [bool]$Pair['ResyncPending']
         $outcome = $null
         $index = -1
         if ($null -ne $run -and $null -eq $coverageName) {
@@ -257,6 +259,8 @@ function Get-GuiStatus {
                 $progressDetail = $runWait
             }
         }
+        # A completed step in an old snapshot can't confirm a newly requested resync.
+        if ($resyncPending -and -not $isActive -and $progress -eq 'synced') { $progress = $null }
         $issue = $null
         $missing = $null
         foreach ($i in $issues) {
@@ -304,6 +308,10 @@ function Get-GuiStatus {
             if (-not $progressDetail -and $null -eq $Pair) { $progressDetail = 'No completed sync recorded yet.' }
         }
         elseif ($null -ne $Pair -and $Pair['LastOutcome'] -eq 'failed') { $pill = 'Sync incomplete'; $tone = 'wait' }
+        elseif ($resyncPending) {
+            $pill = 'Waiting to sync'; $tone = 'wait'
+            $progressDetail = 'Its next sync merges both sides and deletes nothing.'
+        }
         if ($Paused -or $Stopped) { $progress = $null; $progressDetail = $null; $coverageActive = $false }
         # IssueKind lets the app word Repair for the problem (delete-safety: Repair brings the files back).
         [pscustomobject]@{
@@ -357,6 +365,7 @@ function Get-GuiStatus {
         if ($null -ne $tt -and -not (Test-TreeRegionRoot -TreeEntry $tt)) { $owner = Get-TreeRegionRoot -TreeEntry $tt }
         $r = & $newRow $row.Name $localByKey[$rk] $isPrivate $row.Seeded $isPaused $idByKey[$rk] $isStopped $State.Pairs[$key] $owner
         if ($r.Pill -eq 'First sync incomplete') { $anyFirstIncomplete = $true }
+        if ($r.Pill -eq 'Waiting to sync') { $anyWaitingToSync = $true }
         $stoppedBy = $null; $topLevel = $true; $stoppedInside = 0
         if ($null -ne $tt) {
             $topLevel = ($null -eq $tt.Parent)
@@ -442,6 +451,9 @@ function Get-GuiStatus {
         if ($null -ne $last) { $days = [int][Math]::Floor(($Now - $last).TotalDays) }
         & $set 'stale' 'warn' ('No sync for {0} days' -f $days) 'Check that this PC is on and that syncing is not paused.'
     }
+    $setWaitingToSync = {
+        & $set 'first' 'ok' 'Waiting to sync' 'Some folders are waiting for their next sync.'
+    }
 
     if ($configErrors.Count -gt 0) {
         return (& $set 'config-error' 'bad' 'Something is wrong with your settings' ([string]$configErrors[0]))
@@ -482,6 +494,12 @@ function Get-GuiStatus {
             }
         }
         if ($runHeadline.Situation -eq 'ok' -and $run.Scope -eq 'all' -and (Test-StaleSuccess -State $State -Config $Config -Now $Now)) { return (& $setStale) }
+        if ($runHeadline.Situation -eq 'ok') {
+            if ($anyWaitingToSync) { return (& $setWaitingToSync) }
+            if ($run.Scope -eq 'all' -and $anyFirstIncomplete) {
+                return (& $set 'first' 'ok' 'First sync incomplete' 'Some folders have no completed sync yet.')
+            }
+        }
         return (& $set $runHeadline.Situation $runHeadline.Tone $runHeadline.Title $runHeadline.Detail)
     }
 
@@ -596,6 +614,7 @@ function Get-GuiStatus {
         return (& $set 'first' 'ok' 'First sync incomplete' 'Some folders have no completed sync yet.')
     }
     if (Test-StaleSuccess -State $State -Config $Config -Now $Now) { return (& $setStale) }
+    if ($anyWaitingToSync) { return (& $setWaitingToSync) }
 
     $when = Format-GuiWhen $State.LastSuccess $Now
     if ($null -eq $when) { $when = Format-GuiWhen $info['Finished'] $Now }

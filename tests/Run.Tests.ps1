@@ -572,6 +572,159 @@ Describe 'Invoke-MirrorRun' {
         @($script:toasts | Where-Object { $_ -match 'delete any plain copy' }).Count | Should -Be 0
     }
 
+    It 'GuardedMissingRoot full fallback defers on <Case> and keeps both pending flags' -ForEach @(
+        @{ Case = 'a general remote listing error'; Side = 'remote'; Code = 1; Lines = [string[]]@('[') }
+        @{ Case = 'a missing local directory'; Side = 'local'; Code = 3; Lines = [string[]]@('[') }
+        @{ Case = 'a partial remote listing with file data'; Side = 'remote'; Code = 3; Lines = [string[]]@('[', '{"Path":"existing.txt","IsDir":false}') }
+        @{ Case = 'a truncated remote listing at an existing root'; Side = 'remote'; Code = 3; Lines = [string[]]@('[') }
+        @{ Case = 'empty error output at an existing remote root'; Side = 'remote'; Code = 3; Lines = [string[]]@() }
+    ) {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $local = $cfg.Pairs[0].Local
+        $remote = Get-TestPlace $cfg 'Alpha'
+        $failedPath = if ($Side -eq 'local') { $local } else { $remote }
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        }
+        $script:catResponder = {
+            param($args1)
+            if ($args1[0] -eq 'lsjson' -and $args1 -contains '--filter-from') {
+                if ($args1[1] -ceq $failedPath) { return @{ ExitCode = $Code; Output = $Lines } }
+                return @{ ExitCode = 0; Output = [string[]]@('[]') }
+            }
+            if ($args1[1] -ceq $remote) {
+                if ($args1[0] -eq 'lsjson' -and $args1 -contains '--stat') {
+                    return @{ ExitCode = 0; Output = [string[]]@('{"Path":"","Name":"","IsDir":true}') }
+                }
+                if ($args1[0] -eq 'lsjson') { return @{ ExitCode = 0; Output = [string[]]@('[]') } }
+                if ($args1[0] -eq 'lsf') { return @{ ExitCode = 0; Output = [string[]]@('existing.txt') } }
+            }
+        }.GetNewClosure()
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        @($script:calls | Where-Object { $_[0] -in @('bisync', 'copyto') }).Count | Should -Be 0
+        @($script:catCalls | Where-Object { $_[0] -eq 'moveto' }).Count | Should -Be 0
+        $saved = Get-MirrorState -StateDir $cfg.StateDir
+        $saved.Pairs['Alpha'].ResyncPending | Should -BeTrue
+        $saved.Pairs['Alpha'].GuardedResync | Should -BeTrue
+        @($saved.LastRunInfo.Issues | Where-Object Pair -eq 'Alpha').Kind | Should -Contain 'first-sync-collisions'
+    }
+
+    It 'CollisionGuard successful guarded resync clears both pending flags' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        }
+        $script:catResponder = {
+            param($args1)
+            if ($args1[0] -eq 'lsjson') { @{ ExitCode = 0; Output = [string[]]@('[]') } }
+        }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        $calls = @($script:catCalls | Where-Object { $_[0] -eq 'lsjson' -and $_ -contains '--filter-from' })
+        @($calls | Where-Object { $_ -contains $cfg.Pairs[0].Local }).Count | Should -BeGreaterThan 0
+        $remote = Get-TestPlace $cfg 'Alpha'
+        @($calls | Where-Object { $_ -contains $remote }).Count | Should -BeGreaterThan 0
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' })[0] | Should -Contain '--resync'
+        $saved = Get-MirrorState -StateDir $cfg.StateDir
+        $saved.Pairs['Alpha'].ContainsKey('ResyncPending') | Should -BeFalse
+        $saved.Pairs['Alpha'].ContainsKey('GuardedResync') | Should -BeFalse
+    }
+
+    It 'CollisionGuard defers full fallback on <Conflict>' -ForEach @(
+        @{ Conflict = 'a percentage-cap breach'; Different = 2; Common = 10; Directory = $false; Attempts = 0 }
+        @{ Conflict = 'an absolute-cap breach'; Different = 51; Common = 510; Directory = $false; Attempts = 0 }
+        @{ Conflict = 'a file versus directory clash'; Different = 1; Common = 10; Directory = $true; Attempts = 0 }
+        @{ Conflict = 'a rename error'; Different = 1; Common = 10; Directory = $false; Attempts = 1 }
+    ) {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        }
+        $pc = $cfg.Pairs[0].Local
+        $script:catResponder = {
+            param($args1)
+            if ($args1[0] -eq 'moveto') { return @{ ExitCode = 1; Output = [string[]]@() } }
+            if ($args1[0] -eq 'backend' -and $args1[1] -eq 'features') {
+                return @{ ExitCode = 0; Output = [string[]]@('{"Precision":100}') }
+            }
+            if ($args1[0] -ne 'lsjson') { return $null }
+            $local = $args1 -contains $pc
+            $items = @(
+                foreach ($i in 1..$Common) {
+                    @{ Path = "same-$i.txt"; Name = "same-$i.txt"; Size = 20; ModTime = '2026-10-24T12:00:00Z'; IsDir = $false }
+                }
+                foreach ($i in 1..$Different) {
+                    $isDir = $Directory -and -not $local
+                    $size = if ($local) { 21 } elseif ($isDir) { -1 } else { 20 }
+                    @{ Path = "diff-$i.txt"; Name = "diff-$i.txt"; Size = $size; ModTime = '2026-10-24T12:00:00Z'; IsDir = $isDir }
+                }
+            )
+            if ($args1 -contains '--files-only') { $items = @($items | Where-Object { -not $_.IsDir }) }
+            if ($args1 -contains '--dirs-only') { $items = @($items | Where-Object { $_.IsDir }) }
+            @{ ExitCode = 0; Output = [string[]]@((ConvertTo-Json -InputObject $items -Compress)) }
+        }.GetNewClosure()
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be 0
+        @($script:catCalls | Where-Object { $_[0] -eq 'moveto' }).Count | Should -Be $Attempts
+        $saved = Get-MirrorState -StateDir $cfg.StateDir
+        $saved.Pairs['Alpha'].GuardedResync | Should -BeTrue
+        @($saved.LastRunInfo.Issues | Where-Object Pair -eq 'Alpha').Kind | Should -Contain 'first-sync-collisions'
+    }
+
+    It 'CollisionGuard follows backend precision for a same-size <Case>' -ForEach @(
+        @{ Case = 'file inside the effective window'; Precision = 1000000000; Time = '2026-10-24T12:00:00.500000001Z'; Rename = $false; Bisync = $true }
+        @{ Case = 'file at the effective window boundary'; Precision = 1000000000; Time = '2026-10-24T12:00:01.000000001Z'; Rename = $true; Bisync = $false }
+        @{ Case = 'file one nanosecond from its peer'; Precision = 1; Time = '2026-10-24T12:00:00.000000002Z'; Rename = $true; Bisync = $false }
+        @{ Case = 'file inside a larger configured window'; Precision = 100; Time = '2026-10-24T12:00:01.500000001Z'; Window = '1s500ms1ns'; Rename = $false; Bisync = $true }
+        @{ Case = 'file on a backend without modtimes'; Precision = [long]3153600000000000000; Time = ''; Rename = $false; Bisync = $true }
+        @{ Case = 'file missing modtime on a supported backend'; Precision = 100; Time = ''; Rename = $false; Bisync = $false }
+        @{ Case = 'file on a backend with unknown precision'; Precision = $null; Time = '2026-10-24T12:00:00.500000001Z'; Rename = $false; Bisync = $false }
+    ) {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        }
+        $pc = $cfg.Pairs[0].Local
+        $script:catResponder = {
+            param($args1)
+            $local = $args1 -contains $pc
+            if ($args1[0] -eq 'backend' -and $args1[1] -eq 'features') {
+                $value = if ($local) { 1 } else { $Precision }
+                return @{ ExitCode = 0; Output = [string[]]@((ConvertTo-Json -InputObject @{ Precision = $value } -Compress)) }
+            }
+            if ($args1[0] -eq 'lsjson') {
+                $stamp = if ($local) { '2026-10-24T12:00:00.000000001Z' } else { $Time }
+                $items = @(@{ Path = '.env'; Name = '.env'; Size = 20; ModTime = $stamp; IsDir = $false })
+                return @{ ExitCode = 0; Output = [string[]]@((ConvertTo-Json -InputObject $items -Compress)) }
+            }
+            if ($args1[0] -eq 'moveto') { return @{ ExitCode = 1; Output = [string[]]@() } }
+        }.GetNewClosure()
+        $savedWindow = $env:RCLONE_MODIFY_WINDOW
+        try {
+            $env:RCLONE_MODIFY_WINDOW = if ($Window) { $Window } else { '1ns' }
+            Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        }
+        finally { $env:RCLONE_MODIFY_WINDOW = $savedWindow }
+        $moves = @($script:catCalls | Where-Object { $_[0] -eq 'moveto' })
+        $moves.Count | Should -Be ([int]$Rename)
+        if ($Rename) { $moves[0][2] | Should -BeLike '*/.env (PikPak *)' }
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be ([int]$Bisync)
+    }
+
+    It 'CollisionGuard leaves existing unguarded resync behavior unchanged' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        Set-Confirmed $cfg {
+            param($s)
+            $s.Pairs['Alpha'] = @{ Seeded = $true; ResyncPending = $true }
+        }
+        Invoke-MirrorRun -Config $cfg -Now $script:Now | Out-Null
+        @($script:catCalls | Where-Object { $_[0] -in @('lsjson', 'moveto') }).Count | Should -Be 0
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' })[0] | Should -Contain '--resync'
+    }
+
     It 'M5: the run returns what step 5b did with the old copies (OldCopies), $null when there were none' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         Set-Confirmed $cfg
