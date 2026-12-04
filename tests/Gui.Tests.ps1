@@ -146,6 +146,15 @@ Describe 'Get-GuiStatus' {
                 $cfg.Pairs[0].Remove($flag)
             }
         }
+
+        It 'Watch changes completion is labeled and preserves an unrelated issue' {
+            $scopedRun.Scope = 'changes'
+            $r = Get-GuiStatus -Config $cfg -State $scopedState -Now $Now -Facts $facts
+            $r.Situation | Should -BeExactly 'attention'
+            $r.Title | Should -Match 'Alpha.*needs attention'
+            $r.Detail | Should -Match 'Changed folders finished'
+            $r.Detail | Should -Match '1 of 1 folder synced'
+        }
     }
     It 'reports the actual completed count and names a monthly cutoff without losing previous success' {
         $alpha = Get-TextHash -Lines @('pair', 'alpha')

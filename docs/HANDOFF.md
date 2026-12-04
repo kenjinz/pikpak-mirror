@@ -218,6 +218,8 @@ upload of a large library then takes months, so list the most important folders 
 | `gui/` | The desktop app code (Tauri). `scripts\Invoke-GuiAction.ps1` is the helper it uses |
 | `config/mirror.config.sample.psd1` | Template for your config. The app (or `Install.ps1`) copies it to `config/mirror.config.psd1`, which is yours and is not in the repository |
 | `scripts/` | The scripts. `tests/` holds the automated tests: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1` |
+| `scripts/lib/Targeted.ps1` and `scripts/lib/Inventory.ps1` | The per-profile queue at `<StateDir>\changes\queue.json` and hashed region baselines at `<StateDir>\changes\inv\`. The watcher commits pending work before replacing a baseline. A successful comparison can confirm only the generation it covered. |
+| `scripts/Invoke-Watch.ps1` and `scripts/lib/Watch.ps1` | `PikPakMirror-Watch` runs under the same limited interactive user as `PikPakMirror-Sync`. It prioritizes a pending full check, then runs due regions through the existing sync lock and budget gates. |
 
 ## For a developer continuing the code
 

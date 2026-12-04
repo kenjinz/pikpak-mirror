@@ -76,6 +76,9 @@ you merge to main").
 
 ## Known limits (accepted, not planned)
 
+- **Targeted sync owner checks.** Measure local inventory coverage under the installed, non-elevated account. Verify that manually selecting the region of a known PikPak-only edit brings it down, while an unrelated cloud edit waits for a full check.
+- **Performance gates.** NTFS journal support requires the read-only feasibility probe on every synced volume under the installed account. A shorter reconcile walk requires owner measurements of `listMs` against `runMs` and verification of move safety. The watcher uses the metadata inventory and the sync engine still reconciles every region.
+
 - PikPak reports no file times. When a file was changed on both sides, the PC's version keeps the name and the other one is saved as `.conflict1`.
 - An edit made in PikPak that keeps the exact same file size is not detected.
 - A new file is safe in PikPak only after the sync that uploaded it (up to the sync interval).

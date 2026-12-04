@@ -6,6 +6,7 @@
 import { call, callFull, pickFolder } from './bridge.js';
 import { ELLIPSIS, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
 import { normPath, stopInsideCount, stopInsideText } from './tree.js';
+import { scopeText } from './sync-folder.js';
 
 const HOME_MSG = 'foldersMsg';
 // Where this file's progress lines go: Home's line, or Settings' while its Add encrypted folder runs this flow.
@@ -21,6 +22,21 @@ let hooks = null;
 
 export function initFolderBoxes(x) {
   hooks = x;
+}
+
+export async function syncFolder(path) {
+  say('homeMsg', 'Starting folder sync' + ELLIPSIS, 'busy');
+  try {
+    const answer = await call('sync.folder', { path });
+    if (answer.preview) {
+      say('homeMsg', asList(answer.preview).join(' '), 'done');
+      return;
+    }
+    say('homeMsg', scopeText(answer), 'done');
+    hooks.refreshSoon();
+  } catch (e) {
+    say('homeMsg', messageOf(e, "The folder sync couldn't start. Try again."), 'problem');
+  }
 }
 
 // ===== small helpers ================================================================================

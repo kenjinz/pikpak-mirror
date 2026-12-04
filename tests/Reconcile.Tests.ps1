@@ -1712,3 +1712,114 @@ Describe 'Reconcile: the searched set (IDs searched for in PikPak and not found)
         @(Get-IdSearched -Config $script:scfg) | Should -BeExactly @('aaaaaaaa-0000-4000-8000-000000000000')
     }
 }
+Describe 'Invoke-RunReconcile targeted scope' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    }
+
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $cfg = @{
+            Layout = 'tree'; Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            StateDir = (Join-Path $root 'state'); LocalHolding = (Join-Path $root 'holding')
+            GlobalFiltersFile = (Join-Path $root 'filters.txt'); PrivatePaths = @(); Pairs = @()
+        }
+        foreach ($name in 'A', 'B', 'C') {
+            $local = Join-Path $root $name
+            $null = New-Item -ItemType Directory -Path $local -Force
+            $cfg.Pairs += @{ Name = $name; Local = $local; Remote = (Get-PlainPlace -Path $local); Priority = 1 }
+        }
+        [IO.File]::WriteAllText($cfg.GlobalFiltersFile, '')
+        $regions = @(Get-SyncRegions -Config $cfg)
+        $reconcileArgs = @{
+            Config = $cfg; Regions = $regions; AllRegions = $regions; Index = @{}
+            Searched = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+            Context = @{ StateDir = $cfg.StateDir; Now = [datetime]'2026-12-03'; LogCounter = 0 }
+        }
+        Mock Find-RemoteDirectoryIds { throw 'Fixture IDs should not require a remote search.' }
+    }
+
+    It 'reports listed regions, directories and listing time in Metrics' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $cfg.Pairs[1].Local 'one'), (Join-Path $cfg.Pairs[2].Local 'one\two') -Force
+        Mock Get-RegionDirectories {
+            ''
+            if ($Region.StateKey -in 'B', 'C') { 'one' }
+            if ($Region.StateKey -eq 'C') { 'one\two' }
+        }
+        $result = Invoke-RunReconcile @reconcileArgs
+        $result.Skips.Count | Should -Be 0
+        $result.Metrics.Listed | Should -Be 3
+        $result.Metrics.Dirs | Should -Be 6
+        $result.Metrics.ListMs | Should -BeGreaterOrEqual 0
+        $result.Metrics.IdSearchIds | Should -Be 0
+        Should -Invoke Find-RemoteDirectoryIds -Times 0 -Exactly
+    }
+
+    Context 'move across regions' {
+        BeforeEach {
+            Mock Get-RegionDirectories { '' }
+            $script:TargetMove = @{
+                Id = (New-FolderId); FromPath = (Join-Path $cfg.Pairs[0].Local 'X'); ToPath = (Join-Path $cfg.Pairs[1].Local 'X')
+            }
+            Mock Get-ReconcilePlan { @{ Unknown = @(); Moves = @($script:TargetMove) } }
+            Mock Invoke-ReconcileMoves { @{ Moved = @($Plan.Moves); Dropped = @(); Failed = @(); Deferred = @() } }
+        }
+
+        It 'ExpandSelected adds the <End> region of a cross-region move' -TestCases @(
+            @{ End = 'source'; Selected = 'B'; Added = 'A' }
+            @{ End = 'destination'; Selected = 'A'; Added = 'B' }
+        ) {
+            param($Selected, $Added)
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @($Selected) -ExpandSelected
+            ($result.Added -join ',') | Should -BeExactly $Added
+            $result.Moved | Should -Be 1
+            $result.Skips.Count | Should -Be 0
+            (($result.Forced | Sort-Object) -join ',') | Should -BeExactly 'A,B'
+        }
+
+        It 'ExpandSelected revisits earlier moves when they become connected to the selection' {
+            $second = @{
+                Id = (New-FolderId); FromPath = (Join-Path $cfg.Pairs[1].Local 'Y'); ToPath = (Join-Path $cfg.Pairs[2].Local 'Y')
+            }
+            $script:TargetChainedMoves = @($second, $script:TargetMove)
+            Mock Get-ReconcilePlan { @{ Unknown = @(); Moves = $script:TargetChainedMoves } }
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A') -ExpandSelected
+            (($result.Added | Sort-Object) -join ',') | Should -BeExactly 'B,C'
+            $result.Moved | Should -Be 2
+            $result.Skips.Count | Should -Be 0
+        }
+
+        It 'M0M1 review ExpandSelected makes a move into the selection from a prior path without an owner' {
+            $script:TargetMove.FromPath = Join-Path $root 'FormerRegion\X'
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('B') -ExpandSelected
+            $result.Added | Should -BeNullOrEmpty
+            $result.Skips.ContainsKey('B') | Should -BeFalse
+            $result.Moved | Should -Be 1
+            ($result.Forced -join ',') | Should -BeExactly 'B'
+            Should -Invoke Invoke-ReconcileMoves -Times 1 -Exactly -ParameterFilter {
+                $Plan.Moves.Count -eq 1 -and $Plan.Moves[0].FromPath -eq $script:TargetMove.FromPath
+            }
+        }
+
+        It 'ExpandSelected keeps the move deferred when the partner is <Condition>' -TestCases @(
+            @{ Condition = 'paused' }
+            @{ Condition = 'unlisted' }
+            @{ Condition = 'skipped' }
+        ) {
+            param($Condition)
+            if ($Condition -eq 'paused') { ($regions | Where-Object StateKey -eq 'B').Paused = $true }
+            if ($Condition -eq 'unlisted') { $reconcileArgs.Regions = @($regions | Where-Object StateKey -ne 'B') }
+            if ($Condition -eq 'skipped') { Mock Get-RegionDirectories { throw 'dir-list-failed: fixture' } -ParameterFilter { $Region.StateKey -eq 'B' } }
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A') -ExpandSelected
+            $result.Added | Should -BeNullOrEmpty
+            $result.Skips['A'].Kind | Should -Be 'move-deferred'
+            Should -Invoke Invoke-ReconcileMoves -Times 0 -Exactly
+        }
+
+        It 'without ExpandSelected the move into an unselected region stays deferred' {
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A')
+            $result.Skips['A'].Kind | Should -Be 'move-deferred'
+            Should -Invoke Invoke-ReconcileMoves -Times 0 -Exactly
+        }
+    }
+}

@@ -1032,13 +1032,16 @@ function Invoke-RunReconcile {
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
         [Parameter(Mandatory)][AllowEmptyCollection()]$Searched,
         [Parameter(Mandatory)][hashtable]$Context,
-        [AllowNull()][string[]]$Selected
+        [AllowNull()][AllowEmptyCollection()][string[]]$Selected,
+        [switch]$ExpandSelected
     )
     $skips = @{}
     $forced = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $dirsBy = @{}
     $filters = @{}
     $moved = 0
+    $added = New-Object 'System.Collections.Generic.List[string]'
+    $metrics = @{ Listed = 0; Dirs = 0; ListMs = 0; IdSearchIds = 0; IdSearchMs = 0; MovesPlanned = 0; MovesMade = 0; Expanded = 0 }
     $treeEntries = @(Get-TreeEntries -Config $Config)
     $sel = $null
     if ($null -ne $Selected) {
@@ -1069,13 +1072,19 @@ function Invoke-RunReconcile {
     $deferredMsg = 'Some folders could not be moved in PikPak yet; {0} will sync after they are.'
 
     # 1. Listings.
+    $listTime = New-Object Diagnostics.Stopwatch
     $listings = New-Object System.Collections.Generic.List[object]
     foreach ($r in $Regions) {
         $key = [string]$r.StateKey
         try {
             $f = Update-FolderFilterFile -Config $Config -Folder $r
             $filters[$key] = $f
-            $listings.Add(@{ Region = $r; Directories = @(Get-RegionDirectories -Region $r -FilterFile $f.Path) })
+            $metrics.Listed++
+            $listTime.Start()
+            try { $directories = @(Get-RegionDirectories -Region $r -FilterFile $f.Path) }
+            finally { $listTime.Stop() }
+            $metrics.Dirs += $directories.Count
+            $listings.Add(@{ Region = $r; Directories = $directories })
         }
         catch {
             $msg = [string]$_.Exception.Message
@@ -1088,6 +1097,7 @@ function Invoke-RunReconcile {
             else { & $skip $key 'other' ('Sync {0} failed: {1}' -f $r.Name, $msg) $null }
         }
     }
+    $metrics.ListMs = $listTime.ElapsedMilliseconds
 
     $changed = $false
     $carried = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1129,8 +1139,11 @@ function Invoke-RunReconcile {
         $toSearch = @(@($plan.Unknown) | Where-Object { -not $Searched.Contains([string]$_) })
         if ($toSearch.Count -gt 0) {
             $slog = & $newLog 'id-search'
+            $metrics.IdSearchIds = $toSearch.Count
             try {
-                $found = Find-RemoteDirectoryIds -Config $Config -Ids $toSearch -LogFile $slog
+                $idTime = [Diagnostics.Stopwatch]::StartNew()
+                try { $found = Find-RemoteDirectoryIds -Config $Config -Ids $toSearch -LogFile $slog }
+                finally { $metrics.IdSearchMs = $idTime.ElapsedMilliseconds }
                 $hit = $false
                 foreach ($id in @($found.Keys)) { $Index[[string]$id] = $found[$id]; $hit = $true }
                 foreach ($id in $toSearch) {
@@ -1156,7 +1169,34 @@ function Invoke-RunReconcile {
 
         # 4. Moves: hold back those that touch a region that does not sync, then make the others.
         $all = @(@($plan.Moves) | Where-Object { $null -ne $_ })
+        $metrics.MovesPlanned = $all.Count
         if ($all.Count -gt 0) {
+            if ($ExpandSelected -and $null -ne $sel) {
+                $eligible = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($listing in $listings) {
+                    $region = $listing.Region
+                    $key = [string]$region.StateKey
+                    if (-not $region.Paused -and -not $region.Stopped -and -not $skips.ContainsKey($key)) {
+                        [void]$eligible.Add($key)
+                    }
+                }
+                do {
+                    $before = $added.Count
+                    foreach ($move in $all) {
+                        $from = & $ownerOf ([string]$move.FromPath)
+                        $to = & $ownerOf ([string]$move.ToPath)
+                        if ($null -eq $from -or $null -eq $to) { continue }
+                        $fromKey = [string]$from.StateKey
+                        $toKey = [string]$to.StateKey
+                        if (-not $eligible.Contains($fromKey) -or -not $eligible.Contains($toKey)) { continue }
+                        if (-not $syncing.Contains($fromKey) -and -not $syncing.Contains($toKey)) { continue }
+                        foreach ($partner in @($fromKey, $toKey)) {
+                            if ($sel.Add($partner)) { [void]$syncing.Add($partner); $added.Add($partner) }
+                        }
+                    }
+                } while ($added.Count -gt $before)
+                $metrics.Expanded = $added.Count
+            }
             $held = New-Object 'bool[]' $all.Count
             do {
                 $again = $false
@@ -1167,6 +1207,7 @@ function Invoke-RunReconcile {
                     $toO = & $ownerOf ([string]$m.ToPath)
                     $why = $null
                     if (-not (& $isSyncing $toO)) { $why = 'the folder it goes to does not sync this run' }
+                    elseif ($ExpandSelected -and $null -ne $sel -and $null -ne $fromO -and -not (& $isSyncing $fromO)) { $why = 'the folder it comes from does not sync this run' }
                     elseif ($null -ne $sel -and $null -ne $fromO -and -not $sel.Contains([string]$fromO.StateKey)) { $why = 'the folder it comes from is not part of this sync' }
                     else {
                         for ($j = 0; $j -lt $all.Count; $j++) {
@@ -1227,6 +1268,7 @@ function Invoke-RunReconcile {
                     }
                 }
                 $moved = @($res.Moved).Count
+                $metrics.MovesMade = $moved
                 & $log ('{0} moved, {1} dropped, {2} failed, {3} deferred, {4} waiting (see {5})' -f $moved, @($res.Dropped).Count, @($res.Failed).Count, @($res.Deferred).Count, ($all.Count - $run.Count), $mlog)
             }
         }
@@ -1293,5 +1335,5 @@ function Invoke-RunReconcile {
         try { Save-IdIndex -Config $Config -Index $Index; Save-IdSearched -Config $Config -Searched $Searched }
         catch { & $log ('saving the ID index failed: ' + $_.Exception.Message) }
     }
-    @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved }
+    @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved; Added = $added.ToArray(); Metrics = $metrics }
 }
