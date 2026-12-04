@@ -5,13 +5,14 @@
 
 import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPreviewAll, watchPurgeRequests } from './bridge.js';
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
-import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, chooseSameId } from './folders.js';
+import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, chooseSameId, syncFolder } from './folders.js';
 import {
   normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
   newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
   attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
+import { detectionText } from './sync-folder.js';
 import { canStartSync, initSyncActivity } from './activity.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
@@ -268,6 +269,9 @@ function updateTray() {
 
 function renderHome() {
   renderStatusBlock();
+  const detection = $('#homeDetectionNote');
+  detection.textContent = detectionText(home.status?.ChangeDetection) || '';
+  detection.hidden = !detection.textContent;
   renderAttention();
   renderMigrationBanner();
   renderFolders();
@@ -692,6 +696,9 @@ function openFolderMenu(row, button, f) {
     }
     if (f.TopLevel) items.push(['Remove from list', () => forgetFolder(f), null, running]);
   } else {
+    const cannotQueue = running && !home.status?.ChangeDetection?.CanQueue;
+    items.push(['Sync this folder', () => syncFolder(f.Local), null, f.Paused || cannotQueue,
+      f.Paused ? 'Paused. Resume it first.' : null]);
     if (canRepair(f)) items.push(['Repair', () => repairFolder(f), null, running]);
     // A paused folder can't be changed (the change syncs it one last time first): Resume it first.
     if (!f.Paused) {
@@ -715,7 +722,15 @@ function openFolderMenu(row, button, f) {
 function openSubMenu(row, button, child, view) {
   const running = isRunning();
   const items = [];
-  if (!child.missing) items.push(['Open folder', () => openFolder(child.path)]);
+  if (!child.missing) {
+    items.push(['Open folder', () => openFolder(child.path)]);
+    if (view.owner && view.state !== 'stopped' && !child.link && !child.unreadable) {
+      const paused = view.state === 'paused';
+      const cannotQueue = running && !home.status?.ChangeDetection?.CanQueue;
+      items.push(['Sync this folder', () => syncFolder(child.path), null, paused || cannotQueue,
+        paused ? 'Paused. Resume it first.' : null]);
+    }
+  }
   const change = subKindChange(view, running);
   items.push([change.text, () => changeKind(child.path, change.to), null, change.off, change.why]);
   const why = !view.stopOk ? view.stopWhy : null;

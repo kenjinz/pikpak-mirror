@@ -127,11 +127,25 @@ and an installer for other PCs. Use the commands in this guide for those. Detail
 
 For developers: the app talks to the scripts through `scripts\Invoke-GuiAction.ps1` (JSON in on stdin, JSON out on stdout).
 
+## Sync this folder
+
+On Home, open a folder's **…** menu and choose **Sync this folder**. PikPak Sync checks both the PC and
+PikPak for that folder's sync region. If you pick a subfolder that syncs with a larger folder, Home names
+the larger folder. A move may need both regions, and Home shows when a move has to wait. If a run is
+already active, the Windows watch task can pick up the queued request afterwards.
+
+While syncing is enabled, the watch task checks this PC every five minutes, even with the app closed.
+It aims to scan each eligible region about every 15 minutes and prioritizes folders that changed.
+Large or unreadable folders can take longer or fall back to full checks, as shown on Home. PikPak-only
+edits are found by a scheduled full check, **Sync now**, or **Sync this folder** for the relevant region.
+A PC edit that preserves both size and modification time can escape the inventory and the two-way comparison.
+
 ## What runs when
 
 | What | When | What it does |
 |---|---|---|
 | `PikPakMirror-Sync` (scheduled task) | **Every hour** by default, all day. Also 15 minutes after you log on. If the PC was off at the planned time it runs as soon as possible afterwards. Never two at once. | 1. Moves folders inside PikPak that you moved or renamed on the PC (nothing is uploaded again). 2. Two-way syncs each folder with its place in `PikPak/PC-Mirror/...` (folders already synced first, then new ones; encrypted folders first, then synced folders in priority order; a folder inside another right after it). 3. Once a day, deletes holding copies older than 30 days. 4. Warns you about the monthly limit and about failures. |
+| `PikPakMirror-Watch` (scheduled task) | Every five minutes, with an optional check five minutes after logon. | Reads local folder metadata, queues differences, and runs a two-way check of the affected regions when the sync engine is available. |
 
 The sync task is installed **switched off** by `Install.ps1`, so that testing never runs against your real
 folders by accident. You switch it on when you are ready (step 4 of *First-time setup*).
@@ -182,7 +196,7 @@ You need your PikPak **email and password** (the account must use email + passwo
    - sets up the encrypted remote. On a first install choose **b**: it generates a password and a salt and shows
      them **once**. Save **both** in your password manager **and** on paper, then type `SAVED`. Without them the
      encrypted folders can never be read again (see [RECOVERY.md](RECOVERY.md));
-   - registers the scheduled task `PikPakMirror-Sync` (switched off);
+   - registers the scheduled tasks `PikPakMirror-Sync` and `PikPakMirror-Watch` (switched off);
    - runs the one-time cleanup of the old version (step 5 of the installer, see *Cleaning up after the old
      version*);
    - creates the folder for deleted files (`LocalHolding` in the config, `D:\.pikpak-holding` on this PC) and
@@ -617,6 +631,7 @@ Only if you had **your own** rclone drive on `P:` or `Q:`, the cleanup stops it 
 
 ```
 Unregister-ScheduledTask -TaskName PikPakMirror-Sync -Confirm:$false
+Unregister-ScheduledTask -TaskName PikPakMirror-Watch -Confirm:$false
 ```
 
 If the app starts with Windows, turn that off first: **Settings**, **Start PikPak Sync when I sign in to

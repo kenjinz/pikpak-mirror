@@ -159,7 +159,7 @@ Describe 'TargetedSync: first-run scope and recovery' {
         (Get-IdSearched -Config $script:cfg).Contains($script:outsideId) | Should -BeTrue
         $index[(Read-DirectoryId -Path $script:fresh).Id].Path | Should -BeExactly $script:fresh
         $snapshot = Get-RunStatus -StateDir $script:cfg.StateDir
-        $snapshot.Scope | Should -Be 'some'
+        $snapshot.Scope | Should -BeExactly 'first'
         $snapshot.Order -join ',' | Should -Be (Get-RunFolderToken -Kind pair -Name Child)
     }
 

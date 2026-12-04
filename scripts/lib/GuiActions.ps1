@@ -424,6 +424,7 @@ function Invoke-GuiRequest {
             'sync.start' { $fn = 'Invoke-GuiActionSyncStart' }
             'sync.startTargets' { $fn = 'Invoke-GuiActionSyncStartTargets' }
             'sync.repair' { $fn = 'Invoke-GuiActionSyncRepair' }
+            'sync.folder' { $fn = 'Invoke-GuiActionSyncFolder' }
             'cleanup' { $fn = 'Invoke-GuiActionCleanup' }
             'schedule.get' { $fn = 'Invoke-GuiActionScheduleGet' }
             'schedule.set' { $fn = 'Invoke-GuiActionScheduleSet' }
@@ -526,6 +527,7 @@ function Invoke-GuiActionStatus {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $cfg = $Ctx.Config
     $task = Get-GuiTaskInfo -TaskName 'PikPakMirror-Sync'
+    $watch = Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch'
     $about = Get-GuiAboutInfo -Config $cfg -Now $Ctx.Now
     # Drive letters of the synced folders whose drive is not there (an unplugged drive, not a moved folder).
     $missingDrives = @()
@@ -559,6 +561,7 @@ function Invoke-GuiActionStatus {
         NextRun      = $task.NextRun
         About        = @{ UsedBytes = $about['UsedBytes']; TotalBytes = $about['TotalBytes']; Error = $about['Error'] }
         ConfigErrors = @(Test-MirrorConfig -Config $cfg)
+        ChangeDetection = (Get-GuiChangeDetection -Config $cfg -SyncEnabled:$task.Enabled -WatchEnabled:$watch.Enabled -Now $Ctx.Now)
     }
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
@@ -2958,6 +2961,47 @@ function Invoke-GuiActionCleanup {
     $out
 }
 
+function Invoke-GuiActionSyncFolder {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $path = Get-GuiPathArg $Ctx
+    $target = Resolve-TargetRegion -Config $Ctx.Config -Path $path
+    if ($target.Refusal) { throw (New-GuiException $target.Refusal.Code $target.Refusal.Message) }
+    $task = Get-GuiExistingTask 'PikPakMirror-Sync'
+    if (-not $task.Enabled) { throw (New-GuiException 'refused' 'Syncing is paused. Turn it back on in Settings first.') }
+    Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'sync this folder'
+    $canQueue = (Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch').Enabled
+    $busy = $false
+    try { Assert-GuiLockFree -Ctx $Ctx }
+    catch {
+        if (-not $canQueue -or (Get-GuiErrorCode $_.Exception) -ne 'locked') { throw }
+        $busy = $true
+    }
+
+    $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
+    $cfgFull = [IO.Path]::GetFullPath($Ctx.ConfigPath)
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) +
+        ' -TargetPath ' + (ConvertTo-ProcessArgument $path) + ' -Targets ' + (ConvertTo-ProcessArgument $target.StateKey)
+    if (Test-GuiPreview $Ctx) {
+        if ($busy) { return @{ started = $false; preview = @(("Would queue '{0}' for sync." -f $target.Name)) } }
+        return @{ started = $false; preview = @(("Would sync '{0}': conhost.exe {1}" -f $target.Name, $line)) }
+    }
+    try {
+        $null = Invoke-QueueUpdate -StateDir $Ctx.Config.StateDir -Action {
+            param($queued)
+            Add-TargetWork -Queue $queued -StateKey $target.StateKey -Source manual -Now $Ctx.Now -Manual -Path $path
+        }
+    }
+    catch { throw (New-GuiException 'refused' 'The folder sync request could not be saved. Try again.') }
+    $scope = @{ name = $target.Name; private = $target.Private; partOf = $target.PartOf }
+    if ($busy) { return @{ started = $false; queued = $true; scope = $scope } }
+    try { Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line }
+    catch {
+        if (-not $canQueue) { throw (New-GuiException 'refused' 'The folder sync could not start. Try again.') }
+        return @{ started = $false; queued = $true; scope = $scope }
+    }
+    @{ started = $true; scope = $scope }
+}
+
 function Invoke-GuiActionSyncRepair {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     # name = the folder's Name; private = $true for an encrypted folder (its -Resync key is private:<Name>).
@@ -3443,7 +3487,12 @@ function Invoke-GuiActionScheduleSet {
         if ($isPreview) {
             if ([bool]$paused) { $preview += 'Would pause syncing (disable PikPakMirror-Sync).' } else { $preview += 'Would turn syncing back on (enable PikPakMirror-Sync).' }
         }
-        else { Set-GuiTaskEnabled -TaskName 'PikPakMirror-Sync' -Enabled (-not [bool]$paused) }
+        else {
+            Set-GuiTaskEnabled -TaskName 'PikPakMirror-Sync' -Enabled (-not [bool]$paused)
+            if ((Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch').Exists) {
+                Set-GuiTaskEnabled -TaskName 'PikPakMirror-Watch' -Enabled (-not [bool]$paused)
+            }
+        }
     }
     $res = Get-GuiSchedule -Ctx $Ctx -Config $effective
     if ($isPreview) { $res['preview'] = $preview }

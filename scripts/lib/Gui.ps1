@@ -51,6 +51,8 @@ function Get-GuiRunHeadline {
     if ($run.Scope -eq 'repair') { $name = 'Repair run' }
     elseif ($run.Scope -eq 'convert') { $name = 'Sync for the folder change' }
     elseif ($run.Scope -eq 'some') { $name = 'Selected folders' }
+    elseif ($run.Scope -eq 'first') { $name = 'First sync' }
+    elseif ($run.Scope -eq 'changes') { $name = 'Changed folders' }
     $next = Format-GuiWhen $NextRun $Now
     if ($next) { $next = " The next scheduled check is $next." }
 
@@ -71,7 +73,7 @@ function Get-GuiRunHeadline {
         if ($failed -gt 0) { $detail += " $failed with problems." }
         if ($skipped -gt 0) { $detail += " $skipped skipped." }
         if ($total -eq 0) { $detail = 'You can keep using your PC.' }
-        if ($run.Scope -in @('repair', 'convert')) { $detail = "$name. $detail" }
+        if ($run.Scope -in @('first', 'repair', 'convert', 'changes')) { $detail = "$name. $detail" }
         return @{ Situation = 'running'; Tone = 'ok'; Title = $title; Detail = $detail }
     }
     if ($Activity.Kind -eq 'interrupted') {
@@ -137,6 +139,37 @@ function Get-GuiPrivateUnconfirmedHeadline {
         $detail = 'The last sync was skipped because your list of encrypted folders needed confirming. It is confirmed now, so you can sync again.'
     }
     @{ Situation = 'private-unconfirmed'; Tone = 'warn'; Title = $title; Detail = $detail }
+}
+
+function Get-GuiChangeDetection {
+    param([hashtable]$Config, [switch]$SyncEnabled, [switch]$WatchEnabled, [datetime]$Now)
+    $queue = Get-TargetQueue -StateDir $Config.StateDir
+    $detector = $queue.Detector
+    $reason = $detector.Reason
+    $mode = $detector.Mode
+    if (-not $SyncEnabled) { $reason = 'sync-paused'; $mode = 'off' }
+    elseif ([string]$Config.Layout -cne 'tree') { $reason = 'layout'; $mode = 'off' }
+    elseif (-not $WatchEnabled) { $reason = 'watch-off'; $mode = 'off' }
+    elseif ($detector.LastTick -and ([datetime]$detector.LastTick).ToUniversalTime() -lt $Now.ToUniversalTime().AddMinutes(-30)) {
+        $reason = 'watch-overdue'
+        $mode = 'off'
+    }
+    $entries = @(Get-TreeEntries -Config $Config | Where-Object {
+        -not $_.Paused -and -not $_.Stopped -and (Test-TreeRegionRoot -TreeEntry $_)
+    })
+    $untrusted = @(foreach ($entry in $entries) {
+        $key = Get-TargetTreeKey $entry
+        if ($detector.Untrusted.ContainsKey($key)) {
+            $private = $entry.Kind -eq 'private'
+            $name = [string]$entry.Entry['Name']
+            if ($private) { $name = 'Encrypted folder' }
+            @{ Name = $name; Private = $private; Reason = $detector.Untrusted[$key] }
+        }
+    })
+    @{
+        Mode = $mode; Pending = $queue.Items.psbase.Count; Untrusted = $untrusted; LastScan = $detector.LastScan
+        LastError = $detector.LastError; Reason = $reason; CanQueue = [bool]($SyncEnabled -and $WatchEnabled)
+    }
 }
 
 function Get-GuiStatus {
@@ -424,6 +457,7 @@ function Get-GuiStatus {
         Day       = @{ UsedGB = $mstat.DayUsedGB; BudgetGB = $mstat.DayBudgetGB }
         Space     = @{ UsedBytes = $null; TotalBytes = $null }
         LayoutMigrationNeeded = [bool]$mstat.LayoutMigrationNeeded
+        ChangeDetection = $Facts['ChangeDetection']
     }
     if ($null -ne $info) { $res.RunStamp = $info['Finished'] }
     if ($null -ne $run) {
@@ -484,7 +518,7 @@ function Get-GuiStatus {
             $warning = Get-GuiPrivateUnconfirmedHeadline -Issues $issues -Result $run.Result -Config $Config -State $State -Finished $finished -Now $Now
             if ($null -ne $warning) { $runHeadline = $warning }
         }
-        if ($runHeadline.Situation -eq 'ok' -and $run.Scope -in @('some', 'repair', 'convert')) {
+        if ($runHeadline.Situation -eq 'ok' -and $run.Scope -in @('some', 'first', 'repair', 'convert', 'changes')) {
             # A scoped run can succeed while LastRunInfo retains another folder's issue.
             $outstanding = $folders | Where-Object { $_.Pill -eq 'Needs attention' -and $run.Order -notcontains $_.RunToken } | Select-Object -First 1
             if ($null -ne $outstanding) {

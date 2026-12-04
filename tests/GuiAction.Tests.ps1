@@ -582,6 +582,152 @@ Describe 'Invoke-GuiRequest' {
             }
             (Invoke-Req (New-Req 'sync.repair' @{ name = 'Nope' }) $s.Path).error.code | Should -Be 'not-found'
         }
+        It 'sync.folder starts the detached engine with the owning region key as Targets' {
+            $s = New-TestSetup -Tree
+            $cfg = Get-MirrorConfig -Path $s.Path
+            $cfg.Pairs[0].Name = 'Top Folder'
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
+                $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and
+                $Arguments -match 'Invoke-Sync\.ps1' -and $Arguments -match '-Targets "Top Folder"$' -and
+                $Arguments -notmatch '-Resync'
+            }
+            Should -Invoke Start-GuiTask -Times 0 -Exactly
+        }
+        It 'sync.folder on a nested child answers with its owning region and partOf' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = (Join-Path $s.Docs 'Sub') }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            $r.data.scope.name | Should -BeExactly 'Docs'
+            $r.data.scope.private | Should -BeFalse
+            $r.data.scope.partOf | Should -BeExactly 'Sub'
+        }
+        It 'sync.folder refuses <Case> before starting anything' -TestCases @(
+            @{ Case = 'a paused folder'; Flag = 'Paused'; MessagePattern = 'resume' }
+            @{ Case = 'a stopped folder'; Flag = 'Stopped'; MessagePattern = 'stopped' }
+            @{ Case = 'Sync off'; Flag = $null; MessagePattern = 'Settings' }
+            @{ Case = 'a used-up budget'; Flag = $null; MessagePattern = 'transfer limit' }
+        ) {
+            param($Case, $Flag, $MessagePattern)
+            $s = New-TestSetup -Tree
+            if ($Flag) {
+                $cfg = Get-MirrorConfig -Path $s.Path
+                $cfg.Pairs[0][$Flag] = $true
+                [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            }
+            if ($Case -eq 'Sync off') {
+                Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled' } }
+            }
+            if ($Case -eq 'a used-up budget') {
+                $st = New-MirrorState
+                $st.DayStopped = '2026-10-25'
+                Save-MirrorState -StateDir $s.StateDir -State $st
+            }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -BeExactly 'refused'
+            $r.error.message | Should -Match $MessagePattern
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+        It 'sync.folder returns locked while another run holds the lock' {
+            $s = New-TestSetup -Tree
+            Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled' } } -ParameterFilter {
+                $TaskName -eq 'PikPakMirror-Watch'
+            }
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            $lock | Should -Not -BeNullOrEmpty
+            try {
+                $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+                $r.ok | Should -BeFalse
+                $r.error.code | Should -BeExactly 'locked'
+                Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+        }
+        It 'sync.folder M0M1 review queues while busy with Watch on and retains the immediate owning scope' {
+            $s = New-TestSetup -Tree
+            $path = Join-Path $s.Docs 'Sub'
+            Mock Start-GuiDetached { }
+            Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready' } }
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            $lock | Should -Not -BeNullOrEmpty
+            try {
+                $r = Invoke-Req (New-Req 'sync.folder' @{ path = $path }) $s.Path
+                $r.ok | Should -BeTrue
+                $r.data.started | Should -BeFalse
+                $r.data.queued | Should -BeTrue
+                $r.data.scope.name | Should -BeExactly 'Docs'
+                $r.data.scope.private | Should -BeFalse
+                $r.data.scope.partOf | Should -BeExactly 'Sub'
+                (Get-TargetQueue -StateDir $s.StateDir).Items.Docs.Sources | Should -Contain 'manual'
+                Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+        }
+        It 'sync.folder saves manual work before starting the detached process' {
+            $s = New-TestSetup -Tree
+            $script:TargetQueueAtLaunch = $null
+            Mock Start-GuiDetached { $script:TargetQueueAtLaunch = Get-TargetQueue -StateDir $s.StateDir }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            $script:TargetQueueAtLaunch.Items.Docs.Sources | Should -Contain 'manual'
+        }
+        It 'Watch is toggled with Sync when Settings sets paused to <Paused>' -TestCases @(
+            @{ Paused = $true }
+            @{ Paused = $false }
+        ) {
+            param($Paused)
+            $s = New-TestSetup -Tree
+            Mock Set-GuiTaskEnabled { }
+            $r = Invoke-Req (New-Req 'schedule.set' @{ paused = $Paused }) $s.Path
+            $r.ok | Should -BeTrue
+            Should -Invoke Set-GuiTaskEnabled -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' -and $Enabled -eq (-not $Paused) }
+            Should -Invoke Set-GuiTaskEnabled -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Watch' -and $Enabled -eq (-not $Paused) }
+        }
+        It 'ChangeDetection reports pending and fallback reasons without leaking an encrypted path' {
+            $s = New-TestSetup -Tree -Private
+            Mock Get-GuiAboutInfo { @{ UsedBytes = 100; TotalBytes = 1000; Error = $null } }
+            Mock Get-GuiBackupInfo { @{} }
+            Mock Invoke-RcloneOutput {
+                $i = [array]::IndexOf($Arguments, '--')
+                [pscustomobject]@{ ExitCode = 0; Output = @($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_ `t enc-$_" }) }
+            }
+            $queue = Get-TargetQueue -StateDir $s.StateDir
+            $null = Add-TargetWork -Queue $queue -StateKey Docs -Source pc-change -Now $script:Now
+            $null = Add-TargetWork -Queue $queue -StateKey 'private:Photos' -Source recheck -Now $script:Now
+            $queue.Detector.Mode = 'inventory'
+            $queue.Detector.LastScan = $script:Now.ToString('o')
+            $queue.Detector.Untrusted = @{ 'private:Photos' = 'too-large' }
+            Save-TargetQueue -StateDir $s.StateDir -Queue $queue
+            $r = Invoke-Req (New-Req 'status') $s.Path
+            $r.ok | Should -BeTrue
+            $cd = $r.data.ChangeDetection
+            $cd.Mode | Should -BeExactly 'inventory'
+            $cd.Pending | Should -Be 2
+            @($cd.Untrusted).Count | Should -Be 1
+            $cd.Untrusted[0].Private | Should -BeTrue
+            $cd.Untrusted[0].Reason | Should -BeExactly 'too-large'
+            ($cd | ConvertTo-Json -Depth 5 -Compress) | Should -Not -Match ([regex]::Escape($s.Photos.Replace('\','\\')))
+        }
+        It 'sync.folder preview names the region and the targeted command' {
+            $s = New-TestSetup -Tree
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = (Join-Path $s.Docs 'Sub') } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeFalse
+            $preview = $r.data.preview -join "`n"
+            $preview | Should -Match 'Docs'
+            $preview | Should -Match 'Invoke-Sync\.ps1'
+            $preview | Should -Match '-Targets "?Docs"?'
+            $preview | Should -Not -Match '-Resync'
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
         It 'F6: holding.list does not call the encrypted remote when the config has no PrivatePaths key' {
             $ctx = @{ Config = @{ LocalHolding = (Join-Path $TestDrive 'nohold'); Remote = 'pikpak'; HoldingRoot = 'PC-Holding'; PrivateRemote = 'private'; Pairs = @() }; Now = $script:Now }
             $script:listed = New-Object System.Collections.Generic.List[string]

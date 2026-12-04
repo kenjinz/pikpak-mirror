@@ -22,9 +22,14 @@ The latest such job appears with the file history and remains visible after an e
 
 ## First sync after Add or Start
 
-On `feat/targeted-add-start-sync`, saving **Add folder** or **Start sync** requests an immediate merge for the
-eligible regions the action adds or starts. A region is a folder and the descendants covered by its sync session.
-The launch uses just the saved region keys. **Sync now** and the scheduled task still run the full mirror.
+Saving **Add folder** or **Start sync** requests an immediate first merge for the eligible regions the action adds
+or starts. A region is a folder and the descendants covered by its sync session. The launch uses the saved region
+keys and checks eligibility again under the sync lock. Home reports this run as **First sync**.
+
+**Sync this folder** uses the selected path's active region for an ordinary comparison and may bring in another
+region when a move needs both sides. The change watcher queues local inventory changes for ordinary comparisons.
+First sync leaves that queue, its inventory baselines, and any outstanding full check for the ordinary sync paths.
+**Sync now** and the scheduled task still check the full mirror.
 
 - **Add folder** targets the new folder and any eligible independent regions created by that Add. **Keep both**
   targets the newly added folder. Adding under an active parent of the same kind gives the child its own region.
@@ -254,6 +259,8 @@ upload of a large library then takes months, so list the most important folders 
 | `gui/` | The desktop app code (Tauri). `scripts\Invoke-GuiAction.ps1` is the helper it uses |
 | `config/mirror.config.sample.psd1` | Template for your config. The app (or `Install.ps1`) copies it to `config/mirror.config.psd1`, which is yours and is not in the repository |
 | `scripts/` | The scripts. `tests/` holds the automated tests: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1` |
+| `scripts/lib/Targeted.ps1` and `scripts/lib/Inventory.ps1` | The per-profile queue at `<StateDir>\changes\queue.json` and hashed region baselines at `<StateDir>\changes\inv\`. The watcher commits pending work before replacing a baseline. A successful comparison can confirm only the generation it covered. |
+| `scripts/Invoke-Watch.ps1` and `scripts/lib/Watch.ps1` | `PikPakMirror-Watch` runs under the same limited interactive user as `PikPakMirror-Sync`. It prioritizes a pending full check, then runs due regions through the existing sync lock and budget gates. |
 
 ## For a developer continuing the code
 

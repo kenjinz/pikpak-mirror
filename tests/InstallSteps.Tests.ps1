@@ -106,6 +106,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         Mock Register-ScheduledTask { }
         Mock Disable-ScheduledTask { }
         Mock Enable-ScheduledTask { }
+        Mock Get-ScheduledTask { $null } -ParameterFilter { $TaskName -eq 'PikPakMirror-Watch' }
     }
 
     It 're-registers the sync task when SyncTime changed (once a day)' {
@@ -113,7 +114,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -DailyAt '20:00'
         Mock Get-ScheduledTask { $fake }
         $r = Register-MirrorTasks -Config @{ SyncTime = '22:30'; SyncAtLogon = $true; SyncIntervalMinutes = 0 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync
-        Should -Invoke Register-ScheduledTask -Times 1 -Exactly
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
         $r.Done | Should -BeTrue
     }
 
@@ -122,7 +123,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -DailyAt '22:30'
         Mock Get-ScheduledTask { $fake }
         $r = Register-MirrorTasks -Config @{ SyncTime = '22:30'; SyncIntervalMinutes = 0 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync
-        Should -Invoke Register-ScheduledTask -Times 0
+        Should -Invoke Register-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
         $r.Skipped | Should -BeTrue
     }
 
@@ -131,7 +132,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -RepeatInterval 'PT1H'
         Mock Get-ScheduledTask { $fake }
         $r = Register-MirrorTasks -Config @{ SyncTime = '20:00' } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync
-        Should -Invoke Register-ScheduledTask -Times 0
+        Should -Invoke Register-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
         $r.Skipped | Should -BeTrue
     }
 
@@ -140,7 +141,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -RepeatInterval 'PT1H'
         Mock Get-ScheduledTask { $fake }
         [void](Register-MirrorTasks -Config @{ SyncIntervalMinutes = 30 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync)
-        Should -Invoke Register-ScheduledTask -Times 1 -Exactly
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
     }
 
     It 'skips a task registered on another day (the one-time start date does not matter)' {
@@ -148,7 +149,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -RepeatInterval 'PT60M' -OnceStart '2025-03-09T00:00:00+07:00'
         Mock Get-ScheduledTask { $fake }
         $r = Register-MirrorTasks -Config @{ SyncIntervalMinutes = 60 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync
-        Should -Invoke Register-ScheduledTask -Times 0
+        Should -Invoke Register-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
         $r.Skipped | Should -BeTrue
     }
 
@@ -157,7 +158,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -RepeatInterval 'PT1H' -OldDailyRepeat
         Mock Get-ScheduledTask { $fake }
         $r = Register-MirrorTasks -Config @{ SyncIntervalMinutes = 60 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync
-        Should -Invoke Register-ScheduledTask -Times 1 -Exactly
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
         $r.Done | Should -BeTrue
     }
 
@@ -165,7 +166,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         Mock Get-ScheduledTask { $null }
         [void](Register-MirrorTasks -Config @{ SyncIntervalMinutes = 60; SyncAtLogon = $false } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync)
         Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter {
-            (@($Trigger).Count -eq 1) -and ($Trigger[0].CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger') -and
+            $TaskName -eq 'PikPakMirror-Sync' -and (@($Trigger).Count -eq 1) -and ($Trigger[0].CimClass.CimClassName -eq 'MSFT_TaskTimeTrigger') -and
             ($Trigger[0].Repetition.Interval -eq 'PT1H') -and [string]::IsNullOrEmpty([string]$Trigger[0].Repetition.Duration)
         }
     }
@@ -175,7 +176,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -DailyAt '00:00'
         Mock Get-ScheduledTask { $fake }
         [void](Register-MirrorTasks -Config @{ SyncIntervalMinutes = 60 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync)
-        Should -Invoke Register-ScheduledTask -Times 1 -Exactly
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
     }
 
     It 'keeps an enabled task enabled when it is re-registered' {
@@ -183,7 +184,7 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old -State 'Ready'
         Mock Get-ScheduledTask { $fake }
         [void](Register-MirrorTasks -Config @{ SyncIntervalMinutes = 60 } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync)
-        Should -Invoke Disable-ScheduledTask -Times 0
+        Should -Invoke Disable-ScheduledTask -Times 0 -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
     }
 
     It 're-registers when SyncAtLogon changes the trigger set' {
@@ -191,7 +192,51 @@ Describe 'InstallSteps: Register-MirrorTasks' {
         $fake = New-FakeTask -Spec $old
         Mock Get-ScheduledTask { $fake }
         [void](Register-MirrorTasks -Config @{ SyncAtLogon = $false } -ConfigPath $cfgPath -RepoRoot $repo -Kind Sync)
-        Should -Invoke Register-ScheduledTask -Times 1 -Exactly
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
+    }
+}
+
+Describe 'Watch task registration and startup' {
+    BeforeEach {
+        Mock Register-ScheduledTask { }
+        Mock Disable-ScheduledTask { }
+        Mock Enable-ScheduledTask { }
+        Mock Unregister-ScheduledTask { throw 'No task should be unregistered by this fixture.' }
+        Mock Test-SyncRunning { $false }
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        Mock New-ScheduledTaskPrincipal { $principal }
+    }
+
+    It 'registers Watch with the same limited interactive principal and enabled state as Sync for <Mode>' -TestCases @(
+        @{ Mode = 'disabled installation'; Enable = $false; DisabledCount = 1 }
+        @{ Mode = 'enabled installation'; Enable = $true; DisabledCount = 0 }
+    ) {
+        param($Enable, $DisabledCount)
+        Mock Get-ScheduledTask { $null }
+        $null = Register-MirrorTasks -Config @{ SyncAtLogon = $false } -ConfigPath $cfgPath -RepoRoot $repo -EnableSchedule:$Enable
+        foreach ($expectedTask in 'PikPakMirror-Sync','PikPakMirror-Watch') {
+            Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter {
+                $TaskName -eq $expectedTask -and $null -ne $Principal
+            }
+            Should -Invoke Disable-ScheduledTask -Times $DisabledCount -Exactly -ParameterFilter { $TaskName -eq $expectedTask }
+        }
+        Should -Invoke New-ScheduledTaskPrincipal -Times 2 -Exactly -ParameterFilter {
+            $LogonType -eq 'Interactive' -and $RunLevel -eq 'Limited' -and $UserId -eq $user
+        }
+    }
+
+    It 'startup cleanup registers a missing Watch task and preserves the existing enabled Sync task' {
+        $spec = New-MirrorTaskSpec -Kind Sync -RepoRoot $repo -ConfigPath $cfgPath -SyncIntervalMinutes 60
+        $sync = New-FakeTask -Spec $spec
+        Mock Get-ScheduledTask { if ($TaskName -eq 'PikPakMirror-Sync') { $sync } }
+        $state = Join-Path $TestDrive 'startup-state'
+        $classes = 'Software\PikPakWatchTest' + [guid]::NewGuid().ToString('N')
+        $cleanup = @{ Config = @{ StateDir = $state; SyncIntervalMinutes = 60 }; ConfigPath = $cfgPath; RepoRoot = $repo; ClassesRoot = $classes }
+        $null = Invoke-MirrorCleanup @cleanup
+        Should -Invoke Register-ScheduledTask -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Watch' }
+        Should -Invoke Register-ScheduledTask -Times 0 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' }
+        Should -Invoke Disable-ScheduledTask -Times 0 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Watch' }
     }
 }
 

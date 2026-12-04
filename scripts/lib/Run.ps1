@@ -193,7 +193,7 @@ function Update-FolderFilterFile {
     # Throws 'crypt-names-failed: ...' (New-RegionFilterRules) and then writes nothing when the region's rules
     # cannot be complete.
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder, [string]$Path)
     $region = $Folder
     if (-not $Folder.ContainsKey('Excludes')) {
         $region = @{ Kind = $Folder.Kind; Excludes = @() }
@@ -207,7 +207,7 @@ function Update-FolderFilterFile {
     $excludes = [string[]]@($rules | Select-Object -First ($rules.Count - $nGlobal))
     $encRegion = @{ Kind = $region['Kind']; Excludes = @(@($region['Excludes']) | Where-Object { $_ -and [bool]$_.Encrypted }) }
     $encExcludes = [string[]]@(New-RegionFilterRules -Region $encRegion -GlobalRulesPath $Config.GlobalFiltersFile -ExcludesOnly)
-    $path = Get-FolderFilterPath -Config $Config -Folder $Folder
+    if (-not $Path) { $Path = Get-FolderFilterPath -Config $Config -Folder $Folder }
     $dir = Split-Path -Path $path -Parent
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     [IO.File]::WriteAllLines($path, $rules, (New-Object Text.UTF8Encoding $false))
@@ -342,7 +342,8 @@ function Send-RunIssueToast {
 
 function Invoke-RegionSync {
     param([hashtable]$Config, [hashtable]$Folder, [string]$FilterFile, [hashtable]$PairState,
-        [datetime]$Now, [long]$BudgetBytes, [bool]$Resync, [hashtable]$Context, [string]$Label, $Activity, [string]$Token)
+        [datetime]$Now, [long]$BudgetBytes, [bool]$Resync, [hashtable]$Context, [string]$Label, $Activity, [string]$Token,
+        [hashtable]$Metrics, [System.Collections.Generic.List[string]]$ComparedKeys)
     if ($Resync -and $PairState['GuardedResync'] -eq $true) {
         $guard = Invoke-GuardedResync -Folder $Folder -FilterFile $FilterFile -Now $Now
         if (-not $guard.Ok) { return @{ GuardProblem = $guard.Reason } }
@@ -363,8 +364,13 @@ function Invoke-RegionSync {
         $activityArgs.OnProgress = { param($obj) Update-ActivityFromLogObject $Activity $Token $obj }
         $activityArgs.OnProgressTick = { Save-ActivityFailures $Activity }
     }
-    $result = Invoke-Rclone @activityArgs -Arguments @(New-BisyncArgs -Config $Config -Folder $Folder -FiltersFile $FilterFile -Date $Now `
-            -BudgetBytes $BudgetBytes -Resync:$Resync -LogFile $log)
+    $bisyncArgs = @(New-BisyncArgs -Config $Config -Folder $Folder -FiltersFile $FilterFile -Date $Now `
+        -BudgetBytes $BudgetBytes -Resync:$Resync -LogFile $log)
+    $Metrics.Compared++
+    $ComparedKeys.Add([string]$Folder.StateKey)
+    if ($Resync) { $Metrics.Resynced++ }
+    $result = Invoke-Rclone @activityArgs -Arguments $bisyncArgs
+    $Metrics.Bytes += [long]$result.Bytes
     @{ Result = $result; Log = $log }
 }
 
@@ -412,11 +418,12 @@ function Invoke-MirrorRun {
     [CmdletBinding()]
     # -OnlyFolders: when not empty, only the folders whose StateKey is listed (case-insensitive) are synced; the
     # others are not attempted (their state and notification memory stay as they are), and the prune (6.) and
-    # success bookkeeping (8.) are left to the next full run. Empty: every folder, exactly as before.
+    # success bookkeeping (8.) are left to the next full run. -ExpandMoves requires a valid selection.
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][datetime]$Now, [string[]]$ForceResync = @(),
-        [string[]]$OnlyFolders = @(), [ValidateSet('repair', 'convert')][string]$Scope,
+        [string[]]$OnlyFolders = @(), [ValidateSet('repair', 'convert', 'changes')][string]$Scope, [switch]$ExpandMoves,
         [ValidateSet('full', 'first')][string]$Mode = 'full', [string]$FirstConfigPath)
 
+    $runTime = [Diagnostics.Stopwatch]::StartNew()
     $ran = New-Object System.Collections.Generic.List[string]
     $only = @(@($OnlyFolders) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) } | ForEach-Object { [string]$_ })
     $first = $Mode -eq 'first'
@@ -424,9 +431,22 @@ function Invoke-MirrorRun {
         $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         $only = @($only | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $seen.Add($_) })
         if ($only.Count -eq 0) { throw 'First sync requires at least one folder key.' }
-        if ($Scope -or @($ForceResync | Where-Object { $_ }).Count -gt 0) { throw 'First sync cannot be combined with repair or conversion.' }
+        if ($Scope -or $ExpandMoves -or @($ForceResync | Where-Object { $_ }).Count -gt 0) { throw 'First sync cannot be combined with repair, conversion or ordinary targeting.' }
     }
-    $partial = $only.Count -gt 0
+    $targetedRun = $ExpandMoves -or $Scope -eq 'changes'
+    $partial = $targetedRun -or $only.Count -gt 0
+    $scopeName = 'all'
+    if ($first) { $scopeName = 'first' }
+    elseif ($Scope) { $scopeName = $Scope }
+    elseif ($partial) { $scopeName = 'some' }
+    $metrics = @{
+        Scope = $scopeName; Regions = 0; Selected = 0; ReconcileListed = 0; ReconcileDirs = 0
+        ReconcileMs = 0; ReconcileListMs = 0; ReconcileIdSearchMs = 0; IdSearchIds = 0
+        MovesMade = 0; Expanded = 0; Compared = 0; ComparedKeys = [string[]]@()
+        Resynced = 0; Bytes = [long]0; RunMs = 0
+    }
+    $comparedKeys = New-Object 'System.Collections.Generic.List[string]'
+    $inventorySignatures = @{}
     $skipped = New-Object System.Collections.Generic.List[string]
     $errors = New-Object System.Collections.Generic.List[string]
     $title = $script:MirrorToastTitle
@@ -439,9 +459,14 @@ function Invoke-MirrorRun {
     $movedCount = 0
     # OldCopies: what step 5b did (Invoke-PendingOldCopyDeletes: @{ Deleted; Waiting; Dropped }), $null when it did not run.
     $oldCopies = $null
+    $completedRegionPass = $false
     $skipReasons = @{}
     $result = {
-        $out = [ordered]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray(); Moved = $movedCount; OldCopies = $oldCopies }
+        $metrics.RunMs = $runTime.ElapsedMilliseconds
+        $metrics.ComparedKeys = $comparedKeys.ToArray()
+        $out = [ordered]@{ Ran = $ran.ToArray(); Skipped = $skipped.ToArray(); Errors = $errors.ToArray(); Moved = $movedCount
+            OldCopies = $oldCopies; Metrics = $metrics; InventorySignatures = $inventorySignatures
+            CompletedRegionPass = $completedRegionPass }
         if ($first) { $out['SkipReasons'] = $skipReasons }
         [pscustomobject]$out
     }
@@ -472,16 +497,18 @@ function Invoke-MirrorRun {
     $lock = Enter-MirrorLock -StateDir $Config.StateDir
     if ($null -eq $lock) { $skipped.Add('locked'); return (& $result) }
 
-    $scopeName = 'all'
-    if ($Scope) { $scopeName = $Scope }
-    elseif ($partial) { $scopeName = 'some' }
     $runStatus = $null
     $activity = $null
     $runTokens = @{}
     $state = $null
     $index = $null
     $searched = $null
+    $stopped = $false
     try {
+        if ($targetedRun -and ($only.Count -eq 0 -or @($OnlyFolders | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0)) {
+            $skipped.Add('target-unavailable')
+            return (& $result)
+        }
         if ($first -and $FirstConfigPath) {
             $current = Get-MirrorConfig -Path $FirstConfigPath
             if ([string]$current.StateDir -ine [string]$Config.StateDir) { throw 'Sync settings changed before the run. Try again.' }
@@ -549,7 +576,6 @@ function Invoke-MirrorRun {
         $remaining = [long](Get-RunBudget -State $state -Config $Config -Now $Now)
 
         $ctx = @{ StateDir = $Config.StateDir; Now = $Now; LogCounter = 0 }
-        $stopped = $false
 
         # Layout gate: a config without Layout 'tree' is still on the older flat PikPak layout; syncing it with tree
         # places would upload everything again. Nothing is synced until the app has reorganised PikPak. Not a
@@ -582,6 +608,14 @@ function Invoke-MirrorRun {
         # two entries that can sync and share an Id are still both refused.
         $all = @(Get-SyncFolders -Config $Config | Where-Object { -not $_.Stopped })
         $regions = @(Get-SyncRegions -Config $Config)
+        $metrics.Regions = $regions.Count
+        if ($targetedRun) {
+            $activeKeys = @($regions | Where-Object { -not $_.Paused -and -not $_.Stopped } | ForEach-Object StateKey)
+            if (@($only | Where-Object { $_ -notin $activeKeys }).Count -gt 0) {
+                $skipped.Add('target-unavailable')
+                return (& $result)
+            }
+        }
         $marker = Set-RegionEncryptedMarker -Config $Config -Regions $regions -Cached ([string]$state.EncryptedMarkerName)
         if (-not $first -and -not [string]::IsNullOrEmpty([string]$marker)) { $state.EncryptedMarkerName = [string]$marker }
         $isSeeded = {
@@ -609,6 +643,7 @@ function Invoke-MirrorRun {
             }
             if ($folders.Count -eq 0) { return (& $result) }
         }
+        $metrics.Selected = @($folders | Where-Object { -not $_.Paused }).Count
         if ($null -ne $runStatus) {
             try {
                 $runStatus.Order = [string[]]@($folders | Where-Object { -not $_.Paused } | ForEach-Object {
@@ -658,7 +693,40 @@ function Invoke-MirrorRun {
             }
             $selected = $null
             if ($partial) { $selected = [string[]]@($folders | ForEach-Object { [string]$_.StateKey }) }
-            $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile.ToArray() -AllRegions $regions -Index $index -Searched $searched -Context $ctx -Selected $selected
+            $recTime = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $reconcileArgs = @{}
+                if ($ExpandMoves) { $reconcileArgs.ExpandSelected = $true }
+                $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile.ToArray() -AllRegions $regions -Index $index -Searched $searched -Context $ctx -Selected $selected @reconcileArgs
+            }
+            finally { $metrics.ReconcileMs = $recTime.ElapsedMilliseconds }
+            if ($null -ne $rec.Metrics) {
+                $metrics.ReconcileListed = $rec.Metrics.Listed
+                $metrics.ReconcileDirs = $rec.Metrics.Dirs
+                $metrics.ReconcileListMs = [long]$rec.Metrics.ListMs
+                $metrics.ReconcileIdSearchMs = [long]$rec.Metrics.IdSearchMs
+                $metrics.IdSearchIds = $rec.Metrics.IdSearchIds
+                $metrics.MovesMade = [int]$rec.Metrics.MovesMade
+                $metrics.Expanded = [int]$rec.Metrics.Expanded
+            }
+            if ($ExpandMoves -and $rec.Added) {
+                $partners = @($regions | Where-Object { $_.StateKey -in $rec.Added })
+                $folders += $partners
+                $only += $rec.Added
+                $metrics.Selected += $partners.Count
+                if ($null -ne $runStatus) {
+                    try {
+                        foreach ($partner in $partners) {
+                            $token = Get-RunFolderToken -Kind $partner.Kind -Name $partner.Name
+                            $runTokens[[string]$partner.StateKey] = $token
+                            $runStatus.Order += $token
+                            Register-ActivityFolder $activity $token $partner.Name (Test-FolderLogEncrypted -Folder $partner)
+                        }
+                        Save-ActivityJournal $activity -Force
+                    }
+                    catch { }
+                }
+            }
             foreach ($fk in @($rec.Forced)) {
                 $fps = $state.Pairs[[string]$fk]
                 # (No state entry: never synced, so it resyncs anyway.)
@@ -878,7 +946,7 @@ function Invoke-MirrorRun {
                     $null = Clear-StaleBisyncLocks -Config $Config -Session $session
                 }
                 $sync = Invoke-RegionSync -Config $Config -Folder $folder -FilterFile $filter.Path -PairState $ps -Now $Now `
-                    -BudgetBytes $remaining -Resync $resync -Context $ctx -Label $labelName -Activity $activity -Token $token
+                    -BudgetBytes $remaining -Resync $resync -Context $ctx -Label $labelName -Activity $activity -Token $token -Metrics $metrics -ComparedKeys $comparedKeys
                 if ($sync.GuardProblem) {
                     $msg = '{0}: the merge is waiting. {1}' -f $name, $sync.GuardProblem
                     & $notify $key 'first-sync-collisions' $msg
@@ -942,6 +1010,9 @@ function Invoke-MirrorRun {
                         foreach ($d in $rec.Dirs[$key]) { $index[[string]$d.Id] = @{ Path = [string]$d.Path; Flags = [string]$d.Flags; Kind = [string]$d.Kind } }
                     }
                     $ran.Add($key)
+                    if (-not $first) {
+                        try { $inventorySignatures[$key] = Get-InventorySignature -Region $folder -FilterHash $filter.Hash } catch { }
+                    }
                 }
                 elseif ($r.ExitCode -eq 8 -or $r.BudgetHit) {
                     # Budget stop. Inside bisync the cutoff aborts the run (exit 7) and the listings are lost, so the
@@ -1015,6 +1086,8 @@ function Invoke-MirrorRun {
                 Complete-ActivityFolder $activity $token $folderOutcome $activityReason
             }
         }
+        # A full check can cover its request while individual regions still need attention.
+        $completedRegionPass = -not $stopped
         if ($stopped) {
             $skipped.Add('budget')
             # Remember which limit was the binding (smaller) one, so the rest of that day / month is paused.
@@ -1112,8 +1185,17 @@ function Invoke-MirrorRun {
         elseif ($dayPaused) { $snapshotResult = 'day-paused' }
         elseif ($skipped.Contains('layout')) { $snapshotResult = 'migration-needed' }
         elseif ($stopped) { $snapshotResult = 'budget-stopped' }
+        elseif ($skipped.Contains('target-unavailable')) { $snapshotResult = 'partial' }
         elseif ($issues.Count -gt 0) { $snapshotResult = 'partial' }
         try {
+            $metrics.RunMs = $runTime.ElapsedMilliseconds
+            try {
+                Write-MirrorLog -Config $Config -Message ('metrics: scope={0} regions={1} listed={2} dirs={3} reconcileMs={4} idSearch={5} compared={6} resynced={7} bytes={8} runMs={9} listMs={10} idSearchMs={11} movesMade={12} expanded={13}' -f
+                    $metrics.Scope, $metrics.Regions, $metrics.ReconcileListed, $metrics.ReconcileDirs, $metrics.ReconcileMs,
+                    $metrics.IdSearchIds, $metrics.Compared, $metrics.Resynced, $metrics.Bytes, $metrics.RunMs,
+                    $metrics.ReconcileListMs, $metrics.ReconcileIdSearchMs, $metrics.MovesMade, $metrics.Expanded)
+            }
+            catch { }
             if (-not $first -and $null -ne $index) {
                 try {
                     Save-IdIndex -Config $Config -Index $index
@@ -1125,7 +1207,7 @@ function Invoke-MirrorRun {
                 }
                 catch { try { Write-MirrorLog -Config $Config -Message ('saving the ID index failed: ' + $_.Exception.Message) } catch { } }
             }
-            if ($null -ne $state) {
+            if ($null -ne $state -and -not $skipped.Contains('target-unavailable')) {
                 # Forget solved problems: a folder that was attempted and did not raise a kind this run, a global
                 # check that was passed without raising. Not after a crash (unknown outcome); untouched keys stay.
                 if (-not $crashed) {

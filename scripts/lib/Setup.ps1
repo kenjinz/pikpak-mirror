@@ -13,7 +13,7 @@ function New-MirrorTaskSpec {
     # Sync is registered disabled unless -EnableSchedule (R14).
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][ValidateSet('Sync')][string]$Kind,
+        [Parameter(Mandatory)][ValidateSet('Sync','Watch')][string]$Kind,
         [Parameter(Mandatory)][string]$RepoRoot,
         [Parameter(Mandatory)][string]$ConfigPath,
         [switch]$EnableSchedule,
@@ -40,6 +40,13 @@ function New-MirrorTaskSpec {
     else { $triggers += @{ Type = 'Every'; Delay = $null; At = '00:00'; Minutes = $SyncIntervalMinutes } }
     $enabled = [bool]$EnableSchedule
     $description = 'PikPak Sync: two-way sync of the configured folders with PikPak.'
+    if ($Kind -eq 'Watch') {
+        $script = [IO.Path]::Combine($root, 'scripts\Invoke-Watch.ps1')
+        $description = 'PikPak Sync: check this PC for changes and sync affected folders.'
+        $triggers = @()
+        if ($SyncAtLogon) { $triggers += @{ Type = 'AtLogOn'; Delay = 'PT5M'; At = $null } }
+        $triggers += @{ Type = 'Every'; Delay = $null; At = '00:00'; Minutes = 5 }
+    }
     [pscustomobject]@{
         TaskName    = 'PikPakMirror-' + $Kind
         Description = $description

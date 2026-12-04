@@ -187,12 +187,14 @@ Describe 'Invoke-MirrorRun' {
         }
     }
 
-    It 'stops when private paths not confirmed' {
+    It 'stops when private paths not confirmed (FullCoverage)' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
         $script:calls.Count | Should -Be 0
         ($script:toasts -join "`n") | Should -Match 'Confirm-PrivatePaths'
         @($r.Errors).Count | Should -BeGreaterThan 0
+        ($r.CompletedRegionPass -is [bool]) | Should -BeTrue
+        $r.CompletedRegionPass | Should -BeFalse
         $run = Get-RunStatus -StateDir $cfg.StateDir
         $run.Result | Should -Be 'failed'
         $run.Order.Count | Should -Be 0
@@ -788,7 +790,7 @@ Describe 'Invoke-MirrorRun' {
         (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha'].Identity | Should -Be 'stale'
     }
 
-    It 'skips pair whose local folder is missing' {
+    It 'skips pair whose local folder is missing (FullCoverage)' {
         $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Gone'; Priority = 1; Create = $false }, @{ Name = 'Here'; Priority = 2 })
         Set-Confirmed $cfg
         $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
@@ -798,6 +800,24 @@ Describe 'Invoke-MirrorRun' {
         ($script:toasts -join "`n") | Should -Match 'Gone'
         @($r.Skipped) | Should -Contain 'Gone'
         @($r.Errors).Count | Should -Be 0
+        ($r.CompletedRegionPass -is [bool]) | Should -BeTrue
+        $r.CompletedRegionPass | Should -BeTrue
+    }
+
+    It 'FullCoverage finishes the pass when a failed region is followed by a successful region' {
+        $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Beta'; Priority = 1 }, @{ Name = 'Alpha'; Priority = 2 })
+        Set-Confirmed $cfg
+        $bad = $cfg.Pairs[0].Local
+        $script:responder = {
+            param($args1)
+            if ($args1[0] -eq 'bisync' -and $args1[1] -eq $bad) { @{ ExitCode = 1 } }
+        }.GetNewClosure()
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        @($r.Errors).Count | Should -Be 1
+        ($r.Ran -join ',') | Should -BeExactly 'Alpha'
+        @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be 2
+        ($r.CompletedRegionPass -is [bool]) | Should -BeTrue
+        $r.CompletedRegionPass | Should -BeTrue
     }
 
     It 'needs-resync is reported, not auto-fixed' {
@@ -839,7 +859,7 @@ Describe 'Invoke-MirrorRun' {
         @($r.Errors).Count | Should -Be 1
     }
 
-    It 'J1: bisync exit 7 with BudgetHit is a budget stop: no error, no toast, Seeded false, later pairs skipped' {
+    It 'J1: bisync exit 7 with BudgetHit is a budget stop: no error, no toast, Seeded false, later pairs skipped (FullCoverage)' {
         $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
         $fa = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
         $fb = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[1])
@@ -854,6 +874,8 @@ Describe 'Invoke-MirrorRun' {
         $script:toasts.Count | Should -Be 0
         @($r.Skipped) | Should -Contain 'budget'
         @($script:calls | Where-Object { $_[0] -eq 'bisync' }).Count | Should -Be 1
+        ($r.CompletedRegionPass -is [bool]) | Should -BeTrue
+        $r.CompletedRegionPass | Should -BeFalse
         $ps = (Get-MirrorState -StateDir $cfg.StateDir).Pairs['Alpha']
         $ps.Seeded | Should -BeFalse
         $ps.LastExit | Should -Be 7
@@ -2720,6 +2742,114 @@ Describe 'Invoke-MirrorRun' {
             (Get-MirrorState -StateDir $cfg.StateDir).Pairs.ContainsKey('Beta') | Should -BeFalse
         }
 
+        It 'separates reconcile cost from comparisons and bytes in Metrics' {
+            $pairs = @(foreach ($name in 'Alpha', 'Beta', 'Gamma', 'Delta') { @{ Name = $name; Priority = 1 } })
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs $pairs
+            Set-Confirmed $cfg
+            $seed = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $seed.Ran.Count | Should -Be 4
+            $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ Bytes = 10 } } }
+            Mock Write-MirrorLog { }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('Beta')
+            $r.Errors | Should -BeNullOrEmpty
+            $r.Metrics.ReconcileListed | Should -Be 4
+            $r.Metrics.Compared | Should -Be 1
+            ($r.Metrics.ComparedKeys -join ',') | Should -BeExactly 'Beta'
+            $r.Metrics.Resynced | Should -Be 0
+            $r.Metrics.Bytes | Should -Be 10
+            $r.Metrics.Scope | Should -BeExactly 'some'
+            Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Message -match '^metrics:' }
+            Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter {
+                $Message -match '^metrics: scope=some regions=4 listed=4 ' -and $Message -notmatch 'Alpha|Beta|Gamma|Delta'
+            }
+        }
+
+        It 'M0M1 review exposes reconcile listing and ID search milliseconds separately from total time' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            Set-Confirmed $cfg
+            Mock Invoke-RunReconcile {
+                $folder = $Regions[0]
+                @{
+                    Skips = @{}; Forced = @(); Dirs = @{}; Moved = 0
+                    Filters = @{ Alpha = (Update-FolderFilterFile -Config $Config -Folder $folder) }
+                    Metrics = @{ Listed = 1; Dirs = 1; ListMs = 23; IdSearchIds = 1; IdSearchMs = 47 }
+                }
+            }
+            Mock Write-MirrorLog { }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('Alpha')
+            $r.Metrics.ReconcileListMs | Should -Be 23
+            $r.Metrics.ReconcileIdSearchMs | Should -Be 47
+            $r.Metrics.ReconcileMs | Should -BeGreaterOrEqual 0
+            Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter {
+                $Message -match '^metrics:' -and $Message -match '\blistMs=23\b|\breconcileListMs=23\b' -and
+                $Message -match '\bidSearchMs=47\b|\breconcileIdSearchMs=47\b' -and $Message -notmatch 'Alpha'
+            }
+        }
+
+        It 'ExpandMoves compares both ends and retains ResyncPending when bisync fails' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
+            $a = $cfg.Pairs[0].Local; $b = $cfg.Pairs[1].Local
+            $sub = Join-Path $a 'Sub'
+            $null = New-Item -ItemType Directory -Path $sub
+            Set-Confirmed $cfg
+            $seed = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            $seed.Ran.Count | Should -Be 2
+            Move-Item -LiteralPath $sub -Destination (Join-Path $b 'Sub')
+            $script:calls.Clear(); $script:catCalls.Clear()
+            $script:catResponder = New-MoveResponder -Sources @('watch/Alpha/Sub')
+            $script:responder = { param($args1) if ($args1[0] -eq 'bisync') { @{ ExitCode = 1 } } }
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('Beta') -ExpandMoves
+            $r.Moved | Should -Be 1
+            $r.Metrics.Selected | Should -Be 2
+            $r.Metrics.Compared | Should -Be 2
+            (($r.Metrics.ComparedKeys | Sort-Object) -join ',') | Should -BeExactly 'Alpha,Beta'
+            $r.Metrics.Resynced | Should -Be 2
+            @(Get-BisyncLocals).Count | Should -Be 2
+            $state = Get-MirrorState -StateDir $cfg.StateDir
+            foreach ($pair in $cfg.Pairs) {
+                Get-Bisync $pair.Local | Should -Contain '--resync'
+                $state.Pairs[$pair.Name].ResyncPending | Should -BeTrue
+            }
+        }
+
+        It 'ExpandMoves compares a seeded region normally when there is no move or other resync reason' {
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            Set-Confirmed $cfg
+            $seed = Invoke-MirrorRun -Config $cfg -Now $script:Now
+            ($seed.Ran -join ',') | Should -BeExactly 'Alpha'
+            $script:calls.Clear()
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now.AddHours(1) -OnlyFolders @('Alpha') -ExpandMoves
+            ($r.Ran -join ',') | Should -BeExactly 'Alpha'
+            @(Get-BisyncLocals).Count | Should -Be 1
+            Get-Bisync $cfg.Pairs[0].Local | Should -Not -Contain '--resync'
+            $r.Metrics.Resynced | Should -Be 0
+        }
+
+        It 'ExpandMoves never compares an enclosing region when the selected key is stale' {
+            $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(
+                @{ Name = 'Alpha'; Priority = 1 },
+                @{ Name = 'Stale'; Priority = 2; Dir = 'Alpha\Stale' }
+            )
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders @('Stale') -ExpandMoves
+            $r.Ran | Should -BeNullOrEmpty
+            @(Get-BisyncLocals).Count | Should -Be 0
+        }
+
+        It 'Watch changes with <Selection> never falls back to a full run' -TestCases @(
+            @{ Selection = 'an empty selection'; Keys = @() }
+            @{ Selection = 'only blank keys'; Keys = @('',' ') }
+            @{ Selection = 'an unknown key'; Keys = @('Gone') }
+        ) {
+            param($Keys)
+            $cfg = New-TestConfig -Root (New-TestRoot)
+            Set-Confirmed $cfg
+            $r = Invoke-MirrorRun -Config $cfg -Now $script:Now -OnlyFolders $Keys -ExpandMoves -Scope changes
+            $r.Ran | Should -BeNullOrEmpty
+            @(Get-BisyncLocals).Count | Should -Be 0
+            @($script:calls | Where-Object { $_[0] -eq 'delete' }).Count | Should -Be 0
+        }
+
         It '-OnlyFolders lists and ID-settles every region, but syncs only the listed ones' {
             $cfg = New-TestConfig -Root (New-TestRoot) -Pairs @(@{ Name = 'Alpha'; Priority = 1 }, @{ Name = 'Beta'; Priority = 2 })
             Set-Confirmed $cfg
@@ -3221,6 +3351,22 @@ Describe 'Get-FolderIdentity' {
 
 Describe 'Update-FolderFilterFile' {
     AfterEach { $script:TreeCryptCache = $null }
+    It 'Update-FolderFilterFile -Path writes the same rules and hash elsewhere and leaves the run file alone' {
+        $cfg = New-TestConfig -Root (New-TestRoot)
+        $folder = @{ Kind = 'pair'; Name = 'Alpha'; StateKey = 'Alpha'; Excludes = @(
+                @{ PcRel = 'Paused'; EncLeaf = $null; Encrypted = $false },
+                @{ PcRel = 'Secret'; EncLeaf = 'encrypted-leaf'; Encrypted = $true }) }
+        $runFilter = Update-FolderFilterFile -Config $cfg -Folder $folder
+        $original = [IO.File]::ReadAllText($runFilter.Path)
+        [IO.File]::WriteAllText($runFilter.Path, 'fixture run file retained verbatim')
+        $detectorPath = Join-Path $cfg.StateDir 'changes\filters\inventory.txt'
+        $detectorFilter = Update-FolderFilterFile -Config $cfg -Folder $folder -Path $detectorPath
+        $detectorFilter.Path | Should -BeExactly $detectorPath
+        $detectorFilter.Hash | Should -BeExactly $runFilter.Hash
+        ($detectorFilter.EncryptedExcludes -join ',') | Should -BeExactly ($runFilter.EncryptedExcludes -join ',')
+        [IO.File]::ReadAllText($detectorPath) | Should -BeExactly $original
+        [IO.File]::ReadAllText($runFilter.Path) | Should -BeExactly 'fixture run file retained verbatim'
+    }
     It 'writes the rules without BOM and returns their hash' {
         $cfg = New-TestConfig -Root (New-TestRoot)
         $f = Update-FolderFilterFile -Config $cfg -Folder (New-SyncFolder -Config $cfg -Pair $cfg.Pairs[0])
@@ -3560,5 +3706,214 @@ Describe 'Invoke-Sync.ps1' {
         $errs = $null
         [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\scripts\Invoke-Sync.ps1'), [ref]$null, [ref]$errs) | Out-Null
         @($errs).Count | Should -Be 0
+    }
+
+    Context 'Targets entry point' {
+        BeforeEach {
+            # Keep the entry script and its exit behavior real. Replace the adjacent loader so every
+            # potential full run terminates at the recording boundary before any work or backup.
+            $root = New-TestRoot
+            $fixtureConfig = New-TestConfig -Root $root -Pairs @(
+                @{ Name = 'Alpha'; Priority = 1 },
+                @{ Name = 'Stale'; Priority = 2; Dir = 'Alpha\Stale' }
+            )
+            $entry = Join-Path $root 'Invoke-Sync.ps1'
+            $record = Join-Path $root 'engine-call.json'
+            $entryLog = Join-Path $root 'entry.log'
+            $fixtureRecordQueue = $false
+            $fixtureDuringRun = $null
+            $fixtureRunResult = @{ Ran = @(); Skipped = @(); Errors = @(); Moved = 0; Metrics = @{} }
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\scripts\Invoke-Sync.ps1') -Destination $entry
+            $lib = New-Item -ItemType Directory -Path (Join-Path $root 'lib')
+            [IO.File]::WriteAllText((Join-Path $lib.FullName '_load.ps1'), @'
+function Get-MirrorConfig { param($Path) $fixtureConfig }
+function Invoke-MirrorRun {
+    param($Config, $Now, [string[]]$ForceResync, [string[]]$OnlyFolders, [switch]$ExpandMoves, $Scope, $Mode, $FirstConfigPath)
+    $call = @{
+        ForceResync = @($ForceResync | Where-Object { $_ }); OnlyFolders = @($OnlyFolders)
+        ExpandMoves = [bool]$ExpandMoves; ScopeBound = $PSBoundParameters.ContainsKey('Scope')
+        Mode = $Mode; FirstConfigPath = $FirstConfigPath
+    }
+    if ($fixtureRecordQueue) {
+        $call.Queue = Get-TargetQueue -StateDir $Config.StateDir
+        if ($fixtureDuringRun) { & $fixtureDuringRun $Config $Now }
+    }
+    [IO.File]::WriteAllText($record, ($call | ConvertTo-Json -Depth 10 -Compress))
+    $fixtureRunResult
+}
+function Write-MirrorLog { param($Config, $Message) [IO.File]::AppendAllLines($entryLog, [string[]]@($Message)) }
+function Send-CrashToastOnce { param($Config, $Message) }
+function Publish-ConfigBackup { param($ConfigPath, $Config, $Now) }
+'@)
+        }
+
+        It 'Targets passes OnlyFolders and ExpandMoves without a Scope or forced resync' {
+            & $entry -ConfigPath $entry -Targets @('Alpha') | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $call = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+            ($call.OnlyFolders -join ',') | Should -BeExactly 'Alpha'
+            $call.ExpandMoves | Should -BeTrue
+            $call.ScopeBound | Should -BeFalse
+            $call.ForceResync | Should -BeNullOrEmpty
+        }
+
+        It 'Targets together with Resync exits 1 before invoking the engine' {
+            & $entry -ConfigPath $entry -Targets @('Alpha') -Resync @('Alpha') 2>$null | Out-Null
+            $LASTEXITCODE | Should -Be 1
+            Test-Path -LiteralPath $record | Should -BeFalse
+        }
+
+        It 'FirstSyncKeys with <Case> refuses before invoking the engine or touching the queue' -ForEach @(
+            @{ Case = 'Targets'; WithTarget = $true; WithPath = $false }
+            @{ Case = 'TargetPath'; WithTarget = $false; WithPath = $true }
+            @{ Case = 'Targets and TargetPath'; WithTarget = $true; WithPath = $true }
+        ) {
+            $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('["Alpha"]'))
+            $params = @{ ConfigPath = $entry; FirstSyncKeys = $payload }
+            if ($WithTarget) { $params.Targets = @('Alpha') }
+            if ($WithPath) { $params.TargetPath = $fixtureConfig.Pairs[0].Local }
+            # Keep detached path validation isolated even if the mixed-mode guard regresses.
+            Mock Get-GuiTaskInfo { @{ Enabled = $true } }
+            $output = & $entry @params 2>&1
+            $LASTEXITCODE | Should -Be 1
+            ($output -join ' ') | Should -Match 'Invalid first-sync folder keys'
+            Test-Path -LiteralPath $record | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $fixtureConfig.StateDir 'changes') | Should -BeFalse
+        }
+
+        It 'FirstSyncKeys stays scoped and leaves pending manual work and its inventory baseline alone' {
+            . (Join-Path $PSScriptRoot 'fixtures\targeted-fixtures.ps1')
+            $stateDir = $fixtureConfig.StateDir
+            $queuedAt = (Get-Date).AddHours(-1)
+            $baseline = New-InventoryGeneration Alpha $queuedAt
+            Save-InventoryBaseline -StateDir $stateDir -Baseline $baseline
+            $queue = New-TargetQueue
+            Add-TargetWork -Queue $queue -StateKey Alpha -Source manual -Now $queuedAt -Manual
+            $queue.FullPendingSince = $queuedAt.ToString('o')
+            $queue.FullGeneration = [guid]::NewGuid().ToString('N')
+            Save-TargetQueue -StateDir $stateDir -Queue $queue
+            $fixtureRunResult.Ran = @('Alpha')
+            $fixtureRunResult.CompletedRegionPass = $true
+            $fixtureRunResult.InventorySignatures = @{}
+
+            $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('["Alpha"]'))
+            & $entry -ConfigPath $entry -FirstSyncKeys $payload | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $call = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+            $call.Mode | Should -BeExactly 'first'
+            ($call.OnlyFolders -join ',') | Should -BeExactly 'Alpha'
+            $call.FirstConfigPath | Should -BeExactly $entry
+            $call.ExpandMoves | Should -BeFalse
+            $call.ScopeBound | Should -BeFalse
+            $call.ForceResync | Should -BeNullOrEmpty
+
+            Test-Path -LiteralPath (Join-Path $stateDir 'changes\queue.lock') | Should -BeFalse
+            $pending = Get-TargetQueue -StateDir $stateDir
+            $pending.Items.Alpha.Sources | Should -Contain 'manual'
+            $pending.Items.Alpha.Generation | Should -BeExactly $queue.Items.Alpha.Generation
+            $pending.FullGeneration | Should -BeExactly $queue.FullGeneration
+            $current = Get-InventoryBaseline -StateDir $stateDir -StateKey Alpha
+            $current.Generation | Should -BeExactly $baseline.Generation
+            $current.Trusted | Should -BeFalse
+        }
+
+        It 'Targets rejects <Case> before invoking the engine' -TestCases @(
+            @{ Case = 'an unknown key'; Keys = @('Missing') }
+            @{ Case = 'a mix of known and unknown keys'; Keys = @('Alpha', 'Missing') }
+            @{ Case = 'an explicitly empty list'; Keys = @() }
+            @{ Case = 'a blank key'; Keys = @('') }
+        ) {
+            param($Keys)
+            & $entry -ConfigPath $entry -Targets $Keys 2>$null | Out-Null
+            $LASTEXITCODE | Should -Be 1
+            Test-Path -LiteralPath $record | Should -BeFalse
+        }
+
+        It 'Targets never widens a stale key that is now nested under another region into a full run' {
+            & $entry -ConfigPath $entry -Targets @('Stale') 2>$null | Out-Null
+            if (Test-Path -LiteralPath $record) {
+                $call = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+                ($call.OnlyFolders -join ',') | Should -BeExactly 'Stale'
+                $call.ExpandMoves | Should -BeTrue
+            } else {
+                $LASTEXITCODE | Should -Be 1
+            }
+        }
+
+        It 'M0M1 review TargetPath mismatch refuses execution and logs a fixed reason without the folder name' {
+            $sensitive = 'Fixture confidential area'
+            $path = Join-Path $root $sensitive
+            $null = New-Item -ItemType Directory -Path $path
+            $fixtureConfig.Pairs += @{ Name = $sensitive; Local = $path; Remote = (Get-PlainPlace -Path $path); Priority = 3 }
+            $output = & $entry -ConfigPath $entry -Targets @('Alpha') -TargetPath $path 2>&1
+            $LASTEXITCODE | Should -Be 1
+            Test-Path -LiteralPath $record | Should -BeFalse
+            $text = ($output | ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } }) -join ' '
+            $text | Should -Match 'no longer belongs|stale'
+            $text | Should -Not -Match 'Fixture confidential area|Alpha'
+            $messages = @(Get-Content -LiteralPath $entryLog)
+            @($messages | Where-Object { $_ -match 'stale[- ]target|no longer belongs' }).Count | Should -Be 1
+            ($messages -join ' ') | Should -Not -Match 'Fixture confidential area|Alpha'
+        }
+
+        It 'TargetQueue entry persists manual work before sync and completes a successful request' {
+            $fixtureRecordQueue = $true
+            $fixtureRunResult.Ran = @('Alpha')
+            & $entry -ConfigPath $entry -Targets @('Alpha') | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $call = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+            $call.Queue.Items.Alpha.Sources | Should -Contain 'manual'
+            ($call.OnlyFolders -join ',') | Should -BeExactly 'Alpha'
+            (Get-TargetQueue -StateDir $fixtureConfig.StateDir).Items.Count | Should -Be 0
+        }
+
+        It 'TargetQueue entry persists a pending full check when the scheduled run gets locked' {
+            $fixtureRunResult.Skipped = @('locked')
+            & $entry -ConfigPath $entry | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (Get-TargetQueue -StateDir $fixtureConfig.StateDir).FullPendingSince | Should -Not -BeNullOrEmpty
+        }
+
+        It 'TargetQueue entry confirms the baseline snapshot of the successfully synced region only' {
+            . (Join-Path $PSScriptRoot 'fixtures\targeted-fixtures.ps1')
+            $fixtureRecordQueue = $true
+            $fixtureRunResult.Ran = @('Alpha')
+            $region = Get-SyncRegions -Config $fixtureConfig | Where-Object StateKey -eq Alpha
+            $filter = Update-FolderFilterFile -Config $fixtureConfig -Folder $region
+            $sig = Get-InventorySignature -Region $region -FilterHash $filter.Hash
+            $old = New-InventoryGeneration Alpha (Get-Date).AddHours(-1) -Signature $sig
+            $stale = New-InventoryGeneration Stale (Get-Date).AddHours(-1)
+            Save-InventoryBaseline -StateDir $fixtureConfig.StateDir -Baseline $old
+            Save-InventoryBaseline -StateDir $fixtureConfig.StateDir -Baseline $stale
+            & $entry -ConfigPath $entry -Targets @('Alpha') | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            (Get-InventoryBaseline -StateDir $fixtureConfig.StateDir -StateKey Alpha).Trusted | Should -BeTrue
+            (Get-InventoryBaseline -StateDir $fixtureConfig.StateDir -StateKey Stale).Trusted | Should -BeFalse
+        }
+
+        It 'TargetQueue entry leaves a new baseline and new work recorded during the run unconfirmed' {
+            . (Join-Path $PSScriptRoot 'fixtures\targeted-fixtures.ps1')
+            $fixtureRecordQueue = $true
+            $fixtureRunResult.Ran = @('Alpha')
+            $region = Get-SyncRegions -Config $fixtureConfig | Where-Object StateKey -eq Alpha
+            $filter = Update-FolderFilterFile -Config $fixtureConfig -Folder $region
+            $sig = Get-InventorySignature -Region $region -FilterHash $filter.Hash
+            $old = New-InventoryGeneration Alpha (Get-Date).AddHours(-1) -Signature $sig
+            Save-InventoryBaseline -StateDir $fixtureConfig.StateDir -Baseline $old
+            $fixtureDuringRun = {
+                param($Config, $Started)
+                $new = New-InventoryGeneration Alpha $Started.AddSeconds(1) -Signature $sig -Digest 'new fixture digest'
+                Save-InventoryBaseline -StateDir $Config.StateDir -Baseline $new
+                $q = Get-TargetQueue -StateDir $Config.StateDir
+                $null = Add-TargetWork -Queue $q -StateKey Alpha -Source pc-change -Now $Started.AddSeconds(1)
+                Save-TargetQueue -StateDir $Config.StateDir -Queue $q
+            }
+            & $entry -ConfigPath $entry -Targets @('Alpha') | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $current = Get-InventoryBaseline -StateDir $fixtureConfig.StateDir -StateKey Alpha
+            $current.Dirs[''] | Should -BeExactly (Get-FixtureDigest 'new fixture digest')
+            $current.Trusted | Should -BeFalse
+            (Get-TargetQueue -StateDir $fixtureConfig.StateDir).Items.Alpha.Sources | Should -Contain 'pc-change'
+        }
     }
 }

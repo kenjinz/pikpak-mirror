@@ -11,6 +11,27 @@ BeforeAll {
 }
 
 Describe 'New-MirrorTaskSpec' {
+    It 'Watch runs Invoke-Watch headless every 5 minutes and 5 minutes after logon' {
+        $t = New-MirrorTaskSpec -Kind Watch -RepoRoot $repo -ConfigPath $cfgPath -SyncIntervalMinutes 180 -EnableSchedule
+        $t.TaskName | Should -BeExactly 'PikPakMirror-Watch'
+        $t.Execute | Should -BeExactly 'conhost.exe'
+        $t.Argument | Should -BeExactly '--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "G:\pikpak mirror\scripts\Invoke-Watch.ps1" -ConfigPath "G:\pikpak mirror\config\mirror.config.psd1"'
+        $t.Triggers.Count | Should -Be 2
+        ($t.Triggers | Where-Object Type -eq 'Every').Minutes | Should -Be 5
+        ($t.Triggers | Where-Object Type -eq 'AtLogOn').Delay | Should -BeExactly 'PT5M'
+        $t.Settings.MultipleInstances | Should -BeExactly 'IgnoreNew'
+        $t.Enabled | Should -BeTrue
+    }
+
+    It 'Watch omits the optional logon trigger without capping sync execution' {
+        $t = New-MirrorTaskSpec -Kind Watch -RepoRoot $repo -ConfigPath $cfgPath -SyncAtLogon $false -SyncIntervalMinutes 0
+        $t.Triggers.Count | Should -Be 1
+        $t.Triggers[0].Type | Should -BeExactly 'Every'
+        $t.Triggers[0].Minutes | Should -Be 5
+        $t.Settings.ExecutionTimeLimit | Should -Be ([timespan]::Zero)
+        $t.Enabled | Should -BeFalse
+    }
+
     It 'does not need the repo drive to exist (a CI runner without G:, or an unplugged drive)' {
         $used = @((Get-PSDrive -PSProvider FileSystem).Name)
         $free = [char[]](72..90) | Where-Object { $used -notcontains [string]$_ } | Select-Object -First 1
