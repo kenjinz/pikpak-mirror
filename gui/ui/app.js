@@ -330,31 +330,67 @@ function renderBackupNote() {
   el.hidden = !since;
 }
 
-async function backUpNow() {
-  if (!canStartSync(home.status, home.pendingRun, home.error)) return;
-  const request = startPendingRun(home.error ? null : home.status, Date.now());
+/** Ask the engine to launch a full sync and track the request with normal status polling. */
+async function requestSync() {
+  return requestRun('sync.start');
+}
+
+async function requestTargetedSync(keys) {
+  if (!Array.isArray(keys) || keys.length === 0 ||
+      !keys.every(key => typeof key === 'string' && key.trim() && !key.includes('\0'))) {
+    return { started: false };
+  }
+  return requestRun('sync.startTargets', { keys });
+}
+
+async function requestRun(action, args) {
+  if (home.pendingRun) {
+    return { started: false, message: 'A sync is already starting. It may not include this change. Use Sync now when it finishes.' };
+  }
+  const status = home.error ? null : home.status;
+  if (['signed-out', 'config-error'].includes(status?.Situation)) {
+    return { started: false, message: [status.Title, status.Detail].filter(Boolean).join('. ') };
+  }
+  const request = startPendingRun(status, Date.now());
   home.pendingRun = request;
   say('homeMsg', '');
   syncActivity.refresh(home.status, home.pendingRun);
   renderStatusBlock();
   pollSoon();
   try {
-    const result = await call('sync.start');
-    if (result?.started === false && home.pendingRun === request) {
-      home.pendingRun = null;
-      const message = asList(result.preview).join(' ');
-      say('homeMsg', message, 'quiet');
+    const result = await call(action, args);
+    const targeted = action === 'sync.startTargets';
+    const details = targeted ? { dropped: asList(result?.dropped), syncDeferred: asList(result?.syncDeferred) } : {};
+    if (targeted ? result?.started !== true : result?.started === false) {
+      const superseded = home.pendingRun !== request;
+      if (!superseded) home.pendingRun = null;
+      const preview = asList(result?.preview);
+      if (preview.length) return { started: false, preview, superseded, ...details };
+      if (targeted && (details.dropped.length || details.syncDeferred.length)) {
+        return { started: false, superseded, ...details };
+      }
+      return { started: false, message: "The sync couldn't start. Try again.", superseded, ...details };
     }
+    return { started: true, ...details };
   } catch (e) {
-    if (!e?.timedOut && home.pendingRun === request) {
-      home.pendingRun = null;
-      const message = messageOf(e, "The sync couldn't start. Try again.");
-      say('homeMsg', message, 'problem');
+    if (e?.timedOut) {
+      return { started: false, uncertain: true, message: "PikPak Sync couldn't confirm that the sync started. Check the status." };
     }
+    const superseded = home.pendingRun !== request;
+    if (!superseded) home.pendingRun = null;
+    return { started: false, message: messageOf(e, "The sync couldn't start. Try again."), superseded };
   } finally {
     if (app.current === 'home') renderStatusBlock();
     syncActivity.refresh(home.status, home.pendingRun);
   }
+}
+
+async function backUpNow() {
+  if (!canStartSync(home.status, home.pendingRun, home.error)) return;
+  const result = await requestSync();
+  if (result.superseded || result.uncertain) return;
+  if (result.preview) say('homeMsg', result.preview.join(' '), 'quiet');
+  else if (!result.started) say('homeMsg', result.message, 'problem');
 }
 
 function pillClass(tone) {
@@ -1237,6 +1273,7 @@ function wire() {
     setBusy: on => { home.configBusy = !!on; },
     // The status first, so a folder just stopped draws as its own row when its level is listed again.
     refresh: refreshAfterChange,
+    startTargetedSync: requestTargetedSync,
     refreshSoon: () => pollSoon()
   });
   wireSetup();

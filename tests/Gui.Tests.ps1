@@ -336,6 +336,40 @@ Describe 'Get-GuiStatus' {
         $r.Title | Should -Be 'First sync incomplete'
         $r.Folders[0].Pill | Should -Be 'First sync incomplete'; $r.Folders[0].PillTone | Should -Be 'wait'
     }
+    It 'shows a restarted seeded folder waiting and avoids the old all-synced headline' {
+        $alpha = Get-TextHash -Lines @('pair', 'alpha')
+        $beta = Get-TextHash -Lines @('pair', 'beta')
+        $facts.Activity = @{ Kind = 'finished'; Run = @{
+            RunId = ('a' * 32); Phase = 'done'; Order = @($alpha, $beta); Scope = 'all'
+            Done = @{ $alpha = 'synced'; $beta = 'synced' }; Result = 'ok'; Finished = (Get-Ago 1)
+        } }
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs.Alpha = @{ Seeded = $true; ResyncPending = $true; LastOutcome = 'synced'; LastSuccess = (Get-Ago 1) }
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        $r.Title | Should -Be 'Waiting to sync'
+        $r.Folders[0].Pill | Should -Be 'Waiting to sync'
+        $r.Folders[0].PillTone | Should -Be 'wait'
+        $r.Folders[0].ProgressDetail | Should -Match 'merges both sides and deletes nothing'
+        $state.Pairs.Alpha.ResyncPending = $false
+        (Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts).Folders[0].Pill | Should -Be 'Up to date'
+    }
+    It 'shows an owned child waiting independently of its parent' {
+        $local = Join-Path $cfg.Pairs[0].Local 'Child'
+        New-Item -ItemType Directory -Path $local | Out-Null
+        $cfg.Pairs += @{ Name = 'Child'; Local = $local; Remote = 'D/Alpha/Child'; Priority = 1; OwnRegion = $true }
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs['Child'] = @{ Seeded = $true; ResyncPending = $true }
+        $r = Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts
+        ($r.Folders | Where-Object Name -eq 'Alpha').Pill | Should -Be 'Up to date'
+        $child = $r.Folders | Where-Object Name -eq 'Child'
+        $child.Pill | Should -Be 'Waiting to sync'
+        $child.CoverageName | Should -BeNullOrEmpty
+    }
+    It 'preserves a folder failure while a resync is pending' {
+        $state = New-GuiState (Get-Ago 1)
+        $state.Pairs.Alpha = @{ Seeded = $true; ResyncPending = $true; LastOutcome = 'failed'; LastSuccess = (Get-Ago 1) }
+        (Get-GuiStatus -Config $cfg -State $state -Now $Now -Facts $facts).Folders[0].Pill | Should -Be 'Sync incomplete'
+    }
     It 'stale: warn after more than 3 days' {
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago (5 * 24))) -Now $Now -Facts $facts
         $r.Situation | Should -Be 'stale'; $r.Tone | Should -Be 'warn'; $r.Title | Should -Be 'No sync for 5 days'

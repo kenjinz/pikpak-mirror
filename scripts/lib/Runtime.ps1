@@ -335,12 +335,20 @@ function Clear-StaleBisyncLocks {
     # Call only while holding sync.lock: this engine is the sole user of <StateDir>\bisync, so any *.lck there is a
     # leftover from an interrupted run (otherwise bisync fails with "prior lock file found" until --max-lock expires).
     # Returns the removed file names.
-    param([Parameter(Mandatory)]$Config)
+    param([Parameter(Mandatory)]$Config, [string]$Session)
     $dir = [IO.Path]::Combine($Config.StateDir, 'bisync')
     if (-not (Test-Path -LiteralPath $dir)) { return }
     $removed = New-Object System.Collections.Generic.List[string]
-    # -Filter '*.lck' would also match '*.lckx' (8.3 short names), so check the extension exactly.
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -ieq '.lck' })) {
+    $locks = if ($PSBoundParameters.ContainsKey('Session')) {
+        if ([string]::IsNullOrEmpty($Session) -or $Session -match '[\\/:*?"<>|]') { return }
+        $file = [IO.Path]::Combine($dir, $Session + '.lck')
+        if ([IO.File]::Exists($file)) { Get-Item -LiteralPath $file -Force }
+    }
+    else {
+        # -Filter '*.lck' would also match '*.lckx' (8.3 short names), so check the extension exactly.
+        Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -ieq '.lck' }
+    }
+    foreach ($f in $locks) {
         try {
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
         }

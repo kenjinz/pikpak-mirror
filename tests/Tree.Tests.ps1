@@ -207,6 +207,17 @@ Describe 'Tree places and regions' {
         $c = $cfg.Clone(); $c.Pairs = @($cfg.Pairs) + @(@{ Name = 'N'; Local = 'D:\Parent\N'; Remote = 'D/Parent/N'; Priority = 1 })
         @(Get-SyncRegions -Config $c | Where-Object Name -eq 'N').Count | Should -Be 0
     }
+    It 'keeps owned same-kind regions disjoint at each depth' {
+        $c = $cfg.Clone()
+        $c.Pairs = @($cfg.Pairs) + @(
+            @{ Name = 'N'; Local = 'D:\Parent\N'; Priority = 1; OwnRegion = $true },
+            @{ Name = 'Deep'; Local = 'D:\Parent\N\Deep'; Priority = 1; OwnRegion = $true }
+        )
+        $regions = @(Get-SyncRegions -Config $c)
+        ($regions.Name | Sort-Object) -join ',' | Should -Be 'B,Deep,E,N,P,T'
+        (($regions | Where-Object Name -eq 'P').Excludes.PcRel) -join ',' | Should -Be 'E,N,Q'
+        (($regions | Where-Object Name -eq 'N').Excludes.PcRel) -join ',' | Should -Be 'Deep'
+    }
     It 'quotes an apostrophe in the base' {
         $c = @{ Remote='pikpak'; PrivateRemote='private'; MirrorRoot='PC-Mirror'; Pairs=@(); PrivatePaths=@(@{Name='A';Path="D:\Bob's\A"}) }
         (@(Get-SyncFolders -Config $c))[0].RemotePath | Should -Be "private,remote='pikpak:PC-Mirror/D/Bob''s':A"
@@ -570,6 +581,24 @@ Describe 'Tree: region of an entry' {
         $cfg = @{ Pairs = @(@{ Name='P'; Local='D:\Parent'; Remote='D/Parent'; Priority=1; Stopped=$true }, @{ Name='Q'; Local='D:\Parent\Q'; Remote='D/Parent/Q'; Priority=1 }); PrivatePaths = @() }
         $t = @(Get-TreeEntries -Config $cfg)
         Get-TreeRegionRoot -TreeEntry (@($t | Where-Object { $_.Entry.Name -eq 'Q' })[0]) | Should -BeNullOrEmpty
+    }
+    It 'resolves an inherited descendant to its nearest owned same-kind region' {
+        $cfg = @{ Pairs = @(); PrivatePaths = @(
+            @{ Name = 'Vault'; Path = 'D:\Vault' },
+            @{ Name = 'Owned'; Path = 'D:\Vault\Owned'; OwnRegion = $true },
+            @{ Name = 'Leaf'; Path = 'D:\Vault\Owned\Leaf'; OwnRegion = $false }
+        ) }
+        $leaf = Get-TreeEntries -Config $cfg | Where-Object { $_.Entry.Name -eq 'Leaf' }
+        (Get-TreeRegionRoot -TreeEntry $leaf).Entry.Name | Should -Be 'Owned'
+    }
+    It 'keeps an explicitly owned child stopped under a stopped parent' {
+        $cfg = @{ Pairs = @(
+            @{ Name = 'Top'; Local = 'D:\Top'; Priority = 1; Stopped = $true },
+            @{ Name = 'Owned'; Local = 'D:\Top\Owned'; Priority = 1; OwnRegion = $true }
+        ); PrivatePaths = @() }
+        $child = Get-TreeEntries -Config $cfg | Where-Object { $_.Entry.Name -eq 'Owned' }
+        Get-TreeRegionRoot -TreeEntry $child | Should -BeNullOrEmpty
+        @(Get-SyncRegions -Config $cfg).Count | Should -Be 0
     }
 }
 

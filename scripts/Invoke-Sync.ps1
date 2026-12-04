@@ -7,10 +7,43 @@ param(
     [string[]]$Resync,
     [string[]]$Targets,
     # A Home request carries its original path so its owner can be checked again after detaching.
-    [string]$TargetPath
+    [string]$TargetPath,
+    # Targeted Add/Start: canonical Base64 of a UTF-8 JSON array of StateKeys.
+    [string]$FirstSyncKeys
 )
 
 $ErrorActionPreference = 'Stop'
+$isFirstSync = $PSBoundParameters.ContainsKey('FirstSyncKeys')
+$firstKeys = @()
+if ($isFirstSync) {
+    try {
+        if ($PSBoundParameters.ContainsKey('Resync') -or $PSBoundParameters.ContainsKey('Targets') -or $PSBoundParameters.ContainsKey('TargetPath')) {
+            throw 'First sync cannot be combined with repair or ordinary targeting.'
+        }
+        $bytes = [Convert]::FromBase64String($FirstSyncKeys)
+        if ([Convert]::ToBase64String($bytes) -cne $FirstSyncKeys) { throw 'Noncanonical Base64.' }
+        $json = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+        # Windows PowerShell's parser also accepts some non-JSON forms. Require an array of standard JSON strings.
+        $ws = '[ \t\r\n]*'
+        $str = '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+        if ($json -cnotmatch ('\A{0}\[{0}{1}{0}(?:,{0}{1}{0})*\]{0}\z' -f $ws, $str)) {
+            throw 'Expected a nonempty JSON string array.'
+        }
+        $decoded = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+        $firstKeys = [string[]]@(
+            foreach ($key in $decoded) {
+                if ($key -isnot [string] -or [string]::IsNullOrWhiteSpace($key) -or $key.IndexOf([char]0) -ge 0) { throw 'Invalid folder key.' }
+                $key
+            }
+        )
+        if ($firstKeys.Count -eq 0) { throw 'First sync needs at least one folder key.' }
+    }
+    catch {
+        Write-Error 'Invalid first-sync folder keys. Supply a nonempty Base64 JSON string array without -Resync, -Targets or -TargetPath.' -ErrorAction Continue
+        exit 1
+    }
+}
+
 . (Join-Path $PSScriptRoot 'lib\_load.ps1')
 
 if ([string]::IsNullOrEmpty($ConfigPath)) {
@@ -20,7 +53,7 @@ if ([string]::IsNullOrEmpty($ConfigPath)) {
 $config = $null
 $targeted = $PSBoundParameters.ContainsKey('Targets')
 $hasTargetPath = $PSBoundParameters.ContainsKey('TargetPath')
-$full = -not $targeted -and -not ($Resync | Where-Object { $_ })
+$full = -not $isFirstSync -and -not $targeted -and -not ($Resync | Where-Object { $_ })
 function Write-TargetRefusalLog {
     param([ValidateSet('stale-target','target-unavailable','locked','budget','layout','paused')][string]$Reason)
     try { Write-MirrorLog -Config $config -Message ('selected folder sync not run: ' + $Reason) } catch { }
@@ -36,64 +69,73 @@ try {
         exit 1
     }
     $config = Get-MirrorConfig -Path $ConfigPath
-    $names = $Resync
-    if ($targeted) { $names = $Targets }
-    $unknown = @(Get-UnknownPairNames -Config $config -Names $names)
-    if ($unknown.Count -gt 0) {
-        if ($targeted) {
-            Write-TargetRefusalLog 'stale-target'
-            Write-Error 'One or more targets are no longer configured.' -ErrorAction Continue
+    if ($isFirstSync) {
+        if (@(Get-UnknownPairNames -Config $config -Names $firstKeys -ConfigOnly).Count -gt 0) {
+            Write-Error 'A first-sync folder key is no longer in the config.' -ErrorAction Continue
             exit 1
         }
-        $all = @(Get-SyncFolders -Config $config | ForEach-Object { [string]$_.StateKey }) -join ', '
-        Write-Error ('Unknown folder name(s): {0}. Names: {1}' -f ($unknown -join ', '), $all) -ErrorAction Continue
-        exit 1
+        $result = Invoke-MirrorRun -Config $config -Now (Get-Date) -OnlyFolders $firstKeys -Mode first -FirstConfigPath $ConfigPath
     }
-    $runArgs = @{}
-    if ($targeted) {
-        if ([string]$config.Layout -cne 'tree') { Write-TargetRefusalLog 'layout'; exit 1 }
-        $activeKeys = @(Get-TreeEntries -Config $config | Where-Object {
-            -not $_.Paused -and -not $_.Stopped -and (Test-TreeRegionRoot -TreeEntry $_)
-        } | ForEach-Object { Get-TargetTreeKey $_ })
-        if ($hasTargetPath) {
-            $resolved = Resolve-TargetRegion -Config $config -Path $TargetPath
-            if ($resolved.Refusal -or $resolved.StateKey -ine $Targets[0]) {
-                Write-TargetRefusalLog 'stale-target'
-                Write-Error 'The requested folder no longer belongs to the selected active sync region.' -ErrorAction Continue
-                exit 1
-            }
-            if (-not (Get-GuiTaskInfo 'PikPakMirror-Sync').Enabled) {
-                Write-TargetRefusalLog 'paused'
-                exit 1
-            }
-        }
-        if (@($Targets | Where-Object { $_ -notin $activeKeys }).Count -gt 0) {
-            Write-TargetRefusalLog 'target-unavailable'
-            exit 1
-        }
-        $runArgs.OnlyFolders = $Targets
-        $runArgs.ExpandMoves = $true
-    }
-    elseif (@($Resync | Where-Object { $_ }).Count -gt 0) { $runArgs.Scope = 'repair' }
-    $now = Get-Date
-    $snapshot = $null
-    try {
-        $snapshot = Get-ChangeRunSnapshot -Config $config -Now $now -Prepare {
-            param($queued)
+    else {
+        $names = $Resync
+        if ($targeted) { $names = $Targets }
+        $unknown = @(Get-UnknownPairNames -Config $config -Names $names)
+        if ($unknown.Count -gt 0) {
             if ($targeted) {
-                foreach ($key in $Targets) {
-                    Add-TargetWork -Queue $queued -StateKey $key -Source manual -Now $now -Manual -Path $TargetPath
+                Write-TargetRefusalLog 'stale-target'
+                Write-Error 'One or more targets are no longer configured.' -ErrorAction Continue
+                exit 1
+            }
+            $all = @(Get-SyncFolders -Config $config | ForEach-Object { [string]$_.StateKey }) -join ', '
+            Write-Error ('Unknown folder name(s): {0}. Names: {1}' -f ($unknown -join ', '), $all) -ErrorAction Continue
+            exit 1
+        }
+        $runArgs = @{}
+        if ($targeted) {
+            if ([string]$config.Layout -cne 'tree') { Write-TargetRefusalLog 'layout'; exit 1 }
+            $activeKeys = @(Get-TreeEntries -Config $config | Where-Object {
+                -not $_.Paused -and -not $_.Stopped -and (Test-TreeRegionRoot -TreeEntry $_)
+            } | ForEach-Object { Get-TargetTreeKey $_ })
+            if ($hasTargetPath) {
+                $resolved = Resolve-TargetRegion -Config $config -Path $TargetPath
+                if ($resolved.Refusal -or $resolved.StateKey -ine $Targets[0]) {
+                    Write-TargetRefusalLog 'stale-target'
+                    Write-Error 'The requested folder no longer belongs to the selected active sync region.' -ErrorAction Continue
+                    exit 1
+                }
+                if (-not (Get-GuiTaskInfo 'PikPakMirror-Sync').Enabled) {
+                    Write-TargetRefusalLog 'paused'
+                    exit 1
                 }
             }
-            Update-TargetQueueOwners -Queue $queued -Config $config
+            if (@($Targets | Where-Object { $_ -notin $activeKeys }).Count -gt 0) {
+                Write-TargetRefusalLog 'target-unavailable'
+                exit 1
+            }
+            $runArgs.OnlyFolders = $Targets
+            $runArgs.ExpandMoves = $true
         }
+        elseif (@($Resync | Where-Object { $_ }).Count -gt 0) { $runArgs.Scope = 'repair' }
+        $now = Get-Date
+        $snapshot = $null
+        try {
+            $snapshot = Get-ChangeRunSnapshot -Config $config -Now $now -Prepare {
+                param($queued)
+                if ($targeted) {
+                    foreach ($key in $Targets) {
+                        Add-TargetWork -Queue $queued -StateKey $key -Source manual -Now $now -Manual -Path $TargetPath
+                    }
+                }
+                Update-TargetQueueOwners -Queue $queued -Config $config
+            }
+        }
+        catch { try { Write-MirrorLog -Config $config -Message ('change queue snapshot failed ({0})' -f $_.Exception.GetType().Name) } catch { } }
+        $result = Invoke-MirrorRun -Config $config -Now $now -ForceResync @($Resync) @runArgs
+        try {
+            Complete-ChangeRun -Config $config -Now $now -RunResult $result -Snapshot $snapshot -Full:$full -RecordLockedFull:$full
+        }
+        catch { try { Write-MirrorLog -Config $config -Message ('change queue completion failed ({0})' -f $_.Exception.GetType().Name) } catch { } }
     }
-    catch { try { Write-MirrorLog -Config $config -Message ('change queue snapshot failed ({0})' -f $_.Exception.GetType().Name) } catch { } }
-    $result = Invoke-MirrorRun -Config $config -Now $now -ForceResync @($Resync) @runArgs
-    try {
-        Complete-ChangeRun -Config $config -Now $now -RunResult $result -Snapshot $snapshot -Full:$full -RecordLockedFull:$full
-    }
-    catch { try { Write-MirrorLog -Config $config -Message ('change queue completion failed ({0})' -f $_.Exception.GetType().Name) } catch { } }
 }
 catch {
     $text = 'Sync failed: {0}' -f $_.Exception.Message
