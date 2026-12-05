@@ -2493,14 +2493,15 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         BeforeAll {
             function New-MovedSetup {
                 # Docs plus 'Gone' (synced, Id G, missing path) and, with -Inner, 'Inner' (encrypted, Id I, missing path).
-                param([switch]$Inner)
-                $s = New-TestSetup
+                param([switch]$Inner, [switch]$Tree)
+                $s = New-TestSetup -Tree:$Tree
                 $g = New-FolderId; $i = New-FolderId
                 $gone = Join-Path $s.Root 'Gone'
                 $oldInner = Join-Path $gone 'Inner'
                 Set-TestRaw $s {
                     param($raw)
-                    $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Gone'; Local = $gone; Remote = 'T/Gone'; Priority = 2; Id = $g })
+                    $remote = if ($Tree) { Get-PlainPlace -Path $gone } else { 'T/Gone' }
+                    $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Gone'; Local = $gone; Remote = $remote; Priority = 2; Id = $g })
                     if ($Inner) { $raw.PrivatePaths = @(@{ Path = $oldInner; Name = 'Inner'; Id = $i }) }
                 }
                 $s | Add-Member -NotePropertyName G -NotePropertyValue $g
@@ -2538,6 +2539,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         }
         It 'locate (same): the path changes, Remote stays without movePikpak' {
             $s = New-MovedSetup
+            Mock Start-GuiTask { throw 'task start in unit test' }
             Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
             $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; movePikpak = $false }) $s.Path
             $r.ok | Should -BeTrue
@@ -2546,7 +2548,86 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e.Local | Should -Be $s.Pics
             $e.Remote | Should -Be 'T/Gone'
             [string]$e.Id | Should -Be $s.G
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
             Should -Invoke Invoke-GuiRclone -Times 0
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            Should -Invoke Start-GuiTask -Times 0 -Exactly
+        }
+        It 'locate inside an active same-kind parent targets only the located child' {
+            $s = New-MovedSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $sibling = Join-Path $s.Docs 'Sibling'
+            New-Item -ItemType Directory -Path $sibling | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Sibling'; Local = $sibling; Remote = (Get-PlainPlace -Path $sibling); Priority = 3 }
+            }
+            $state = New-MirrorState
+            $state.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'prior-filter' }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+            Write-TestMarker -Path $sub -Id $s.G -Name 'Gone'
+            # Locate's free-place lookup rejects nesting under a configured plain remote.
+            Mock Get-GuiFreePairRemote { Get-PlainPlace -Path $Path }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Mock Invoke-GuiRclone { New-RcloneResult } -ParameterFilter { $RcloneArgs[0] -eq 'moveto' }
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $sub; movePikpak = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+            $r.data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            $r.data.syncDeferred.Count | Should -Be 0
+            (Get-TestPair $s 'Gone').OwnRegion | Should -BeTrue
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            foreach ($key in 'Docs', 'Gone') {
+                $saved.Pairs[$key].ResyncPending | Should -BeTrue
+                $saved.Pairs[$key].GuardedResync | Should -BeTrue
+            }
+        }
+        It 'locate preserves an independent same-kind region under its destination' {
+            $s = New-MovedSetup -Tree
+            $child = Join-Path $s.Pics 'Y'
+            New-Item -ItemType Directory -Path $child | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Y'; Local = $child; Remote = (Get-PlainPlace -Path $child); Priority = 3 }
+            }
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            # The free-place lookup treats the pre-existing child remote as an overlap.
+            Mock Get-GuiFreePairRemote { Get-PlainPlace -Path $Path }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Mock Invoke-GuiRclone { New-RcloneResult } -ParameterFilter { $RcloneArgs[0] -eq 'moveto' }
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; movePikpak = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+            $r.data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            (Get-TestPair $s 'Y').OwnRegion | Should -BeTrue
+            $regions = @(Get-SyncRegions -Config (Get-MirrorConfig -Path $s.Path))
+            $regions.StateKey | Should -Contain 'Y'
+            ($regions | Where-Object StateKey -eq 'Gone').Excludes.PcRel | Should -Contain 'Y'
+        }
+        It 'locate defers a paused folder and retains its guarded merge' {
+            $s = New-MovedSetup
+            Set-TestRaw $s { param($raw) $raw.Pairs[1]['Paused'] = $true }
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets.Count | Should -Be 0
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 1
+            $data.syncDeferred[0].name | Should -BeExactly 'Gone'
+            $data.syncDeferred[0].reason | Should -BeExactly "Syncs when 'Gone' is resumed."
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
         }
         It 'locate refuses a stopped folder before any change' {
             $s = New-MovedSetup
@@ -2630,7 +2711,13 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             @{ Stopped = $true }
         ) {
             $s = New-MovedSetup -Inner
-            Set-TestRaw $s { param($raw) $raw.PrivatePaths[0]['Stopped'] = $Stopped }
+            $alreadyThere = Join-Path $s.Pics 'AlreadyThere'
+            New-Item -ItemType Directory -Path $alreadyThere | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.PrivatePaths[0]['Stopped'] = $Stopped
+                $raw.PrivatePaths += @{ Path = $alreadyThere; Name = 'AlreadyThere' }
+            }
             Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
             $newInner = Join-Path $s.Pics 'Inner'
             Write-TestMarker -Path $newInner -Id $s.I -Kind 'private' -Name 'Inner' -RemotePath 'private:Inner'
@@ -2641,9 +2728,18 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e.Path | Should -Be $newInner
             $e.Name | Should -Be 'Inner'
             [bool]$e.Stopped | Should -Be $Stopped
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $expectedKeys = if ($Stopped) { 'Gone' } else { 'Gone,private:Inner' }
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            ($data.syncTargets | Sort-Object) -join ',' | Should -BeExactly $expectedKeys
+            $data.syncDeferred.Count | Should -Be 0
             $saved = Get-MirrorState -StateDir $s.StateDir
             $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
             $saved.Pairs.ContainsKey('private:Inner') | Should -Be (-not $Stopped)
+            if (-not $Stopped) {
+                $saved.Pairs['private:Inner'].ResyncPending | Should -BeTrue
+                $saved.Pairs['private:Inner'].GuardedResync | Should -BeTrue
+            }
             $saved.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
         }
         It 'locate with alsoLocate: refused when the inner marker id does not match' {
@@ -2709,10 +2805,34 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; force = $true; movePikpak = $true } -Preview) $s.Path
             $r.ok | Should -BeTrue
             @($r.data.preview).Count | Should -BeGreaterThan 1
+            $r.data.saved | Should -BeFalse
+            ($r.data.syncTargets -is [array]) | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $r.data.preview | Should -Contain "Would sync 'Gone' now (only this folder)."
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             Read-FolderMarker -Path $s.Pics | Should -BeNullOrEmpty
             (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Gone') | Should -BeFalse
             Should -Invoke Invoke-GuiRclone -Times 0
+        }
+        It 'locate with deferSync omits immediate sync and saves a guarded merge' {
+            $s = New-MovedSetup
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            $locateArgs = @{ name = 'Gone'; private = $false; path = $s.Pics; deferSync = $true }
+            $preview = Invoke-Req (New-Req 'folders.locate' $locateArgs -Preview) $s.Path
+            $preview.ok | Should -BeTrue
+            $preview.data.saved | Should -BeFalse
+            ($preview.data.syncTargets -is [array]) | Should -BeTrue
+            $preview.data.syncTargets.Count | Should -Be 0
+            ($preview.data.preview -join "`n") | Should -Not -Match 'Would sync .+ now'
+
+            $r = Invoke-Req (New-Req 'folders.locate' $locateArgs) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            ($r.data.syncTargets -is [array]) | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
         }
         It 'locate refuses while a sync is running' {
             $s = New-MovedSetup

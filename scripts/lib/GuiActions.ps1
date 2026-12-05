@@ -2620,10 +2620,55 @@ function Invoke-GuiFoldersLocateSave {
     $confirmPrivate = (-not $isPair) -or ($also.Count -gt 0)
     $cfg = $Ctx.Config
     $locatedKeys = @([string]$sel.Folder.StateKey) + @($also | ForEach-Object { 'private:' + [string]$_.Name })
-    $pending = @(Get-TreeEntries -Config $raw | Where-Object { -not $_.Stopped -and (Get-GuiTreeStateKey $_) -in $locatedKeys } | ForEach-Object {
-        Get-GuiDeferredPendingKey -TreeEntry $_
-    })
-    $acceptanceKeys = @($locatedKeys + $pending + @($locatedKeys | ForEach-Object {
+    $deferSync = Get-GuiArg $Ctx 'deferSync' $false
+    $deferSync = ($deferSync -is [bool] -and $deferSync)
+    $tree = @(Get-TreeEntries -Config $raw)
+    if (-not $deferSync) {
+        $priorRoots = @{}
+        foreach ($t in (Get-TreeEntries -Config $cfg)) {
+            if (Test-TreeRegionRoot -TreeEntry $t) { $priorRoots[$t.Key] = $true }
+        }
+        # Keep prior roots under the new locations independent so a targeted merge excludes them.
+        foreach ($t in $tree) {
+            if ($t.Stopped -or -not $priorRoots.ContainsKey($t.Key) -or
+                (Get-GuiTreeStateKey -TreeEntry $t) -in $locatedKeys -or (Test-TreeRegionRoot -TreeEntry $t)) { continue }
+            for ($ancestor = $t.Parent; $null -ne $ancestor; $ancestor = $ancestor.Parent) {
+                if ((Get-GuiTreeStateKey -TreeEntry $ancestor) -in $locatedKeys) {
+                    $t.Entry['OwnRegion'] = $true
+                    break
+                }
+            }
+        }
+        # Resolve ancestors first so a relocated child can inherit a boundary created for its relocated parent.
+        $tree = @($tree | Sort-Object { $_.Key.Length })
+    }
+    $pending = New-Object System.Collections.Generic.List[string]
+    $targets = New-Object System.Collections.Generic.List[string]
+    $deferred = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $tree) {
+        $key = Get-GuiTreeStateKey -TreeEntry $t
+        if ($t.Stopped -or $key -notin $locatedKeys) { continue }
+        if ($deferSync) {
+            $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+            continue
+        }
+        if ($t.Paused) {
+            $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+            $deferred.Add(@{ name = [string]$t.Entry['Name']; reason = (Get-GuiPausedSyncReason -TreeEntry $t) })
+            continue
+        }
+        $ownerKey = Get-GuiTreeStateKey -TreeEntry (Get-TreeRegionRoot -TreeEntry $t)
+        if ($ownerKey -notin $locatedKeys) {
+            # The owner's exclusion changes. Keep its guarded merge pending for a full run.
+            $t.Entry['OwnRegion'] = $true
+            $pending.Add($ownerKey)
+            $ownerKey = $key
+        }
+        $pending.Add($ownerKey)
+        $targets.Add($ownerKey)
+    }
+    $pendingKeys = $pending.ToArray()
+    $acceptanceKeys = @($locatedKeys + $pendingKeys + @($locatedKeys | ForEach-Object {
         Get-GuiRegionStateKey -Ctx $Ctx -StateKey $_
     }) | Select-Object -Unique)
     $oldPlace = $null; $newPlace = $null
@@ -2634,11 +2679,11 @@ function Invoke-GuiFoldersLocateSave {
 
     if (Test-GuiPreview $Ctx) {
         Save-GuiConfig -Ctx $Ctx -Config $raw
-        $lines = @(("Would use {0} for '{1}' from now on (was {2}). The next sync merges both sides and deletes nothing." -f $p, $sel.Name, $sel.Folder.Local))
+        $lines = @(("Would use {0} for '{1}' from now on (was {2}). The first sync merges both sides and deletes nothing." -f $p, $sel.Name, $sel.Folder.Local))
         if ($null -ne $newPlace) { $lines += ('Would move it in PikPak from {0} to {1} (moved inside PikPak, nothing is uploaded).' -f $oldPlace, $newPlace) }
         foreach ($a in $also) { $lines += ("Would use {0} for '{1}' too." -f $a.Path, $a.Name) }
         if ($match.Match -eq 'none') { $lines += ("Would give the folder the ID of '{0}'." -f $sel.Name) }
-        return @{ saved = $false; preview = [string[]]$lines }
+        return (Add-GuiSyncResult -Result @{ saved = $false; preview = [string[]]$lines } -Targets $targets.ToArray() -Deferred $deferred.ToArray() -Preview)
     }
     if ($null -ne $newPlace) {
         # The settings must be valid before anything moves in PikPak.
@@ -2647,7 +2692,7 @@ function Invoke-GuiFoldersLocateSave {
         Move-GuiPairInPikPak -Ctx $Ctx -From $oldPlace -To $newPlace
         Write-GuiLog $cfg ("Locate: moved '{0}' in PikPak from {1} to {2}" -f $sel.Name, $oldPlace, $newPlace)
         # The folder moved in PikPak: when the settings can't be saved, it goes back, or the owner is told where it is.
-        try { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pending -ClearRemoteAcceptance $acceptanceKeys }
+        try { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pendingKeys -ClearRemoteAcceptance $acceptanceKeys }
         catch {
             $saveErr = $_
             $reason = Get-GuiErrorMessage $_.Exception
@@ -2664,7 +2709,7 @@ function Invoke-GuiFoldersLocateSave {
             throw (New-GuiException 'internal' ("The folder was moved in PikPak to {0}, but the settings couldn't be saved: {1}. Run Locate again and untick the move box." -f $newPlace, $reasonText))
         }
     }
-    else { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pending -ClearRemoteAcceptance $acceptanceKeys }
+    else { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pendingKeys -ClearRemoteAcceptance $acceptanceKeys }
     $Ctx.Config = Get-MirrorConfig -Path $Ctx.ConfigPath
     $id = [string]$sel.Folder.Id
     if ($match.Match -eq 'none' -and -not [string]::IsNullOrEmpty($id)) {
@@ -2685,7 +2730,7 @@ function Invoke-GuiFoldersLocateSave {
     Save-MirrorState -StateDir $cfg.StateDir -State $state
     $out = @{ saved = $true; path = $p }
     if ($isPair) { $out['remote'] = [string]$entry['Remote'] }
-    $out
+    Add-GuiSyncResult -Result $out -Targets $targets.ToArray() -Deferred $deferred.ToArray()
 }
 
 # ----- folders.adopt / folders.newId -----------------------------------------------------------------

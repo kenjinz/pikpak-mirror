@@ -111,7 +111,7 @@ Describe 'CollisionGuardIntegration: guarded full resync with local rclone remot
         (Invoke-CollisionRclone @('cat', ($remoteFolder + $baseName))) | Should -BeExactly 'reserved name'
     }
 
-    It 'same-path Locate merges encrypted additions, restores a local deletion and preserves conflicts' {
+    It 'same-path Locate in first mode merges encrypted additions, restores a local deletion and preserves conflicts' {
         if ([string]::IsNullOrEmpty($script:CollisionRoot) -or $script:CollisionRoot.Length -gt ([string]$TestDrive).Length - 20) {
             Set-ItResult -Skipped -Because 'Bisync needs a short TestDrive spelling for the local alias fixture.'
             return
@@ -147,9 +147,11 @@ Describe 'CollisionGuardIntegration: guarded full resync with local rclone remot
         }
         $r = Invoke-GuiRequest -Request $request -ConfigPath $configPath -RepoRoot (Join-Path $TestDrive 'repo') -Now $now
         $r.ok | Should -BeTrue -Because ([string]$r.error.message)
-        $run = Invoke-MirrorRun -Config (Get-MirrorConfig -Path $configPath) -Now $now
+        $r.data.syncTargets -join ',' | Should -BeExactly 'private:Target'
+        $run = Invoke-MirrorRun -Config (Get-MirrorConfig -Path $configPath) -Now $now `
+            -Mode first -OnlyFolders $r.data.syncTargets -FirstConfigPath $configPath
         $run.Errors | Should -BeNullOrEmpty
-        $run.Ran | Should -Contain 'private:Target'
+        $run.Ran -join ',' | Should -BeExactly 'private:Target'
         $files = @{
             'restore.txt' = 'restore from encrypted copy'
             'pc-added.txt' = 'added on PC'

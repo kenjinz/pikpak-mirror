@@ -342,7 +342,7 @@ async function locateTo(t, path) {
   const body = [
     p(r.match === 'same'
       ? "This is '" + t.name + "' (was at " + r.oldPath + '). Use it from now on?'
-      : "This folder has no ID, so PikPak Sync can't tell if it is '" + t.name + "'. Use it anyway? The first sync merges both sides and deletes nothing."),
+      : "This folder has no ID, so PikPak Sync can't tell if it is '" + t.name + "'. Use it anyway?"),
     h('p', {}, h('b', { text: path }))
   ];
   let move = null;
@@ -361,18 +361,18 @@ async function locateTo(t, path) {
     body.push(h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: true, disabled: true }),
       h('span', { text: n.configured.name + ' moved with it: update it too' })));
   }
+  body.push(p('The first sync merges both sides and deletes nothing.'));
   say(MSG, '');
   const ok = await hooks.confirmBox({ title: 'Locate ' + t.name + '?', body, ok: 'Use this folder' });
   if (!ok) return false;
   const movePikpak = !!(move && move.checked);
   say(MSG, (movePikpak ? 'Moving ' + t.name + ' in PikPak' : 'Switching ' + t.name + ' to ' + path) + ELLIPSIS, 'busy');
   try {
-    const res = await call('folders.locate', {
+    const res = await callFull('folders.locate', {
       name: t.name, private: t.private, path, movePikpak, force: r.match === 'none',
       alsoLocate: also.map(n => ({ name: n.configured.name, path: n.path }))
     });
-    sayResult(res, t.name + ' now uses ' + path + '. The next sync merges both sides and deletes nothing.');
-    await hooks.refresh();
+    await syncAfter(res, t.name + ' now uses ' + path + '.', ' The first sync merges both sides and deletes nothing.');
     return true;
   } catch (e) {
     say(MSG, messageOf(e, "The folder couldn't be switched. Nothing was changed."), 'problem');
@@ -533,7 +533,9 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
       return;
     } else {
       // b takes over a's ID and place (a Locate that keeps the PikPak place), then a is added as a new folder.
-      const r = await call('folders.locate', { name: a.name, private: a.private, path: b.path, movePikpak: false, force: false, alsoLocate: [] });
+      const r = await call('folders.locate', {
+        name: a.name, private: a.private, path: b.path, movePikpak: false, force: false, alsoLocate: [], deferSync: true
+      });
       if (sayResult(r, '')) {
         say(MSG, 'Preview: ' + asList(r.preview).map(String).join(' ') + ' Would then add ' + a.path + ' with a new ID. Nothing was changed.', 'done');
       } else {
