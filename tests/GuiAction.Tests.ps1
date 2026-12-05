@@ -6010,6 +6010,41 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
             $view.data.events[0].Scope | Should -BeExactly 'folder'
             $view.data.events[0].Outcome | Should -BeExactly 'removed'
         }
+        It 'purges only the stopped subfolder beneath a configured parent' -ForEach @(
+            @{ Name = 'Sub'; Private = $false; RawLeaf = 'Sub'; Sibling = 'Lock' },
+            @{ Name = 'Lock'; Private = $true; RawLeaf = 'encLock'; Sibling = 'Sub' }
+        ) {
+            $s = New-NestedSetup
+            $file = Join-Path $s.$Name 'keep.txt'
+            [IO.File]::WriteAllText($file, 'keep')
+            $target = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs) + '/' + $RawLeaf
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = $Name; private = $Private; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ('the stop request should succeed. Bridge error: {0}' -f $r.error.message)
+            $r.data.remote.deleted | Should -BeTrue
+            (Get-TestEntry $s $Name -Private:$Private).Stopped | Should -BeTrue
+            (Get-TestEntry $s 'Docs').Stopped | Should -BeFalse
+            (Get-TestEntry $s $Sibling -Private:(-not $Private)).Stopped | Should -BeFalse
+            $config = Get-MirrorConfig -Path $s.Path
+            $parent = Get-SyncRegions -Config $config | Where-Object Name -eq 'Docs'
+            $parent.Excludes.PcRel | Should -Contain $Name
+            [IO.File]::ReadAllText($file) | Should -BeExactly 'keep'
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq $target }
+        }
+        It 'keeps the stop saved but protects a parent marker found inside the selected subfolder' {
+            $s = New-NestedSetup
+            $id = (Get-TestEntry $s 'Docs').Id
+            $script:stopMarker = '{"app":"pikpak-mirror","version":1,"id":"' + $id + '","kind":"plain","name":"Docs"}'
+            $script:stopListing = @('.pikpak-sync.json')
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:stopMarker) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Sub'; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $r.data.remote.error | Should -Match 'belongs|belonging'
+            (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+            (Get-TestEntry $s 'Docs').Stopped | Should -BeFalse
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
         It 'refuses an independently configured equal or enclosing PikPak path before saving' -ForEach @(
             @{ Nested = $false }, @{ Nested = $true }
         ) {

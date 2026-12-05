@@ -1250,6 +1250,11 @@ function Get-GuiFolderDeletePlan {
     $protected = @($places | Where-Object { -not $covered.ContainsKey($_.Folder.StateKey) })
     foreach ($place in $protected) {
         $other = [string]$place.Raw
+        # A configured ancestor excludes the stopped subtree. Its marker is still protected during the purge check.
+        if ($raw.StartsWith($other + '/', [StringComparison]::Ordinal)) {
+            $otherKey = ConvertTo-PrefixKey $place.Folder.Local
+            if ($otherKey.Length -lt $tree.Key.Length -and $tree.Key.StartsWith($otherKey, [StringComparison]::Ordinal)) { continue }
+        }
         if ((Test-GuiSameRawPath $raw $other) -or $raw.StartsWith($other + '/', [StringComparison]::OrdinalIgnoreCase)) {
             throw (New-GuiException 'refused' 'Another configured folder shares or contains this PikPak location.')
         }
