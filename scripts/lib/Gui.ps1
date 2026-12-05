@@ -303,6 +303,11 @@ function Get-GuiStatus {
                 elseif ($null -eq $issue) { $issue = $i }
             }
         }
+        if ($resyncPending -and $activity.Kind -eq 'finished' -and $outcome -eq 'skipped' -and
+            $null -eq $missing -and $null -eq $issue) {
+            # A folder located since the last run is waiting for its merge.
+            $outcome = $null
+        }
         if ($progress -in @('current', 'synced')) {
             $issue = $null; $missing = $null
             # This result lives in the snapshot until final state is saved.
@@ -512,6 +517,10 @@ function Get-GuiStatus {
         return (& $set 'signed-out' 'bad' 'PikPak signed you out' "Sign in again so syncing can carry on. Your files on this PC and in PikPak are fine.")
     }
     if ($null -ne $runHeadline) {
+        if ($runHeadline.Situation -eq 'missing' -and $anyWaitingToSync -and -not $run.Budget -and
+            $issues.Count -eq 0 -and @($folders | Where-Object Missing).Count -eq 0) {
+            return (& $setWaitingToSync)
+        }
         if ($activity.Kind -eq 'finished' -and $run.Result -eq 'failed' -and @($run.Done.Keys).Count -eq 0) {
             $finished = $run.Finished
             if (-not $finished -and $null -ne $info) { $finished = $info['Finished'] }
