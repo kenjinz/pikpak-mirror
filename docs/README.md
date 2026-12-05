@@ -558,8 +558,8 @@ There are two kinds of small hidden ID file. Neither holds a secret.
 it. It holds only an ID and the folder's kind (`{"id","kind","set"}`), no path. This PC keeps a list of them in
 `id-index.json` in the state folder (`StateDir`, `%LOCALAPPDATA%\PikPakMirror` by default). That is how a folder
 you move or rename on the PC is moved inside PikPak instead of being uploaded again. In an encrypted folder it is
-encrypted like every other file. Don't delete them: a missing one is made again at the next sync, but a folder
-that lost its ID file and was moved at the same time is uploaded again instead of moved.
+encrypted like every other file. Don't delete it. A folder that loses its ID file and is moved at the same time
+may be uploaded again instead of moved.
 
 **`.pikpak-sync.json` / `.pikpak-encrypted.json`, at the top of a folder you added.** Every synced folder on
 Home has a hidden file `.pikpak-sync.json` at its top, and every encrypted folder has `.pikpak-encrypted.json`
@@ -567,8 +567,17 @@ Home has a hidden file `.pikpak-sync.json` at its top, and every encrypted folde
 (no place when the folder is inside an encrypted folder), and no secrets. The app uses it to
 recognise the folder after you move it, to notice a copy of a folder (two folders with the same ID: a box asks
 what to do, and **Give a new ID** is one of the choices), and to reconnect an encrypted folder from PikPak.
-It is synced like any file. Don't delete it: without it the app can't tell the folder after a move, and a new
-one has to be made. If you copy a folder, the copy comes with its file, which is how copies are noticed.
+Don't delete it. The app needs it to recognise the folder after a move. If you copy a folder, the copy comes
+with its file, which is how copies are noticed.
+
+When the folder next syncs, the app can restore a missing ID file of either kind from a verified copy on
+the PC or in PikPak, keeping the same ID. If both copies of `.pikpak-id` are gone, an inherited folder gets a
+fresh ID and a folder with an ID in the settings keeps that ID. If both copies of the top marker for a
+folder that has already synced on its own are gone, its sync stops until its identity is sorted out.
+
+Recovery can wait if the remaining copy is unavailable or can't be verified. If the app crashes after
+syncing the files or the PikPak folder is deleted during recovery, you may need the usual repair steps.
+A missing ID in a paused folder or one left out of the current sync can also mean a later move needs a reupload.
 
 ## Pause or stop
 

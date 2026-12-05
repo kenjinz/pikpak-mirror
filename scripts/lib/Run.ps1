@@ -377,8 +377,14 @@ function Invoke-RegionSync {
 function Invoke-FirstRegionReconcile {
     # The caller holds the mirror lock and has checked both root markers.
     param([hashtable]$Config, [hashtable]$Folder, [string]$FilterPath, [hashtable]$Index, $Searched,
-        [hashtable]$Context, [string]$Label)
+        [hashtable]$Context, [string]$Label, [hashtable]$MarkerRecovery)
     $dirs = @(Get-RegionDirectories -Region $Folder -FilterFile $FilterPath)
+    if ($MarkerRecovery) {
+        $pending = Restore-ListedLocalMarkers $MarkerRecovery @(@{ Region = $Folder; Directories = $dirs })
+        if ($pending.ContainsKey([string]$Folder.StateKey)) {
+            return @{ Deferred = $true; Kind = 'marker-recovery-deferred'; Reason = 'A missing marker could not be checked safely.' }
+        }
+    }
     $target = Resolve-TargetDirectoryIds -Config $Config -Region $Folder -Directories $dirs -Index $Index -Searched $Searched
     if ($target.Deferred) {
         $issue = @($target.Problems | Where-Object { $_ } | Select-Object -First 1)
@@ -606,7 +612,8 @@ function Invoke-MirrorRun {
         # -AllFolders of the ID check: every configured entry that can sync, paused ones too (a duplicate Id is checked
         # against all of them). A stopped entry never syncs, so a stopped copy with the same Id holds nothing back;
         # two entries that can sync and share an Id are still both refused.
-        $all = @(Get-SyncFolders -Config $Config | Where-Object { -not $_.Stopped })
+        $configured = @(Get-SyncFolders -Config $Config)
+        $all = @($configured | Where-Object { -not $_.Stopped })
         $regions = @(Get-SyncRegions -Config $Config)
         $metrics.Regions = $regions.Count
         if ($targetedRun) {
@@ -675,18 +682,37 @@ function Invoke-MirrorRun {
         # away (kept until a bisync of it succeeds, so a skip or a budget stop cannot lose it). After a region's
         # bisync succeeds its directories go into the ID index.
         $index = Get-IdIndex -Config $Config
+        $recovery = New-MarkerRecoveryContext $Config $state $index $configured $folders
         $searched = Get-IdSearched -Config $Config
         $idProblems = @{}
         $rec = @{ Skips = @{}; Filters = @{}; Dirs = @{} }
+        foreach ($rg in $folders) {
+            if ($rg.StateKey -notin $recovery.Selected -or -not $rg.RemotePath) { continue }
+            $recovered = $false
+            try { $recovered = Resume-HeldMarkerRecoveries $recovery $rg }
+            catch {
+                try { Write-MirrorLog -Config $Config -Message ('Pending marker recovery deferred ({0}).' -f $_.Exception.GetType().Name) } catch { }
+            }
+            if (-not $recovered) {
+                $idProblems[[string]$rg.StateKey] = @{
+                    Kind = 'marker-recovery-deferred'; Message = 'A missing marker could not be checked safely.'
+                }
+            }
+        }
         if (-not $first) {
             $toReconcile = New-Object System.Collections.Generic.List[object]
             foreach ($rg in $regions) {
+                if ($idProblems.ContainsKey([string]$rg.StateKey)) { continue }
                 if (-not [string]::IsNullOrEmpty([string]$rg.CryptError) -or -not [string]::IsNullOrEmpty([string]$rg.PlaceError)) { continue }
                 if (-not (Test-Path -LiteralPath $rg.Local -PathType Container)) { continue }
                 if (-not [string]::IsNullOrEmpty([string]$rg.Id)) {
                     $rps = $state.Pairs[[string]$rg.StateKey]
                     if ($null -eq $rps) { $rps = @{} }
                     $idp = Test-FolderIdReadOnly -Folder $rg -PairState $rps -AllFolders $all
+                    if ($idp.Kind -eq 'folder-marker-missing') {
+                        Restore-LocalRootMarker $recovery $rg
+                        $idp = Test-FolderIdReadOnly -Folder $rg -PairState $rps -AllFolders $all
+                    }
                     if ($null -ne $idp) { $idProblems[[string]$rg.StateKey] = $idp; continue }
                 }
                 $toReconcile.Add($rg)
@@ -697,7 +723,7 @@ function Invoke-MirrorRun {
             try {
                 $reconcileArgs = @{}
                 if ($ExpandMoves) { $reconcileArgs.ExpandSelected = $true }
-                $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile.ToArray() -AllRegions $regions -Index $index -Searched $searched -Context $ctx -Selected $selected @reconcileArgs
+                $rec = Invoke-RunReconcile -Config $Config -Regions $toReconcile.ToArray() -AllRegions $regions -Index $index -Searched $searched -Context $ctx -Selected $selected -MarkerRecovery $recovery @reconcileArgs
             }
             finally { $metrics.ReconcileMs = $recTime.ElapsedMilliseconds }
             if ($null -ne $rec.Metrics) {
@@ -831,6 +857,10 @@ function Invoke-MirrorRun {
                     $prior = $state.Pairs[$key]
                     if ($null -eq $prior) { $prior = @{} }
                     $problem = Test-FolderIdReadOnly -Folder $folder -PairState $prior -AllFolders $all
+                    if ($problem.Kind -eq 'folder-marker-missing') {
+                        Restore-LocalRootMarker $recovery $folder
+                        $problem = Test-FolderIdReadOnly -Folder $folder -PairState $prior -AllFolders $all
+                    }
                     if ($null -eq $problem) {
                         $mlog = New-RunLogFile -Context $ctx -Label ('marker-' + $labelName)
                         $problem = Test-RemoteFolderIdBeforeSync -Folder $folder -LogFile $mlog
@@ -861,7 +891,7 @@ function Invoke-MirrorRun {
                         Save-MirrorState -StateDir $Config.StateDir -State $state
                     }
                     $targetRec = Invoke-FirstRegionReconcile -Config $Config -Folder $folder -FilterPath $filter.Path `
-                        -Index $index -Searched $searched -Context $ctx -Label $labelName
+                        -Index $index -Searched $searched -Context $ctx -Label $labelName -MarkerRecovery $recovery
                     $movedCount += [int]$targetRec.MovedCount
                     if ($targetRec.Deferred) {
                         $msg = '{0}: {1}' -f $name, $targetRec.Reason
@@ -982,6 +1012,24 @@ function Invoke-MirrorRun {
                 $ps['LastRun'] = $Now.ToString('o')
                 if ($ps.ContainsKey('AcceptRemoteId') -and -not ($r.ExitCode -eq 8 -or $r.BudgetHit)) { $ps.Remove('AcceptRemoteId') }
                 if ($r.ExitCode -eq 0) {
+                    if (-not $resync -and $rec.Dirs.ContainsKey($key)) {
+                        try { Restore-CloudMarkerCopies $recovery $folder $rec.Dirs[$key] $log $Now $filter.Hash }
+                        catch {
+                            try { Write-MirrorLog -Config $Config -Message ('Cloud marker recovery deferred ({0}).' -f $_.Exception.GetType().Name) } catch { }
+                        }
+                        if ($ps['MarkerRecovery']) {
+                            try {
+                                Invoke-QueueUpdate -StateDir $Config.StateDir -Action {
+                                    param($queue)
+                                    Add-TargetWork -Queue $queue -StateKey $key -Source recheck -Now ([datetime]::Now)
+                                }
+                            }
+                            catch {
+                                # The concrete retry remains in pair state for the next eligible sync.
+                                try { Write-MirrorLog -Config $Config -Message ('Could not queue marker recovery ({0}).' -f $_.Exception.GetType().Name) } catch { }
+                            }
+                        }
+                    }
                     if ($first) {
                         # Only commit observations from a successful sync. Move recovery was persisted separately.
                         $searchedChanged = $false
