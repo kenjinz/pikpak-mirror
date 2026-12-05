@@ -2625,8 +2625,12 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.error.code | Should -Be 'refused'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'locate with alsoLocate: the encrypted folder inside moves too, in one save, and is confirmed' {
+        It 'locate with alsoLocate: the encrypted folder inside moves and is confirmed when Stopped is <Stopped>' -ForEach @(
+            @{ Stopped = $false }
+            @{ Stopped = $true }
+        ) {
             $s = New-MovedSetup -Inner
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths[0]['Stopped'] = $Stopped }
             Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
             $newInner = Join-Path $s.Pics 'Inner'
             Write-TestMarker -Path $newInner -Id $s.I -Kind 'private' -Name 'Inner' -RemotePath 'private:Inner'
@@ -2636,7 +2640,11 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e = Get-TestPriv $s 'Inner'
             $e.Path | Should -Be $newInner
             $e.Name | Should -Be 'Inner'
-            (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
+            [bool]$e.Stopped | Should -Be $Stopped
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
+            $saved.Pairs.ContainsKey('private:Inner') | Should -Be (-not $Stopped)
+            $saved.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
         }
         It 'locate with alsoLocate: refused when the inner marker id does not match' {
             $s = New-MovedSetup -Inner
@@ -2660,6 +2668,41 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             [string]$e.Id | Should -Be $s.I
             (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
         }
+        It 'locate at the same encrypted path replaces the stale missing status with a guarded merge' {
+            $s = New-MovedSetup -Inner
+            $path = Join-Path $s.Gone 'Inner'
+            $null = New-Item -ItemType Directory -Path $path -Force
+            $state = Get-MirrorState -StateDir $s.StateDir
+            $state.Pairs['private:Inner'] = @{ Seeded = $true; AcceptRemoteId = $true }
+            $missing = @{ Pair = 'Inner'; Private = $true; Kind = 'folder-missing'; Message = 'Missing encrypted folder' }
+            $other = @{ Pair = 'Gone'; Private = $false; Kind = 'folder-missing'; Message = 'Another missing folder' }
+            $state.LastRunInfo = @{ Result = 'ok'; Issues = @($missing, $other) }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Inner'; private = $true; path = $path; force = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['private:Inner'].ResyncPending | Should -BeTrue
+            $saved.Pairs['private:Inner'].GuardedResync | Should -BeTrue
+            $saved.Pairs['private:Inner'].AcceptRemoteId | Should -BeNullOrEmpty
+            $saved.LastRunInfo.Issues.Pair | Should -Be 'Gone'
+            (Read-FolderMarker -Path $path).Id | Should -Be $s.I
+
+            $token = Get-RunFolderToken -Kind 'private' -Name 'Inner'
+            $facts = @{ TaskEnabled = $true; About = @{}; Activity = @{ Kind = 'finished'; Run = @{
+                Order = @($token); Scope = 'some'; Done = @{ $token = 'skipped' }; Result = 'partial'
+            } } }
+            $cfg = Get-MirrorConfig -Path $s.Path
+            $status = Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts
+            ($status.Folders | Where-Object Name -eq 'Inner').Pill | Should -Be 'Waiting to sync'
+            ($status.Folders | Where-Object Name -eq 'Gone').Pill | Should -Be 'Folder not found'
+
+            $saved.LastRunInfo.Issues = @()
+            (Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts).Title | Should -Be 'Waiting to sync'
+            $facts.MissingLocal = @{ $path = $true }
+            $status = Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts
+            ($status.Folders | Where-Object Name -eq 'Inner').Pill | Should -Be 'Folder not found'
+        }
         It 'locate in preview changes nothing and runs no rclone' {
             $s = New-MovedSetup
             $before = [IO.File]::ReadAllText($s.Path)
@@ -2668,6 +2711,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             @($r.data.preview).Count | Should -BeGreaterThan 1
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             Read-FolderMarker -Path $s.Pics | Should -BeNullOrEmpty
+            (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Gone') | Should -BeFalse
             Should -Invoke Invoke-GuiRclone -Times 0
         }
         It 'locate refuses while a sync is running' {

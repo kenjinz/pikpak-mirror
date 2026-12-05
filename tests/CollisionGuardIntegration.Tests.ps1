@@ -111,6 +111,58 @@ Describe 'CollisionGuardIntegration: guarded full resync with local rclone remot
         (Invoke-CollisionRclone @('cat', ($remoteFolder + $baseName))) | Should -BeExactly 'reserved name'
     }
 
+    It 'same-path Locate merges encrypted additions, restores a local deletion and preserves conflicts' {
+        if ([string]::IsNullOrEmpty($script:CollisionRoot) -or $script:CollisionRoot.Length -gt ([string]$TestDrive).Length - 20) {
+            Set-ItResult -Skipped -Because 'Bisync needs a short TestDrive spelling for the local alias fixture.'
+            return
+        }
+        $fixture = New-CollisionConfig -Folder 'loc' -Kind 'private'
+        $pc = $fixture.Pc
+        $cfg = $fixture.Config
+        $cfg.PrivatePaths[0].Id = New-FolderId
+        $configPath = Join-Path (Split-Path $pc -Parent) 'mirror.config.psd1'
+        [IO.File]::WriteAllText($configPath, (ConvertTo-MirrorConfigText -Config $cfg))
+        $cfg = Get-MirrorConfig -Path $configPath
+        $now = Get-Date -Year 2026 -Month 12 -Day 2 -Hour 13 -Minute 45 -Second 0
+        $folder = Get-SyncRegions -Config $cfg
+        $remote = $folder.RemotePath.TrimEnd('/') + '/'
+        $null = Write-FolderMarker -Folder $folder -Now $now
+        [IO.File]::WriteAllText((Join-Path $pc 'restore.txt'), 'restore from encrypted copy')
+        [IO.File]::WriteAllText((Join-Path $pc 'clash.txt'), 'original PikPak version')
+        Save-PrivateConfirmation -Config $cfg | Should -BeTrue
+        (Invoke-MirrorRun -Config $cfg -Now $now.AddHours(-2)).Errors | Should -BeNullOrEmpty
+        Move-Item -LiteralPath $pc -Destination (Join-Path (Split-Path $pc -Parent) 'old')
+        $null = Invoke-MirrorRun -Config $cfg -Now $now.AddHours(-1)
+        (Get-MirrorState -StateDir $cfg.StateDir).LastRunInfo.Issues.Kind | Should -Contain 'folder-missing'
+        $null = New-Item -ItemType Directory -Path $pc
+        [IO.File]::WriteAllText((Join-Path $pc 'clash.txt'), 'different PC version')
+        [IO.File]::WriteAllText((Join-Path $pc 'pc-added.txt'), 'added on PC')
+        $upload = Join-Path (Split-Path $pc -Parent) 'upload.txt'
+        [IO.File]::WriteAllText($upload, 'added in PikPak')
+        Invoke-CollisionRclone @('copyto', $upload, ($remote + 'remote-added.txt')) | Out-Null
+
+        $request = [pscustomobject]@{
+            action = 'folders.locate'
+            args = [pscustomobject]@{ name = 'Target'; private = $true; path = $pc; force = $true }
+        }
+        $r = Invoke-GuiRequest -Request $request -ConfigPath $configPath -RepoRoot (Join-Path $TestDrive 'repo') -Now $now
+        $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+        $run = Invoke-MirrorRun -Config (Get-MirrorConfig -Path $configPath) -Now $now
+        $run.Errors | Should -BeNullOrEmpty
+        $run.Ran | Should -Contain 'private:Target'
+        $files = @{
+            'restore.txt' = 'restore from encrypted copy'
+            'pc-added.txt' = 'added on PC'
+            'remote-added.txt' = 'added in PikPak'
+            'clash.txt' = 'different PC version'
+            'clash (PikPak 2026-12-02 1345).txt' = 'original PikPak version'
+        }
+        foreach ($name in $files.Keys) {
+            [IO.File]::ReadAllText((Join-Path $pc $name)) | Should -BeExactly $files[$name]
+            (Invoke-CollisionRclone @('cat', ($remote + $name))) | Should -BeExactly $files[$name]
+        }
+    }
+
     It 'GuardedMissingRoot recreates a deleted <Kind> remote in first mode' -ForEach @(
         @{ Kind = 'pair'; Key = 'Target'; Folder = 'mp' }
         @{ Kind = 'private'; Key = 'private:Target'; Folder = 'me' }

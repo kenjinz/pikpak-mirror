@@ -842,20 +842,25 @@ function Invoke-GuiFolderChange {
 
 function Save-GuiFolderChange {
     # Called inside the mirror lock, except in preview.
-    param([hashtable]$Ctx, [hashtable]$Raw, [string[]]$Pending, [switch]$ConfirmPrivate)
+    param([hashtable]$Ctx, [hashtable]$Raw, [string[]]$Pending, [switch]$ConfirmPrivate, [string[]]$ClearRemoteAcceptance)
     $ErrorActionPreference = 'Stop'
     if (Test-GuiPreview $Ctx) {
         Save-GuiConfig -Ctx $Ctx -Config $Raw
         return
     }
-    if ($Pending.Count -gt 0 -or $ConfirmPrivate) {
+    if ($Pending.Count -gt 0 -or $ConfirmPrivate -or $ClearRemoteAcceptance.Count -gt 0) {
         $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
         foreach ($key in ($Pending | Select-Object -Unique)) {
             if (-not $state.Pairs.ContainsKey($key)) { $state.Pairs[$key] = @{} }
             $state.Pairs[$key]['ResyncPending'] = $true
             $state.Pairs[$key]['GuardedResync'] = $true
         }
-        if ($Pending.Count -gt 0) { Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state }
+        foreach ($key in $ClearRemoteAcceptance) {
+            if ($state.Pairs.ContainsKey($key)) { $state.Pairs[$key].Remove('AcceptRemoteId') }
+        }
+        if ($Pending.Count -gt 0 -or $ClearRemoteAcceptance.Count -gt 0) {
+            Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state
+        }
     }
     Save-GuiConfig -Ctx $Ctx -Config $Raw
     if ($ConfirmPrivate) {
@@ -2575,6 +2580,12 @@ function Invoke-GuiActionFoldersLocateReview {
 }
 
 function Invoke-GuiActionFoldersLocate {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    Assert-GuiNotSyncing $Ctx
+    Invoke-GuiFolderChange -Ctx $Ctx -Change { param($Context) Invoke-GuiFoldersLocateSave -Ctx $Context }
+}
+
+function Invoke-GuiFoldersLocateSave {
     # Points a folder (and the encrypted folders that moved with it) at its new path; with movePikpak a synced
     # folder's PikPak copy is moved to its new path-derived place first. One config save.
     param([Parameter(Mandatory)][hashtable]$Ctx)
@@ -2591,7 +2602,6 @@ function Invoke-GuiActionFoldersLocate {
         throw (New-GuiException 'refused' 'This folder has no ID. Confirm to use it anyway.')
     }
     $also = @(Get-GuiAlsoLocate -Ctx $Ctx)
-    Assert-GuiNotSyncing $Ctx
     $isPair = ($sel.Key -eq 'Pairs')
     $newRemote = $null
     $mv = Get-GuiArg $Ctx 'movePikpak' $false
@@ -2602,8 +2612,15 @@ function Invoke-GuiActionFoldersLocate {
     if ($isPair) { $entry['Local'] = $p } else { $entry['Path'] = $p }
     if ($null -ne $newRemote) { $entry['Remote'] = $newRemote }
     foreach ($a in $also) { (Get-GuiRawEntry -Raw $raw -Sel @{ Key = 'PrivatePaths'; Name = $a.Name })['Path'] = $a.Path }
-    $pathChanged = (-not $isPair) -or ($also.Count -gt 0)
+    $confirmPrivate = (-not $isPair) -or ($also.Count -gt 0)
     $cfg = $Ctx.Config
+    $locatedKeys = @([string]$sel.Folder.StateKey) + @($also | ForEach-Object { 'private:' + [string]$_.Name })
+    $pending = @(Get-TreeEntries -Config $raw | Where-Object { -not $_.Stopped -and (Get-GuiTreeStateKey $_) -in $locatedKeys } | ForEach-Object {
+        Get-GuiDeferredPendingKey -TreeEntry $_
+    })
+    $acceptanceKeys = @($locatedKeys + $pending + @($locatedKeys | ForEach-Object {
+        Get-GuiRegionStateKey -Ctx $Ctx -StateKey $_
+    }) | Select-Object -Unique)
     $oldPlace = $null; $newPlace = $null
     if ($null -ne $newRemote) {
         $oldPlace = Join-RemotePath ([string]$cfg.Remote) @([string]$cfg.MirrorRoot, [string]$sel.Folder.Remote)
@@ -2625,7 +2642,7 @@ function Invoke-GuiActionFoldersLocate {
         Move-GuiPairInPikPak -Ctx $Ctx -From $oldPlace -To $newPlace
         Write-GuiLog $cfg ("Locate: moved '{0}' in PikPak from {1} to {2}" -f $sel.Name, $oldPlace, $newPlace)
         # The folder moved in PikPak: when the settings can't be saved, it goes back, or the owner is told where it is.
-        try { Save-GuiConfig -Ctx $Ctx -Config $raw }
+        try { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pending -ClearRemoteAcceptance $acceptanceKeys }
         catch {
             $saveErr = $_
             $reason = Get-GuiErrorMessage $_.Exception
@@ -2642,13 +2659,25 @@ function Invoke-GuiActionFoldersLocate {
             throw (New-GuiException 'internal' ("The folder was moved in PikPak to {0}, but the settings couldn't be saved: {1}. Run Locate again and untick the move box." -f $newPlace, $reasonText))
         }
     }
-    else { Save-GuiConfig -Ctx $Ctx -Config $raw }
-    if ($pathChanged) { Save-GuiPrivateConfirmation $Ctx }
-    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys (@([string]$sel.Folder.StateKey) + @($also | ForEach-Object { 'private:' + [string]$_.Name }))
+    else { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pending -ClearRemoteAcceptance $acceptanceKeys }
+    $Ctx.Config = Get-MirrorConfig -Path $Ctx.ConfigPath
     $id = [string]$sel.Folder.Id
     if ($match.Match -eq 'none' -and -not [string]::IsNullOrEmpty($id)) {
         Write-GuiEntryMarker -Ctx $Ctx -Kind ([string]$sel.Folder.Kind) -Name $sel.Name -Local $p -Remote ([string]$entry['Remote']) -Id $id
     }
+    $state = Get-MirrorState -StateDir $cfg.StateDir
+    if ($confirmPrivate) { $state.PrivateConfirmedHash = Get-PrivatePathsHash -Config $Ctx.Config }
+    if ($null -ne $state.LastRunInfo) {
+        $state.LastRunInfo['Issues'] = @($state.LastRunInfo['Issues'] | Where-Object {
+            if ($null -eq $_) { return $false }
+            if ($_['Kind'] -ne 'folder-missing') { return $true }
+            $key = [string]$_['Pair']
+            if ($_['Private']) { $key = 'private:' + $key }
+            $key -notin $locatedKeys
+        })
+    }
+    foreach ($key in $locatedKeys) { $state.Notified.Remove($key + '|folder-missing') }
+    Save-MirrorState -StateDir $cfg.StateDir -State $state
     $out = @{ saved = $true; path = $p }
     if ($isPair) { $out['remote'] = [string]$entry['Remote'] }
     $out
