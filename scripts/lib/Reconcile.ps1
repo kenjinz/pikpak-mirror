@@ -1255,6 +1255,7 @@ function Invoke-RunReconcile {
         [Parameter(Mandatory)][AllowEmptyCollection()]$Searched,
         [Parameter(Mandatory)][hashtable]$Context,
         [AllowNull()][AllowEmptyCollection()][string[]]$Selected,
+        [hashtable]$MarkerRecovery,
         [switch]$ExpandSelected
     )
     $skips = @{}
@@ -1320,6 +1321,16 @@ function Invoke-RunReconcile {
         }
     }
     $metrics.ListMs = $listTime.ElapsedMilliseconds
+
+    if ($MarkerRecovery -and $listings.Count -gt 0) {
+        $pending = Restore-ListedLocalMarkers $MarkerRecovery $listings.ToArray()
+        for ($i = $listings.Count - 1; $i -ge 0; $i--) {
+            $r = $listings[$i].Region
+            if (-not $pending.ContainsKey([string]$r.StateKey)) { continue }
+            & $skip $r.StateKey 'marker-recovery-deferred' 'A missing marker could not be checked safely.' $null
+            $listings.RemoveAt($i)
+        }
+    }
 
     $changed = $false
     $carried = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
