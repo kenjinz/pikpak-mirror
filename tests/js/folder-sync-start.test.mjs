@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addFolder, initFolderBoxes, startFolder } from '../../gui/ui/folders.js';
+import { addFolder, initFolderBoxes, locateFolder, startFolder } from '../../gui/ui/folders.js';
 
 const path = 'D:\\Docs';
 
 function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch = { started: true }, launchError, refreshError,
-  confirm = true, encrypted = false, identified = {}, choices = [], keeper = 'a', locate = { ok: true, data: { saved: true } } } = {}) {
+  confirm = true, encrypted = false, identified = {}, choices = [], keeper = 'a',
+  locate = { ok: true, data: { saved: true } }, review = { match: 'same', oldPath: 'D:\\Old', nested: [] } } = {}) {
   class Element {
     children = [];
     append(child) { this.children.push(child); }
@@ -32,6 +33,10 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
         if (action === 'folders.locate') {
           calls.push([action, args]);
           return locate;
+        }
+        if (action === 'folders.locateReview') {
+          calls.push([action, args]);
+          return { ok: true, data: review };
         }
         if (action === 'folders.identify') return { ok: true, data: { case: 'new', path, ...identified } };
         return { ok: true };
@@ -118,11 +123,42 @@ test('Keep both after Locate launches only the new-ID Add result', async t => {
   });
   await addFolder();
   assert.deepEqual(calls, [
-    ['folders.locate', { name: 'Old', private: false, path, movePikpak: false, force: false, alsoLocate: [] }],
+    ['folders.locate', { name: 'Old', private: false, path, movePikpak: false, force: false, alsoLocate: [], deferSync: true }],
     ['folders.add', { path: 'D:\\Old', encrypted: false, newId: true }],
     ['refresh'],
     ['sync.startTargets', ['Old (2)']]
   ]);
+});
+
+test('Locate relinks the selected encrypted descendant and launches the saved keys once after refresh', async t => {
+  const inner = path + '\\Inner';
+  const keys = ['Gone', 'private:Inner'];
+  const { calls, msg } = setup(t, {
+    locate: { ok: true, data: { saved: true, syncTargets: keys } },
+    review: { match: 'same', oldPath: 'D:\\Old', nested: [
+      { kind: 'encrypted', path: inner, configured: { name: 'Inner', private: true, exists: false } },
+      { kind: 'encrypted', path: path + '\\AlreadyThere', configured: { name: 'AlreadyThere', private: true, exists: true } }
+    ] }
+  });
+  await locateFolder({ Name: 'Gone' });
+  assert.deepEqual(calls, [
+    ['folders.locateReview', { name: 'Gone', private: false, path }],
+    ['folders.locate', { name: 'Gone', private: false, path, movePikpak: false, force: false, alsoLocate: [{ name: 'Inner', path: inner }] }],
+    ['refresh'],
+    ['sync.startTargets', keys]
+  ]);
+  assert.match(msg.textContent, /Gone now uses.*A sync has started\./);
+  assert.equal(msg.className, 'msg done');
+});
+
+test('Locate keeps a paused save and displays the deferred reason without launching', async t => {
+  const { calls, msg } = setup(t, { locate: { ok: true, data: {
+    saved: true, syncTargets: [], syncDeferred: [{ name: 'Gone', reason: "Syncs when 'Gone' is resumed." }]
+  } } });
+  await locateFolder({ Name: 'Gone' });
+  assert.deepEqual(calls.map(([action]) => action), ['folders.locateReview', 'folders.locate', 'refresh']);
+  assert.match(msg.textContent, /Gone now uses.*Syncs when 'Gone' is resumed\./);
+  assert.equal(msg.className, 'msg problem');
 });
 
 test('a cancelled add does not save or start syncing', async t => {

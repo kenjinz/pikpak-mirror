@@ -538,8 +538,10 @@ button, and carries on once the drive is back.) Press **Locate...** and pick the
 
 For a synced folder the box also has a tick box, ticked: **Also move it in PikPak** to the new place. That is a
 move inside PikPak, nothing is uploaded again. An encrypted folder is moved too: its place in PikPak follows its
-new path, and the next sync moves it there inside PikPak (still encrypted, nothing uploaded again).
-The first sync after Locate is a merge of both sides: only what is missing is copied.
+new path, and the first sync moves it there inside PikPak (still encrypted, nothing uploaded again).
+Confirming Locate saves the new path and requests an immediate sync of the located folder and any encrypted folders
+relinked with it. The first sync merges both sides, keeps both versions of conflicting files, and deletes nothing.
+If the sync cannot start right away, the merge waits for the next eligible run.
 
 ## Pause syncing
 

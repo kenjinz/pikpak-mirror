@@ -521,6 +521,76 @@ function Test-LocalIndexedMarkerPath {
     $true
 }
 
+function Get-FirstRootRelocation {
+    # Verify one indexed, configured root before moving it across sync regions. No tree search or marker writes.
+    param([hashtable]$Config, [hashtable]$Region, [hashtable]$Index, [string]$LogFile)
+    $id = ([string]$Region.Id).ToLowerInvariant()
+    $old = $Index[$id]
+    $from = [string]$old.Path
+    $to = [string]$Region.Local
+    try {
+        if ($old.Kind -cne $Region.Kind -or $from -notmatch '^[A-Za-z]:\\[^\\]' -or
+            $from.Substring(2) -match '[%:*?"<>|]|\.pikpak-move-' -or (ConvertTo-MirrorPath $from) -cne $from -or
+            (Test-ReconcilePathsOverlap -A $from -B $to)) { return }
+        if (-not (Test-LocalIndexedMarkerPath -Path ([IO.Path]::GetDirectoryName($from))) -or
+            -not (Test-LocalIndexedMarkerPath -Path $to) -or (Test-Path -LiteralPath $from -ErrorAction Stop)) { return }
+        $local = (Read-TargetIdSnapshot -Path $to).Marker
+        if ($null -eq $local -or $local.Id -cne $id -or $local.Kind -cne $Region.Kind) { return }
+
+        $entries = @(Get-TreeEntries -Config $Config)
+        $fromKey = ConvertTo-PrefixKey $from
+        $toKey = ConvertTo-PrefixKey $to
+        $toFlags = Get-PlaceFlags -Config $Config -Path $to -Entries $entries
+        foreach ($record in $Index.GetEnumerator()) {
+            $recordKey = ConvertTo-PrefixKey ([string]$record.Value.Path)
+            if ($recordKey.StartsWith($fromKey, [StringComparison]::Ordinal) -and
+                (-not ([string]$record.Value.Flags).StartsWith([string]$old.Flags, [StringComparison]::Ordinal) -or
+                    ($recordKey -ceq $fromKey -and $record.Key -cne $id))) { return }
+        }
+        foreach ($entry in $entries) {
+            if ($entry.Key.StartsWith($fromKey, [StringComparison]::Ordinal) -or
+                (($entry.Stopped -or $entry.Paused) -and $fromKey.StartsWith($entry.Key, [StringComparison]::Ordinal))) { return }
+            $prior = $Index[([string]$entry.Entry['Id']).ToLowerInvariant()]
+            $carried = $null
+            if ($null -ne $prior) {
+                $carried = Move-ReconcilePlace -Path $prior.Path -Flags $prior.Flags -FromPath $from -FromFlags $old.Flags -ToPath $to -ToFlags $toFlags
+            }
+            if ($null -ne $carried) {
+                if ($entry.Paused -or $entry.Stopped -or (ConvertTo-PrefixKey $carried.Path) -cne $entry.Key) { return }
+            }
+            elseif ($entry.Key -cne $toKey -and $entry.Key.StartsWith($toKey, [StringComparison]::Ordinal) -and
+                ($entry.Paused -or $entry.Stopped -or (Test-TreeRegionRoot -TreeEntry $entry))) {
+                # A whole-root move must not fill the remote location of a separate destination folder.
+                return
+            }
+        }
+
+        $source = ConvertTo-RawPlace -Config $Config -Path $from -Flags $old.Flags -AsGiven
+        $destination = ConvertTo-RawPlace -Config $Config -Path $to -Flags $toFlags -Entries $entries
+        if ($source -ieq $destination -or $source.StartsWith($destination + '/', [StringComparison]::OrdinalIgnoreCase) -or
+            $destination.StartsWith($source + '/', [StringComparison]::OrdinalIgnoreCase)) { return }
+        $sourceMarker = $source
+        $markerKind = 'synced'
+        if ($Region.Kind -eq 'private') {
+            $sourceMarker = '{0},remote={1}:' -f [string]$Config.PrivateRemote, (ConvertTo-RcloneQuoted $source)
+            $markerKind = 'encrypted'
+        }
+        $observed = Get-RemoteMarker -RemotePath $sourceMarker -Kind $Region.Kind -LogFile $LogFile
+        if ($observed.Failed) { return }
+        $alreadyMoved = -not $observed.Found
+        if ($alreadyMoved) {
+            # Locate can move a plain copy itself. A restart after a successful move can also leave an old index.
+            $probe = Invoke-RcloneOutput -Arguments @('lsf', $source, '--max-depth', '1')
+            if ($probe.ExitCode -ne 3) { return }
+            $observed = Get-RemoteMarker -RemotePath $Region.RemotePath -Kind $Region.Kind -LogFile $LogFile
+        }
+        if ($observed.Failed -or -not $observed.Found -or $observed.Marker.Id -ine $id -or
+            $observed.Marker.Kind -cne $markerKind) { return }
+        @{ Id = $id; FromPath = $from; FromFlags = $old.Flags; ToPath = $to; ToFlags = $toFlags; AlreadyMoved = $alreadyMoved }
+    }
+    catch { return }
+}
+
 function Resolve-TargetDirectoryIds {
     # Settle one already-listed region. The caller executes validated moves and commits the index after syncing.
     param($Config, $Region, [AllowEmptyCollection()][string[]]$Directories, [hashtable]$Index, $Searched)
