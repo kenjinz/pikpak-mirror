@@ -377,7 +377,7 @@ function Invoke-RegionSync {
 function Invoke-FirstRegionReconcile {
     # The caller holds the mirror lock and has checked both root markers.
     param([hashtable]$Config, [hashtable]$Folder, [string]$FilterPath, [hashtable]$Index, $Searched,
-        [hashtable]$Context, [string]$Label, [hashtable]$MarkerRecovery)
+        [hashtable]$Context, [string]$Label, [hashtable]$MarkerRecovery, $State, [object[]]$Regions)
     $dirs = @(Get-RegionDirectories -Region $Folder -FilterFile $FilterPath)
     if ($MarkerRecovery) {
         $pending = Restore-ListedLocalMarkers $MarkerRecovery @(@{ Region = $Folder; Directories = $dirs })
@@ -385,7 +385,41 @@ function Invoke-FirstRegionReconcile {
             return @{ Deferred = $true; Kind = 'marker-recovery-deferred'; Reason = 'A missing marker could not be checked safely.' }
         }
     }
+    $movedRoot = 0
+    $id = ([string]$Folder.Id).ToLowerInvariant()
+    if ($id -and $Index.ContainsKey($id) -and $Index[$id].Path -ine $Folder.Local) {
+        $log = New-RunLogFile -Context $Context -Label 'first-root-relocation'
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log))
+        $move = Get-FirstRootRelocation -Config $Config -Region $Folder -Index $Index -LogFile $log
+        if ($null -ne $move) {
+            # Both enclosing regions have stale listings. Leave their guarded merges for the next full run.
+            $owners = @(
+                Get-RegionForPath -Regions $Regions -Path $move.FromPath
+                Get-RegionForPath -Regions $Regions -Path ([IO.Path]::GetDirectoryName($move.ToPath))
+            ) | Where-Object { $_ -and $_.StateKey -ine $Folder.StateKey }
+            foreach ($owner in $owners) {
+                $key = [string]$owner.StateKey
+                if (-not $State.Pairs.ContainsKey($key)) { $State.Pairs[$key] = @{} }
+                $State.Pairs[$key]['ResyncPending'] = $true
+                $State.Pairs[$key]['GuardedResync'] = $true
+            }
+            if (@($owners).Count -gt 0) { Save-MirrorState -StateDir $Config.StateDir -State $State }
+
+            if (-not $move.AlreadyMoved) {
+                $movedIndex = $Index.Clone()
+                $result = Invoke-ReconcileMoves -Config $Config -Plan @{ Moves = @($move) } -Index $movedIndex -LogFile $log
+                if ($result.Moved.Count -ne 1) {
+                    return @{ Deferred = $true; Kind = 'move-deferred'; Reason = 'The existing PikPak copy could not be moved safely. This folder will be checked in a full sync.' }
+                }
+                $movedRoot = 1
+            }
+            Move-ReconcileIndexPlaces -Index $Index -FromPath $move.FromPath -FromFlags $move.FromFlags `
+                -ToPath $move.ToPath -ToFlags $move.ToFlags
+            Save-IdIndex -Config $Config -Index $Index
+        }
+    }
     $target = Resolve-TargetDirectoryIds -Config $Config -Region $Folder -Directories $dirs -Index $Index -Searched $Searched
+    $target.MovedCount = $movedRoot
     if ($target.Deferred) {
         $issue = @($target.Problems | Where-Object { $_ } | Select-Object -First 1)
         if ($issue.Count -gt 0) {
@@ -410,7 +444,7 @@ function Invoke-FirstRegionReconcile {
             # Moves can change the index even if later moves fail. Record their actual locations before any retry.
             Save-IdIndex -Config $Config -Index $Index
         }
-        $target.MovedCount = @($moves.Moved).Count
+        $target.MovedCount += @($moves.Moved).Count
         if (@($moves.Failed).Count -gt 0 -or @($moves.Deferred).Count -gt 0) {
             $target.Deferred = $true
             $target.Kind = 'move-deferred'
@@ -891,7 +925,7 @@ function Invoke-MirrorRun {
                         Save-MirrorState -StateDir $Config.StateDir -State $state
                     }
                     $targetRec = Invoke-FirstRegionReconcile -Config $Config -Folder $folder -FilterPath $filter.Path `
-                        -Index $index -Searched $searched -Context $ctx -Label $labelName -MarkerRecovery $recovery
+                        -Index $index -Searched $searched -Context $ctx -Label $labelName -MarkerRecovery $recovery -State $state -Regions $regions
                     $movedCount += [int]$targetRec.MovedCount
                     if ($targetRec.Deferred) {
                         $msg = '{0}: {1}' -f $name, $targetRec.Reason

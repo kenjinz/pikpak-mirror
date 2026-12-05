@@ -165,6 +165,117 @@ Describe 'CollisionGuardIntegration: guarded full resync with local rclone remot
         }
     }
 
+    It 'Locate checks an encrypted folder moved <Direction> a configured parent (<Case>)' -ForEach @(
+        @{ Direction = 'out of'; FromInside = $true; FixtureName = 'lout'; Case = 'normal move' },
+        @{ Direction = 'into'; FromInside = $false; FixtureName = 'lin'; Case = 'normal move' },
+        @{ Direction = 'into'; FromInside = $false; FixtureName = 'lb'; Case = 'occupied destination' },
+        @{ Direction = 'out of'; FromInside = $true; FixtureName = 'lm'; Case = 'different source ID' },
+        @{ Direction = 'into'; FromInside = $false; FixtureName = 'lr'; Case = 'copy already moved' },
+        @{ Direction = 'out of'; FromInside = $true; FixtureName = 'lp'; Case = 'paused child' },
+        @{ Direction = 'into'; FromInside = $false; FixtureName = 'lu'; Case = 'unrelated destination child' }
+    ) {
+        if ([string]::IsNullOrEmpty($script:CollisionRoot) -or $script:CollisionRoot.Length -gt ([string]$TestDrive).Length - 20) {
+            Set-ItResult -Skipped -Because 'Bisync needs a short TestDrive spelling for the local alias fixture.'
+            return
+        }
+        $fixture = New-CollisionConfig -Folder $FixtureName -Kind private
+        $cfg = $fixture.Config
+        $outside = $fixture.Pc
+        $root = Split-Path $outside -Parent
+        $parent = Join-Path $root 'Parent'
+        $inside = Join-Path $parent 'Target'
+        $null = New-Item -ItemType Directory -Path $parent
+        $source = $outside; $destination = $inside
+        if ($FromInside) {
+            Move-Item -LiteralPath $outside -Destination $inside
+            $source = $inside; $destination = $outside
+        }
+        $cfg.Pairs = @(@{ Name = 'Parent'; Local = $parent; Remote = (Get-PlainPlace -Path $parent); Priority = 1 })
+        $id = New-FolderId
+        $cfg.PrivatePaths[0].Path = $source
+        $cfg.PrivatePaths[0].Id = $id
+        $deep = Join-Path $source 'Deep'
+        if ($Case -eq 'paused child') {
+            $cfg.PrivatePaths += @{ Name = 'Protected'; Path = $deep; Id = (New-FolderId); OwnRegion = $true }
+        }
+        $configPath = Join-Path $root 'mirror.config.psd1'
+        [IO.File]::WriteAllText($configPath, (ConvertTo-MirrorConfigText -Config $cfg))
+        $cfg = Get-MirrorConfig -Path $configPath
+        $now = Get-Date -Year 2026 -Month 12 -Day 2 -Hour 13 -Minute 45 -Second 0
+        $oldRegion = Get-SyncRegions -Config $cfg | Where-Object StateKey -eq 'private:Target'
+        $oldRaw = ConvertTo-RawPlace -Config $cfg -Path $source -Flags (Get-PlaceFlags -Config $cfg -Path $source)
+        $oldCloud = Join-Path $fixture.Cloud ($oldRaw.Substring('pikpak:'.Length).Replace('/', '\'))
+        $null = New-Item -ItemType Directory -Path $deep
+        [IO.File]::WriteAllText((Join-Path $deep 'restore.txt'), 'keep the encrypted copy')
+        [IO.File]::WriteAllText((Join-Path $parent 'sibling.txt'), 'unchanged sibling')
+        Save-PrivateConfirmation -Config $cfg | Should -BeTrue
+        (Invoke-MirrorRun -Config $cfg -Now $now.AddHours(-1)).Errors | Should -BeNullOrEmpty
+        (Get-IdIndex -Config $cfg)[$id].Path | Should -BeExactly (ConvertTo-MirrorPath $source)
+        (Test-Path -LiteralPath $oldCloud -PathType Container) | Should -BeTrue
+        if ($Case -eq 'paused child') {
+            $raw = Get-RawMirrorConfig -Path $configPath
+            $raw.PrivatePaths[1].Paused = $true
+            [IO.File]::WriteAllText($configPath, (ConvertTo-MirrorConfigText -Config $raw))
+        }
+        Move-Item -LiteralPath $source -Destination $destination
+        if ($Case -eq 'unrelated destination child') {
+            $raw = Get-RawMirrorConfig -Path $configPath
+            $raw.PrivatePaths += @{ Name = 'Protected'; Path = (Join-Path $destination 'Deep'); Id = (New-FolderId); OwnRegion = $true }
+            [IO.File]::WriteAllText($configPath, (ConvertTo-MirrorConfigText -Config $raw))
+        }
+        Remove-Item -LiteralPath (Join-Path $destination 'Deep\restore.txt')
+        [IO.File]::WriteAllText((Join-Path $destination 'pc-added.txt'), 'new PC file')
+        [IO.File]::WriteAllText((Join-Path $parent 'wait.txt'), 'leave the parent for its next sync')
+
+        $locate = @{ name = 'Target'; private = $true; path = $destination }
+        if ($Case -eq 'paused child') {
+            $locate['alsoLocate'] = @(@{ name = 'Protected'; path = (Join-Path $destination 'Deep') })
+        }
+        $request = [pscustomobject]@{
+            action = 'folders.locate'
+            args = [pscustomobject]$locate
+        }
+        $r = Invoke-GuiRequest -Request $request -ConfigPath $configPath -RepoRoot (Join-Path $TestDrive 'repo') -Now $now
+        $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+        $r.data.syncTargets -join ',' | Should -BeExactly 'private:Target'
+        $cfg = Get-MirrorConfig -Path $configPath
+        $region = Get-SyncRegions -Config $cfg | Where-Object StateKey -eq 'private:Target'
+        $upload = Join-Path $root 'upload.txt'
+        if ($Case -eq 'occupied destination') {
+            [IO.File]::WriteAllText($upload, 'keep the unrelated destination')
+            Invoke-CollisionRclone @('copyto', $upload, ($region.RemotePath + '/occupied.txt')) | Out-Null
+        }
+        elseif ($Case -eq 'different source ID') {
+            $other = @{} + $oldRegion
+            $other.Id = New-FolderId
+            [IO.File]::WriteAllText($upload, (ConvertTo-MarkerText -Folder $other -Now $now))
+            Invoke-CollisionRclone @('copyto', $upload, ($oldRegion.RemotePath + '/.pikpak-encrypted.json')) | Out-Null
+        }
+        elseif ($Case -eq 'copy already moved') {
+            $newRaw = ConvertTo-RawPlace -Config $cfg -Path $destination -Flags (Get-PlaceFlags -Config $cfg -Path $destination)
+            Invoke-CollisionRclone @('moveto', $oldRaw, $newRaw) | Out-Null
+        }
+        $run = Invoke-MirrorRun -Config $cfg -Now $now -Mode first -OnlyFolders $r.data.syncTargets -FirstConfigPath $configPath
+        if ($Case -in @('occupied destination', 'different source ID', 'paused child', 'unrelated destination child')) {
+            $run.Ran | Should -BeNullOrEmpty
+            $run.Errors | Should -Match 'full sync'
+            (Test-Path -LiteralPath $oldCloud -PathType Container) | Should -BeTrue
+            (Get-IdIndex -Config $cfg)[$id].Path | Should -BeExactly (ConvertTo-MirrorPath $source)
+            if ($Case -eq 'occupied destination') {
+                (Invoke-CollisionRclone @('cat', ($region.RemotePath + '/occupied.txt'))) | Should -BeExactly 'keep the unrelated destination'
+            }
+            return
+        }
+        $run.Errors | Should -BeNullOrEmpty
+        $run.Ran -join ',' | Should -BeExactly 'private:Target'
+        (Test-Path -LiteralPath $oldCloud) | Should -BeFalse
+        (Get-IdIndex -Config $cfg)[$id].Path | Should -BeExactly (ConvertTo-MirrorPath $destination)
+        [IO.File]::ReadAllText((Join-Path $destination 'Deep\restore.txt')) | Should -BeExactly 'keep the encrypted copy'
+        (Invoke-CollisionRclone @('cat', ($region.RemotePath + '/pc-added.txt'))) | Should -BeExactly 'new PC file'
+        $parentCloud = Join-Path (Join-Path $fixture.Cloud 'PC-Mirror') ((Get-PlainPlace -Path $parent).Replace('/', '\'))
+        (Test-Path -LiteralPath (Join-Path $parentCloud 'wait.txt')) | Should -BeFalse
+    }
+
     It 'GuardedMissingRoot recreates a deleted <Kind> remote in first mode' -ForEach @(
         @{ Kind = 'pair'; Key = 'Target'; Folder = 'mp' }
         @{ Kind = 'private'; Key = 'private:Target'; Folder = 'me' }
