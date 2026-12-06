@@ -5,30 +5,29 @@ Use Orca supervised orchestration for feature implementation. The session that r
 | Role | Model and Orca launch flags | Responsibility |
 | --- | --- | --- |
 | Planning | Claude Opus, medium (`--agent claude --model claude-opus-5-5 --effort medium`) | Turn the user request and research findings into a plan with acceptance criteria. |
-| Design review | Gemini 4 Argon (`--agent opencode --model opencode-go/gemini-4-argon`) | Review the plan and design before any code is written. |
-| Implementation | GLM 5.4 (`--agent opencode --model opencode-go/glm-5.4`) | Implement the plan and fix findings in the application code. |
-| Test writing | Gemini 4 Argon (`--agent opencode --model opencode-go/gemini-4-argon`) | Write and update tests from the plan's acceptance criteria, including test changes requested in review. |
+| Implementation | GLM 5.3 (`--agent opencode --model opencode-go/glm-5.3`). Usage-limit fallback: Claude Sonnet 5.5 (`--agent claude --model claude-sonnet-5-5`). | Implement the plan and fix findings in the application code. |
+| Test writing | DeepSeek V4 Pro (`--agent opencode --model opencode-go/deepseek-v4-pro`). Usage-limit fallback: GPT-Sol 6.2 (`--agent codex --model gpt-6.2-sol`). | Write and update tests from the plan's acceptance criteria, including test changes requested in review. |
 | Implementation review | GPT-Sol, high (`--agent codex --model gpt-6.2-sol --effort high`) | Review the application and test code against the plan and acceptance criteria. |
 | Research and execution | Claude Haiku 5.5 (`--agent claude --model claude-haiku-5-5`) or GPT-Luna 6 (`--agent codex --model gpt-6-luna`) | Research the repository and external sources, run commands and checks, and collect evidence for the other roles. |
-| Progress notes | Claude Haiku 5.5 (`--agent claude --model claude-haiku-5-5`) | Write and update the run's progress file. |
+| Progress notes | DeepSeek V4.1 Flash (`--agent opencode --model opencode-go/deepseek-v4.1-flash`). Usage-limit fallback: Claude Haiku 5.5 (`--agent claude --model claude-haiku-5-5`). | Write and update the run's progress file. |
 | Final acceptance | Claude Opus, high (`--agent claude --model claude-opus-5-5 --effort high`) | Re-read the original request, plan, diff and evidence, then decide whether the task is complete. |
 | Decision only | Jev, with Luna 6 Decision as fallback (decision API, see below) | Answer a narrow choice, yes/no or score question. No edits, no free-text reasoning. |
 
-Opencode workers use the `opencode` agent id. `opencode2` rejects `--model` ("does not support launch-time model selection"), so it cannot pick GLM or Argon. Opencode workers take no `--effort`, and model selection needs an existing worktree, so start them with `--worktree current` or another existing worktree. Keep one implementation owner per feature and one writer per file. The coordinator uses Orca commands to manage the run, and each worker uses the editing tools needed for its assigned deliverable. If the host or account cannot launch any eligible model at the required effort for a role, report the blocker and ask before changing that role's model or effort. Opencode lists models your plan cannot use, so a model that is listed can still fail to launch.
+Opencode workers use the `opencode` agent id. `opencode2` rejects `--model` ("does not support launch-time model selection"), so it cannot pick GLM or DeepSeek. Opencode workers take no `--effort`, and model selection needs an existing worktree, so start them with `--worktree current` or another existing worktree. Keep one implementation owner per feature and one writer per file. The coordinator uses Orca commands to manage the run, and each worker uses the editing tools needed for its assigned deliverable. Use the listed fallback automatically when it applies. Report the blocker and ask before making any other change to a role's model or effort. Opencode lists models your plan cannot use, so a model that is listed can still fail to launch.
 
 ## Run the feature
 
 1. **Research with Luna or Haiku.** Gather the relevant code paths, existing behavior, constraints, and candidate verification commands. Include file references, sources, and any baseline failures that matter to the request.
 2. **Plan with Opus at medium effort.** Give Opus the user request and research findings. Get a plan with acceptance criteria, expected file changes, edge cases, and verification steps. Resolve any material scope decisions before handing off the plan.
-3. **Review the design with Argon.** Give Argon the request, research, and plan. Ask for approval or findings with severity. Send findings back to Opus to revise the plan. Allow at most 2 design review rounds, then escalate (see Escalation).
-4. **Implement with GLM and write tests with Argon in parallel.** Give both the approved plan and research. Argon writes tests from the acceptance criteria, GLM writes application code, in separate files. Collect the changed files, implementation and test notes, and any deviations. Route command requests to Luna or Haiku in the feature worktree.
-5. **Verify with Luna or Haiku.** Run the relevant checks against the application and test changes. Return the worktree and revision or diff tested, exact commands, exit codes, and failure details. Send each failure to the worker that owns the affected code or tests. When it is unclear whether the test or the code is wrong, ask a decision model, then route the fix. Rerun affected checks after fixes.
-6. **Review the code with Sol.** Send Sol the request, plan, actual diff, and verification results. Ask for approval or findings with file references and severity, including unmet acceptance criteria. Route fixes to the owning worker, rerun checks, and return the updated diff to Sol. Allow at most 2 fix rounds, then escalate. A finding that shows a design flaw goes back to Opus to revise the plan.
-7. **Final acceptance with Opus at high effort.** Send Opus the original user request, the plan, the full diff, the verification results, and the review outcome. Opus goes through every requirement and acceptance criterion again, checks that the evidence shows each one works, and returns `complete` or `not complete` with the gaps. Route gaps to the owning worker, rerun checks and Sol's review for the changed code, then ask Opus again.
-8. **Clean up.** After Opus says `complete`, delete the progress files (see Progress files). Report the outcome, the evidence, and any open blocker or verification gap.
+3. **Implement and write tests in parallel.** There is no separate design review: Opus's plan is the design, and Sol's review plus final acceptance catch design flaws. Start with GLM and DeepSeek V4 Pro. Give both workers the approved plan and research. The test writer works from the acceptance criteria and the implementer owns the application code, in separate files. Collect the changed files, implementation and test notes, and any deviations. Route command requests to Luna or Haiku in the feature worktree.
+4. **Verify with Luna or Haiku.** Run the relevant checks against the application and test changes. Return the worktree and revision or diff tested, exact commands, exit codes, and failure details. Send each failure to the worker that owns the affected code or tests. When it is unclear whether the test or the code is wrong, ask a decision model, then route the fix. Rerun affected checks after fixes.
+5. **Review the code with Sol.** Use a separate worker from the test writer, including when Sol wrote the tests. Send Sol the request, plan, actual diff, and verification results. Ask for approval or findings with file references and severity, including unmet acceptance criteria. Route fixes to the owning worker, rerun checks, and return the updated diff to Sol. Allow at most 2 fix rounds, then escalate. A finding that shows a design flaw goes back to Opus to revise the plan.
+6. **Final acceptance with Opus at high effort.** Send Opus the original user request, the plan, the full diff, the verification results, and the review outcome. Opus goes through every requirement and acceptance criterion again, checks that the evidence shows each one works, and returns `complete` or `not complete` with the gaps. Route gaps to the owning worker, rerun checks and Sol's review for the changed code, then ask Opus again.
+7. **Clean up.** After Opus says `complete`, delete the progress files (see Progress files). Report the outcome, the evidence, and any open blocker or verification gap.
 
 ## Escalation
 
+- When OpenCode Go confirms its usage quota stopped the implementation, test-writing or progress-notes worker, use that role's fallback from the table. Let transient retries continue. Follow Orca recovery to confirm the original worker is settled before transferring file ownership. Resume the same task in the same worktree with its partial changes intact. Give the fallback worker the last known state and verification results, and record the handoff in the progress file.
 - Stop a loop after 2 rounds without approval. Ask a decision model a narrow question about the disagreement. Act on its answer only at confidence 0.7 or higher. Below that, or when the answer would change the plan or acceptance criteria, ask the user.
 - Live sync, migration, and deletion checks against the owner's PikPak account need the user's explicit authorization, as in [project checks](project-checks.md). Pushing needs the user's approval too.
 
@@ -48,9 +47,9 @@ opencode api experimental.generate.decisions --data "$(cat <request-file>)"
 
 ## Progress files
 
-- The Haiku progress writer keeps one file per run at `.orca-progress/<feature-slug>.md` in the feature worktree. `.orca-progress/` is git-ignored, so it is never committed.
+- The progress writer keeps one file per run at `.orca-progress/<feature-slug>.md` in the feature worktree. `.orca-progress/` is git-ignored, so it is never committed.
 - Update it at each phase change with the phase, the dispatches started, results, open findings, and the next step. Give it facts from the workers' reports, not new analysis.
-- After Opus approves in step 7, the coordinator deletes the files this run created and checks that `git status` shows no leftover progress files. If the run stops without approval, keep them and tell the user.
+- After Opus approves in step 6, the coordinator deletes the files this run created and checks that `git status` shows no leftover progress files. If the run stops without approval, keep them and tell the user.
 
 ## Orca handoffs
 
