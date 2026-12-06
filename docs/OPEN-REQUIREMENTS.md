@@ -74,7 +74,27 @@ you merge to main").
 | V35 | **The pending line after a budget-cut change.** | With a small test folder (under 1 MB) and `DailyBudgetGB` set very low for a moment (as in V11), make the folder encrypted: until the upload is complete, its row says "Its old copy in PikPak is deleted once the new copy is complete and checked." The old copy stays in PikPak until the upload is complete; when it is, the old copy goes to PikPak's trash, a notification says so, and the line disappears |
 | V36 | **Sync Activity during a 100 to 200 GB comparison and transfer.** | Open the panel during an authorized large sync. Check that comparison remains indeterminate, active files show measured progress, and the Uploaded tab agrees with completed PikPak uploads. |
 
+### Targeted first sync owner checks
+
+Both checks are **not run**. Automated local fixtures cover the scoped engine path.
+
+- **V37 Local desktop check.** Use disposable fixtures under 1 MB with an active same-kind parent and an untouched
+  sibling. Save **Add folder** on one child and **Start sync** on another child stopped by its own flag. For each,
+  check that Sync Activity names only the child region and that the expected test files reach both sides. Check the
+  parent's comparison listings and the sibling before and after each immediate run. On the next **Sync now**, check
+  that the parent rebuilds its listings for the Add with both children excluded.
+- **V38 Live desktop check.** With explicit owner approval, repeat V37 in a disposable PikPak test tree under 1 MB.
+  Include one same-name, different-size file on both sides of the stopped child and verify that Start keeps both
+  versions. Check the sibling's files and the parent listing files after each immediate run.
+
+Open follow-ups for this feature are guarding other kinds of resync, a bounded PikPak lookup for unresolved IDs,
+computing places and excludes only for immediate targets, and deciding whether Resume should launch an immediate
+first merge for eligible pending regions. See [the implementation plan](superpowers/plans/2026-12-02-targeted-add-start-sync.md#92-necessary-work-vs-follow-up).
+
 ## Known limits (accepted, not planned)
+
+- **Targeted sync owner checks.** Measure local inventory coverage under the installed, non-elevated account. Verify that manually selecting the region of a known PikPak-only edit brings it down, while an unrelated cloud edit waits for a full check.
+- **Performance gates.** NTFS journal support requires the read-only feasibility probe on every synced volume under the installed account. A shorter reconcile walk requires owner measurements of `listMs` against `runMs` and verification of move safety. The watcher uses the metadata inventory and the sync engine still reconciles every region.
 
 - PikPak reports no file times. When a file was changed on both sides, the PC's version keeps the name and the other one is saved as `.conflict1`.
 - An edit made in PikPak that keeps the exact same file size is not detected.

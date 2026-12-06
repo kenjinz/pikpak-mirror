@@ -257,6 +257,7 @@ function Install-MirrorTask {
     [CmdletBinding(SupportsShouldProcess)]
     param([Parameter(Mandatory)]$Spec, [string]$RepoRoot = (Get-Location).ProviderPath)
     $existing = Get-ScheduledTask -TaskName $Spec.TaskName -ErrorAction SilentlyContinue
+    $isWatch = $Spec.TaskName -eq 'PikPakMirror-Watch'
     $same = $false
     if ($null -ne $existing) {
         $acts = @($existing.Actions)
@@ -264,6 +265,14 @@ function Install-MirrorTask {
         $want = @(@($Spec.Triggers) | ForEach-Object { Get-SpecTriggerSignature -Trigger $_ } | Sort-Object)
         $same = ($acts.Count -eq 1) -and ($acts[0].Execute -eq $Spec.Execute) -and ($acts[0].Arguments -eq $Spec.Argument) -and
             (($have -join '|') -eq ($want -join '|'))
+    }
+    if ($isWatch -and -not $Spec.Enabled -and $null -ne $existing -and [string]$existing.State -ne 'Disabled' -and
+        ($same -or [string]$existing.State -eq 'Running')) {
+        if ($PSCmdlet.ShouldProcess($Spec.TaskName, 'Disable scheduled task')) {
+            Disable-ScheduledTask -TaskName $Spec.TaskName | Out-Null
+            return (New-InstallStepResult -Name $Spec.TaskName -Done $true -Message ('{0} disabled' -f $Spec.TaskName))
+        }
+        return (New-InstallStepResult -Name $Spec.TaskName -Message ('Would disable scheduled task {0}' -f $Spec.TaskName))
     }
     if ($same) {
         $msg = '{0} is already registered ({1})' -f $Spec.TaskName, $existing.State
@@ -281,8 +290,11 @@ function Install-MirrorTask {
         return (New-InstallStepResult -Name $Spec.TaskName -Skipped $true -Message $msg -Warning $warn)
     }
 
-    # New task, or the repo/config/time moved: (re)register. Keep a task the user already enabled enabled.
-    $enabled = $Spec.Enabled -or (($null -ne $existing) -and ([string]$existing.State -ne 'Disabled'))
+    if ($isWatch -and [string]$existing.State -eq 'Running') {
+        return (New-InstallStepResult -Name $Spec.TaskName -Skipped $true -Message 'Watch is running. Its task will be updated the next time task setup runs.')
+    }
+    # Sync preserves its existing enabled state. Watch follows Sync.
+    $enabled = $Spec.Enabled -or (-not $isWatch -and ($null -ne $existing) -and ([string]$existing.State -ne 'Disabled'))
     $trigText = (@($Spec.Triggers) | ForEach-Object {
             if ($_.Type -eq 'Daily') { 'daily at ' + $_.At }
             elseif ($_.Type -eq 'Every') { 'every {0} minutes' -f $_.Minutes }
@@ -311,8 +323,7 @@ function Install-MirrorTask {
 }
 
 function Register-MirrorTasks {
-    # The Sync task (disabled unless -EnableSchedule, R14). SyncTime / SyncAtLogon / SyncIntervalMinutes come
-    # from the config when present. -Kind is kept so callers keep working; Sync is the only task.
+    # Sync controls whether Watch is enabled. The returned fields describe Sync, with both task results in Details.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
@@ -325,7 +336,14 @@ function Register-MirrorTasks {
     if ($Config.ContainsKey('SyncTime') -and -not [string]::IsNullOrWhiteSpace([string]$Config['SyncTime'])) { $syncArgs['SyncTime'] = [string]$Config['SyncTime'] }
     if ($Config.ContainsKey('SyncAtLogon') -and $null -ne $Config['SyncAtLogon']) { $syncArgs['SyncAtLogon'] = [bool]$Config['SyncAtLogon'] }
     $syncArgs['SyncIntervalMinutes'] = Get-SyncIntervalMinutes -Config $Config
-    Install-MirrorTask -Spec (New-MirrorTaskSpec @syncArgs) -RepoRoot $RepoRoot
+    $existingSync = Get-ScheduledTask -TaskName 'PikPakMirror-Sync' -ErrorAction SilentlyContinue
+    $sync = Install-MirrorTask -Spec (New-MirrorTaskSpec @syncArgs) -RepoRoot $RepoRoot
+    $watchEnabled = $EnableSchedule -or ($null -ne $existingSync -and [string]$existingSync.State -ne 'Disabled')
+    $syncArgs.Kind = 'Watch'
+    $syncArgs.EnableSchedule = $watchEnabled
+    $watch = Install-MirrorTask -Spec (New-MirrorTaskSpec @syncArgs) -RepoRoot $RepoRoot
+    $warning = @(@($sync.Warning, $watch.Warning) | Where-Object { $_ }) -join '; '
+    New-InstallStepResult -Name $sync.Name -Done:$sync.Done -Skipped:$sync.Skipped -Message ($sync.Message + '; ' + $watch.Message) -Warning $warning -Details @($sync, $watch)
 }
 
 function New-MirrorLocalFolders {
@@ -496,11 +514,15 @@ function Invoke-MirrorCleanup {
     else {
         try {
             $r = Register-MirrorTasks -Kind Sync -Config $Config -ConfigPath $ConfigPath -RepoRoot $RepoRoot -WhatIf:$WhatIfPreference
-            if ($r.Skipped) {
-                # Unchanged: the "stays enabled" hint of the installer is not news for the cleanup.
-                $r = New-InstallStepResult -Name $r.Name -Skipped $true -Message ([string]$r.Message)
+            $taskResults = @($r)
+            if ($r.Details) { $taskResults = @($r.Details) }
+            foreach ($taskResult in $taskResults) {
+                if ($taskResult.Skipped -and $taskResult.Name -eq $syncTask) {
+                    # The installer's "stays enabled" hint is not news for the cleanup.
+                    $taskResult = New-InstallStepResult -Name $taskResult.Name -Skipped $true -Message ([string]$taskResult.Message)
+                }
+                $parts += $taskResult
             }
-            $parts += $r
         }
         catch { $parts += New-InstallStepResult -Name 'Sync task' -Message ('could not update {0}' -f $syncTask) -Warning ('Could not update {0}: {1}' -f $syncTask, $_.Exception.Message) }
     }

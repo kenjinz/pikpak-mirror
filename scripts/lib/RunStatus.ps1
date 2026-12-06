@@ -67,7 +67,7 @@ function Get-RunStatus {
         $reader = [IO.StreamReader]::new($stream)
         $json = ConvertFrom-Json -InputObject $reader.ReadToEnd() -ErrorAction Stop
         if ($null -eq $json -or $json -is [array] -or $json.V -ne 1 -or $json.RunId -cnotmatch '^[0-9a-f]{32}$' -or
-            [int]$json.Pid -le 0 -or $json.Scope -notin @('all', 'some', 'repair', 'convert') -or
+            [int]$json.Pid -le 0 -or $json.Scope -notin @('all', 'some', 'first', 'repair', 'convert', 'changes') -or
             $json.Phase -notin @('checking', 'reconciling', 'syncing', 'finishing', 'done') -or
             $json.Order -isnot [array] -or $json.Done -isnot [pscustomobject]) { return $null }
         foreach ($name in @('ProcStart', 'Started', 'Updated')) {

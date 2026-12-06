@@ -13,6 +13,17 @@ BeforeAll {
 }
 
 Describe 'Resolve-RunActivity' {
+    It 'Watch changes scope survives the saved run-status read' {
+        $snapshot = New-SnapshotFixture
+        $snapshot.Scope = 'changes'
+        $stateDir = Join-Path $TestDrive 'changes-snapshot'
+        $null = New-Item -ItemType Directory -Path $stateDir
+        [IO.File]::WriteAllText((Join-Path $stateDir 'run-status.json'), ($snapshot | ConvertTo-Json -Depth 5))
+        $run = Get-RunStatus -StateDir $stateDir
+        $run.Scope | Should -BeExactly 'changes'
+        (Resolve-RunActivity -Snapshot $run).Kind | Should -BeExactly 'active'
+    }
+
     It 'recognizes the actual process and rejects a reused PID' {
         $run = New-SnapshotFixture
         (Resolve-RunActivity -Snapshot $run).Kind | Should -Be 'active'

@@ -1,4 +1,5 @@
 .superpowers/
+.orca-progress/
 .claude/settings.local.json
 logs/
 *.local.psd1

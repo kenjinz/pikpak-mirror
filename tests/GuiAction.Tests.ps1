@@ -381,9 +381,9 @@ Describe 'Invoke-GuiRequest' {
             $s = New-TestSetup
             $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics }) $s.Path
             $r.ok | Should -BeTrue
-            @($r.data).Count | Should -Be 2
-            @($r.data)[1].Name | Should -Be 'Pics'
-            @($r.data)[1].Priority | Should -Be 3
+            @($r.data.pairs).Count | Should -Be 2
+            $r.data.pairs[1].Name | Should -Be 'Pics'
+            $r.data.pairs[1].Priority | Should -Be 3
             $names = @((Get-MirrorConfig -Path $s.Path).Pairs | ForEach-Object { $_.Name })
             $names -join ',' | Should -Be 'Docs,Pics'
         }
@@ -526,7 +526,7 @@ Describe 'Invoke-GuiRequest' {
             $s = New-TestSetup
             $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; encrypted = $false }) $s.Path
             $r.ok | Should -BeTrue
-            @($r.data).Count | Should -Be 2
+            @($r.data.pairs).Count | Should -Be 2
             (Get-MirrorConfig -Path $s.Path).PrivatePaths.Count | Should -Be 0
         }
         It 'folders.add with encrypted in preview changes nothing and says so' {
@@ -581,6 +581,152 @@ Describe 'Invoke-GuiRequest' {
                 $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and $Arguments -match 'Invoke-Sync\.ps1' -and $Arguments -match '-Resync Docs$'
             }
             (Invoke-Req (New-Req 'sync.repair' @{ name = 'Nope' }) $s.Path).error.code | Should -Be 'not-found'
+        }
+        It 'sync.folder starts the detached engine with the owning region key as Targets' {
+            $s = New-TestSetup -Tree
+            $cfg = Get-MirrorConfig -Path $s.Path
+            $cfg.Pairs[0].Name = 'Top Folder'
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
+                $FilePath -eq 'conhost.exe' -and $Arguments -match '^--headless powershell\.exe' -and
+                $Arguments -match 'Invoke-Sync\.ps1' -and $Arguments -match '-Targets "Top Folder"$' -and
+                $Arguments -notmatch '-Resync'
+            }
+            Should -Invoke Start-GuiTask -Times 0 -Exactly
+        }
+        It 'sync.folder on a nested child answers with its owning region and partOf' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = (Join-Path $s.Docs 'Sub') }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            $r.data.scope.name | Should -BeExactly 'Docs'
+            $r.data.scope.private | Should -BeFalse
+            $r.data.scope.partOf | Should -BeExactly 'Sub'
+        }
+        It 'sync.folder refuses <Case> before starting anything' -TestCases @(
+            @{ Case = 'a paused folder'; Flag = 'Paused'; MessagePattern = 'resume' }
+            @{ Case = 'a stopped folder'; Flag = 'Stopped'; MessagePattern = 'stopped' }
+            @{ Case = 'Sync off'; Flag = $null; MessagePattern = 'Settings' }
+            @{ Case = 'a used-up budget'; Flag = $null; MessagePattern = 'transfer limit' }
+        ) {
+            param($Case, $Flag, $MessagePattern)
+            $s = New-TestSetup -Tree
+            if ($Flag) {
+                $cfg = Get-MirrorConfig -Path $s.Path
+                $cfg.Pairs[0][$Flag] = $true
+                [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            }
+            if ($Case -eq 'Sync off') {
+                Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled' } }
+            }
+            if ($Case -eq 'a used-up budget') {
+                $st = New-MirrorState
+                $st.DayStopped = '2026-10-25'
+                Save-MirrorState -StateDir $s.StateDir -State $st
+            }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -BeExactly 'refused'
+            $r.error.message | Should -Match $MessagePattern
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+        It 'sync.folder returns locked while another run holds the lock' {
+            $s = New-TestSetup -Tree
+            Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled' } } -ParameterFilter {
+                $TaskName -eq 'PikPakMirror-Watch'
+            }
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            $lock | Should -Not -BeNullOrEmpty
+            try {
+                $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+                $r.ok | Should -BeFalse
+                $r.error.code | Should -BeExactly 'locked'
+                Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+        }
+        It 'sync.folder M0M1 review queues while busy with Watch on and retains the immediate owning scope' {
+            $s = New-TestSetup -Tree
+            $path = Join-Path $s.Docs 'Sub'
+            Mock Start-GuiDetached { }
+            Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready' } }
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            $lock | Should -Not -BeNullOrEmpty
+            try {
+                $r = Invoke-Req (New-Req 'sync.folder' @{ path = $path }) $s.Path
+                $r.ok | Should -BeTrue
+                $r.data.started | Should -BeFalse
+                $r.data.queued | Should -BeTrue
+                $r.data.scope.name | Should -BeExactly 'Docs'
+                $r.data.scope.private | Should -BeFalse
+                $r.data.scope.partOf | Should -BeExactly 'Sub'
+                (Get-TargetQueue -StateDir $s.StateDir).Items.Docs.Sources | Should -Contain 'manual'
+                Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+        }
+        It 'sync.folder saves manual work before starting the detached process' {
+            $s = New-TestSetup -Tree
+            $script:TargetQueueAtLaunch = $null
+            Mock Start-GuiDetached { $script:TargetQueueAtLaunch = Get-TargetQueue -StateDir $s.StateDir }
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = $s.Docs }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeTrue
+            $script:TargetQueueAtLaunch.Items.Docs.Sources | Should -Contain 'manual'
+        }
+        It 'Watch is toggled with Sync when Settings sets paused to <Paused>' -TestCases @(
+            @{ Paused = $true }
+            @{ Paused = $false }
+        ) {
+            param($Paused)
+            $s = New-TestSetup -Tree
+            Mock Set-GuiTaskEnabled { }
+            $r = Invoke-Req (New-Req 'schedule.set' @{ paused = $Paused }) $s.Path
+            $r.ok | Should -BeTrue
+            Should -Invoke Set-GuiTaskEnabled -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Sync' -and $Enabled -eq (-not $Paused) }
+            Should -Invoke Set-GuiTaskEnabled -Times 1 -Exactly -ParameterFilter { $TaskName -eq 'PikPakMirror-Watch' -and $Enabled -eq (-not $Paused) }
+        }
+        It 'ChangeDetection reports pending and fallback reasons without leaking an encrypted path' {
+            $s = New-TestSetup -Tree -Private
+            Mock Get-GuiAboutInfo { @{ UsedBytes = 100; TotalBytes = 1000; Error = $null } }
+            Mock Get-GuiBackupInfo { @{} }
+            Mock Invoke-RcloneOutput {
+                $i = [array]::IndexOf($Arguments, '--')
+                [pscustomobject]@{ ExitCode = 0; Output = @($Arguments | Select-Object -Skip ($i + 1) | ForEach-Object { "$_ `t enc-$_" }) }
+            }
+            $queue = Get-TargetQueue -StateDir $s.StateDir
+            $null = Add-TargetWork -Queue $queue -StateKey Docs -Source pc-change -Now $script:Now
+            $null = Add-TargetWork -Queue $queue -StateKey 'private:Photos' -Source recheck -Now $script:Now
+            $queue.Detector.Mode = 'inventory'
+            $queue.Detector.LastScan = $script:Now.ToString('o')
+            $queue.Detector.Untrusted = @{ 'private:Photos' = 'too-large' }
+            Save-TargetQueue -StateDir $s.StateDir -Queue $queue
+            $r = Invoke-Req (New-Req 'status') $s.Path
+            $r.ok | Should -BeTrue
+            $cd = $r.data.ChangeDetection
+            $cd.Mode | Should -BeExactly 'inventory'
+            $cd.Pending | Should -Be 2
+            @($cd.Untrusted).Count | Should -Be 1
+            $cd.Untrusted[0].Private | Should -BeTrue
+            $cd.Untrusted[0].Reason | Should -BeExactly 'too-large'
+            ($cd | ConvertTo-Json -Depth 5 -Compress) | Should -Not -Match ([regex]::Escape($s.Photos.Replace('\','\\')))
+        }
+        It 'sync.folder preview names the region and the targeted command' {
+            $s = New-TestSetup -Tree
+            $r = Invoke-Req (New-Req 'sync.folder' @{ path = (Join-Path $s.Docs 'Sub') } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.started | Should -BeFalse
+            $preview = $r.data.preview -join "`n"
+            $preview | Should -Match 'Docs'
+            $preview | Should -Match 'Invoke-Sync\.ps1'
+            $preview | Should -Match '-Targets "?Docs"?'
+            $preview | Should -Not -Match '-Resync'
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
         }
         It 'F6: holding.list does not call the encrypted remote when the config has no PrivatePaths key' {
             $ctx = @{ Config = @{ LocalHolding = (Join-Path $TestDrive 'nohold'); Remote = 'pikpak'; HoldingRoot = 'PC-Holding'; PrivateRemote = 'private'; Pairs = @() }; Now = $script:Now }
@@ -1087,6 +1233,159 @@ Describe 'Invoke-GuiRequest' {
     }
 }
 
+Describe 'Stage6Launcher: sync.startTargets' {
+    BeforeAll {
+        function Save-LauncherConfig {
+            param($Setup, [hashtable]$Raw)
+            [IO.File]::WriteAllText($Setup.Path, (ConvertTo-MirrorConfigText -Config $Raw), (New-Object Text.UTF8Encoding $true))
+        }
+    }
+
+    BeforeEach {
+        $script:targetSetup = New-TestSetup -Tree
+        $script:detached = New-Object System.Collections.Generic.List[object]
+        Mock Invoke-GuiRclone { throw 'rclone must not run in this launcher fixture' }
+        Mock Invoke-RcloneOutput { throw 'rclone must not run in this launcher fixture' }
+        Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $true; State = 'Ready'; NextRun = $null } }
+        Mock Test-SyncRunning { $false }
+        Mock Start-GuiTask { throw 'A targeted action must never start the scheduled task.' }
+        Mock Start-GuiDetached { $script:detached.Add(@{ File = $FilePath; Line = $Arguments }) }
+    }
+
+    AfterEach {
+        Should -Invoke Start-GuiTask -Times 0 -Exactly
+    }
+
+    It 'rejects <Case> without launching anything' -ForEach @(
+        @{ Case = 'missing keys'; InputArgs = @{} }
+        @{ Case = 'a string'; InputArgs = @{ keys = 'Docs' } }
+        @{ Case = 'an empty array'; InputArgs = @{ keys = @() } }
+        @{ Case = 'a null member'; InputArgs = @{ keys = @('Docs', $null) } }
+        @{ Case = 'a non-string member'; InputArgs = @{ keys = @('Docs', 4) } }
+        @{ Case = 'a blank key'; InputArgs = @{ keys = @(' ') } }
+    ) {
+        $r = Invoke-Req (New-Req 'sync.startTargets' $InputArgs) $script:targetSetup.Path
+        $r.ok | Should -BeFalse
+        $r.error.code | Should -Be 'bad-request'
+        $r.error.message | Should -Match 'key|array|folder'
+        $script:detached.Count | Should -Be 0
+    }
+
+    It 'defers more than 100 distinct keys before attempting any launch' {
+        $keys = [string[]]@('Docs') + [string[]]@(1..100 | ForEach-Object { "Folder$_" })
+        $r = Invoke-Req (New-Req 'sync.startTargets' @{ keys = $keys }) $script:targetSetup.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeFalse
+        $r.data.syncDeferred.Count | Should -Be 101
+        $r.data.syncDeferred[0].reason | Should -Match 'too many|next run|next sync'
+        $script:detached.Count | Should -Be 0
+    }
+
+    It 'starts only the eligible keys, once, with canonical UTF-8 Base64 argument encoding' {
+        $s = $script:targetSetup
+        $raw = Get-RawMirrorConfig -Path $s.Path
+        $hostile = "-Docs & 100% 'quoted' Nh$([char]0x1EA1)c"
+        $raw.Pairs[0].Name = $hostile
+        $raw.Pairs += @{ Name = 'Ready'; Local = $s.Pics; Remote = (Get-PlainPlace -Path $s.Pics); Priority = 2 }
+        Save-LauncherConfig $s $raw
+        $state = New-MirrorState
+        $state.Pairs[$hostile] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        Save-MirrorState -StateDir $s.StateDir -State $state
+        $stateFile = Join-Path $s.StateDir 'state.json'
+        $before = (Get-FileHash -LiteralPath $stateFile).Hash
+        $r = Invoke-Req (New-Req 'sync.startTargets' @{ keys = @($hostile.ToUpperInvariant(), 'Removed', $hostile, 'Ready') }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeTrue
+        $r.data.dropped.Count | Should -Be 1
+        $r.data.dropped[0].key | Should -Be 'Removed'
+        $r.data.dropped[0].reason | Should -Not -BeNullOrEmpty
+        $script:detached.Count | Should -Be 1
+        $script:detached[0].File | Should -Be 'conhost.exe'
+        $line = $script:detached[0].Line
+        $line | Should -Match '^--headless powershell\.exe .*Invoke-Sync\.ps1'
+        $line | Should -Not -Match ' -Resync '
+        $match = [regex]::Match($line, ' -FirstSyncKeys "?([A-Za-z0-9+/=]+)"?$')
+        $match.Success | Should -BeTrue
+        $json = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($match.Groups[1].Value))
+        $json | Should -Match '^\['
+        $keys = ConvertFrom-Json -InputObject $json
+        @($keys).Count | Should -Be 2
+        (@($keys | Sort-Object) -join '|') | Should -BeExactly (@($hostile, 'Ready' | Sort-Object) -join '|')
+        (Get-FileHash -LiteralPath $stateFile).Hash | Should -BeExactly $before
+    }
+
+    It 'drops stale, paused, stopped, inherited and already seeded idle keys without widening' {
+        $s = $script:targetSetup
+        $raw = Get-RawMirrorConfig -Path $s.Path
+        $sub = Join-Path $s.Docs 'Sub'
+        $raw.Pairs += @(
+            @{ Name = 'Paused'; Local = $s.Pics; Remote = (Get-PlainPlace -Path $s.Pics); Priority = 2; Paused = $true }
+            @{ Name = 'Stopped'; Local = $s.Other; Remote = (Get-PlainPlace -Path $s.Other); Priority = 2; Stopped = $true }
+            @{ Name = 'Inherited'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2 }
+        )
+        Save-LauncherConfig $s $raw
+        $state = New-MirrorState
+        $state.Pairs['Docs'] = @{ Seeded = $true }
+        Save-MirrorState -StateDir $s.StateDir -State $state
+        $keys = @('Removed', 'Paused', 'Stopped', 'Inherited', 'Docs')
+        $r = Invoke-Req (New-Req 'sync.startTargets' @{ keys = $keys }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeFalse
+        ($r.data.dropped.key | Sort-Object) -join ',' | Should -Be (($keys | Sort-Object) -join ',')
+        @($r.data.dropped | Where-Object { -not $_.reason }).Count | Should -Be 0
+        $script:detached.Count | Should -Be 0
+    }
+
+    It 'revalidates a formerly eligible key against the saved config before launching' {
+        $s = $script:targetSetup
+        $ctx = @{ Config = (Get-MirrorConfig -Path $s.Path); ConfigPath = $s.Path; RepoRoot = $s.Root; Now = $script:Now; Args = @{ keys = @('Docs') } }
+        $raw = Get-RawMirrorConfig -Path $s.Path
+        $raw.Pairs[0].Name = 'Replacement'
+        Save-LauncherConfig $s $raw
+        $r = Invoke-GuiActionSyncStartTargets -Ctx $ctx
+        $r.started | Should -BeFalse
+        $r.dropped[0].key | Should -Be 'Docs'
+        $script:detached.Count | Should -Be 0
+    }
+
+    It 'refuses targeted launch while <Gate> and preserves saved pending state' -ForEach @(
+        @{ Gate = 'the scheduled task is missing'; Expected = 'not-found'; Match = 'scheduled task|set up' }
+        @{ Gate = 'the schedule is paused'; Expected = 'refused'; Match = 'paused|Settings' }
+        @{ Gate = 'the daily budget is paused'; Expected = 'refused'; Match = 'transfer limit.*tomorrow' }
+        @{ Gate = 'the monthly budget is paused'; Expected = 'refused'; Match = 'transfer limit.*1 November' }
+        @{ Gate = 'the mirror lock is held'; Expected = 'locked'; Match = 'busy|running' }
+    ) {
+        $s = $script:targetSetup
+        $state = New-MirrorState
+        $state.Pairs['Docs'] = @{ Seeded = $true; ResyncPending = $true; GuardedResync = $true }
+        if ($Gate -like '*daily*') { $state.DayStopped = '2026-10-25' }
+        if ($Gate -like '*monthly*') { $state.MonthStopped = '2026-10' }
+        Save-MirrorState -StateDir $s.StateDir -State $state
+        $file = Join-Path $s.StateDir 'state.json'
+        $before = (Get-FileHash -LiteralPath $file).Hash
+        if ($Gate -like '*missing') { Mock Get-GuiTaskInfo { @{ Exists = $false; Enabled = $false } } }
+        if ($Gate -eq 'the schedule is paused') { Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false } } }
+        $lock = $null
+        if ($Gate -like '*lock*') { $lock = Enter-MirrorLock -StateDir $s.StateDir }
+        try { $r = Invoke-Req (New-Req 'sync.startTargets' @{ keys = @('Docs') }) $s.Path }
+        finally { if ($null -ne $lock) { Exit-MirrorLock -Handle $lock } }
+        $r.ok | Should -BeFalse
+        $r.error.code | Should -Be $Expected
+        $r.error.message | Should -Match $Match
+        $script:detached.Count | Should -Be 0
+        (Get-FileHash -LiteralPath $file).Hash | Should -BeExactly $before
+    }
+
+    It 'previews an eligible scope without starting a process' {
+        $r = Invoke-Req (New-Req 'sync.startTargets' @{ keys = @('Docs') } -Preview) $script:targetSetup.Path
+        $r.ok | Should -BeTrue
+        $r.data.started | Should -BeFalse
+        @($r.data.preview).Count | Should -BeGreaterThan 0
+        $r.data.preview -join ' ' | Should -Match 'Docs|FirstSyncKeys'
+        $script:detached.Count | Should -Be 0
+    }
+}
+
 Describe 'Invoke-GuiRequest: cleanup' {
     It 'cleanup reports what it did' {
         $s = New-TestSetup
@@ -1528,6 +1827,218 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
     }
 
     Context 'folders.add with identity' {
+        It 'targeted add owns a new child under an active same-kind parent and marks both regions' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $state = New-MirrorState
+            $state.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'prior-filter' }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $sub }) $s.Path
+            $r.ok | Should -BeTrue
+            (Get-TestPair $s 'Sub').OwnRegion | Should -BeTrue
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets -join ',' | Should -Be 'Sub'
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            foreach ($key in 'Docs', 'Sub') {
+                $saved.Pairs[$key].ResyncPending | Should -BeTrue
+                $saved.Pairs[$key].GuardedResync | Should -BeTrue
+            }
+            $saved.Pairs['Docs'].FilterHash | Should -Be 'prior-filter'
+        }
+
+        It 'targeted add persists the pending state under lock before writing the config' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $before = [IO.File]::ReadAllText($s.Path)
+            $script:addStateAtSave = $null
+            $script:addHeldLockAtSave = $false
+            Mock Save-GuiConfig {
+                $script:addStateAtSave = Get-MirrorState -StateDir $Ctx.Config.StateDir
+                $lockProbe = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
+                $script:addHeldLockAtSave = $null -eq $lockProbe
+                if ($null -ne $lockProbe) { Exit-MirrorLock -Handle $lockProbe }
+                throw 'fixture config write failed'
+            }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $sub }) $s.Path
+            $r.ok | Should -BeFalse
+            $r.error.code | Should -Be 'internal'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            $script:addHeldLockAtSave | Should -BeTrue
+            $script:addStateAtSave.Pairs['Docs'].GuardedResync | Should -BeTrue
+            $script:addStateAtSave.Pairs['Sub'].GuardedResync | Should -BeTrue
+        }
+
+        It 'targeted add leaves state and config untouched when the mirror lock is held' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            Save-MirrorState -StateDir $s.StateDir -State (New-MirrorState)
+            $stateFile = Join-Path $s.StateDir 'state.json'
+            $stateBefore = [IO.File]::ReadAllText($stateFile)
+            $configBefore = [IO.File]::ReadAllText($s.Path)
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            try {
+                $r = Invoke-Req (New-Req 'folders.add' @{ path = $sub }) $s.Path
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+            $r.error.code | Should -Be 'locked'
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $configBefore
+            [IO.File]::ReadAllText($stateFile) | Should -BeExactly $stateBefore
+        }
+
+        It 'targeted add saves a child under a paused parent and defers it' {
+            $s = New-TestSetup -Tree
+            Set-TestRaw $s { param($raw) $raw.Pairs[0].Paused = $true }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = (Join-Path $s.Docs 'Sub') }) $s.Path
+            $r.ok | Should -BeTrue
+            (Get-TestPair $s 'Sub') | Should -Not -BeNullOrEmpty
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets.Count | Should -Be 0
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 1
+            $data.syncDeferred[0].name | Should -Be 'Sub'
+            $data.syncDeferred[0].reason | Should -Match 'paus|resum'
+        }
+
+        It 'Stage2Review keeps a previously inherited descendant inside the new target' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $leaf = Join-Path $sub 'Leaf'
+            New-Item -ItemType Directory -Path $leaf | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Leaf'; Local = $leaf; Remote = (Get-PlainPlace -Path $leaf); Priority = 2 }
+            }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $sub }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets -join ',' | Should -Be 'Sub'
+            (Get-TestPair $s 'Leaf').ContainsKey('OwnRegion') | Should -BeFalse
+            $tree = Get-TreeEntries -Config (Get-MirrorConfig -Path $s.Path) | Where-Object { $_.Entry.Name -eq 'Leaf' }
+            (Get-TreeRegionRoot -TreeEntry $tree).Entry.Name | Should -Be 'Sub'
+            (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Leaf') | Should -BeFalse
+        }
+
+        It 'Stage2Review guards the future parent sync for an inherited Add under a paused parent' {
+            $s = New-TestSetup -Tree
+            Set-TestRaw $s { param($raw) $raw.Pairs[0].Paused = $true }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = (Join-Path $s.Docs 'Sub') }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $r.data.syncDeferred[0].name | Should -Be 'Sub'
+            (Get-TestPair $s 'Sub').ContainsKey('OwnRegion') | Should -BeFalse
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Docs'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Docs'].GuardedResync | Should -BeTrue
+            $saved.Pairs.ContainsKey('Sub') | Should -BeFalse
+        }
+
+        It 'Stage2Review guards an independent Add deferred under a paused other-kind parent' {
+            $s = New-TestSetup -Tree -Private
+            $child = Join-Path $s.Photos 'Child'
+            New-Item -ItemType Directory -Path $child | Out-Null
+            Set-TestRaw $s { param($raw) $raw.PrivatePaths[0].Paused = $true }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $child }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $r.data.syncDeferred[0].name | Should -Be 'Child'
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Child'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Child'].GuardedResync | Should -BeTrue
+        }
+
+        It 'Stage2Review keeps an Add guard on the deferred subtree when its owner can still run' {
+            $s = New-TestSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $leaf = Join-Path $sub 'Leaf'
+            New-Item -ItemType Directory -Path $leaf | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Sub'; Local = $sub; Remote = (Get-PlainPlace -Path $sub); Priority = 2; Paused = $true }
+            }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $leaf }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $r.data.syncDeferred[0].name | Should -Be 'Leaf'
+            (Get-TestPair $s 'Leaf').OwnRegion | Should -BeTrue
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Leaf'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Leaf'].GuardedResync | Should -BeTrue
+            $saved.Pairs.ContainsKey('Docs') | Should -BeFalse
+        }
+
+        It 'targeted add over a <Status> configured descendant preserves its previous boundary and state' -ForEach @(
+            @{ Status = 'syncing'; Paused = $false; Stopped = $false; Owned = $true }
+            @{ Status = 'paused'; Paused = $true; Stopped = $false; Owned = $true }
+            @{ Status = 'stopped'; Paused = $false; Stopped = $true; Owned = $false }
+        ) {
+            $s = New-TestSetup -Tree
+            $leaf = Join-Path $s.Pics 'Leaf'
+            New-Item -ItemType Directory -Path $leaf | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{
+                    Name = 'Leaf'; Local = $leaf; Remote = (Get-PlainPlace -Path $leaf); Priority = 2
+                    Paused = $Paused; Stopped = $Stopped
+                }
+            }
+            $state = New-MirrorState
+            $state.Pairs['Leaf'] = @{ Seeded = $false; FilterHash = 'existing-filter' }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets -join ',' | Should -Be 'Pics'
+            $savedLeaf = Get-TestPair $s 'Leaf'
+            ([bool]$savedLeaf.OwnRegion) | Should -Be $Owned
+            $savedLeaf.Paused | Should -Be $Paused
+            $savedLeaf.Stopped | Should -Be $Stopped
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Leaf'].FilterHash | Should -Be 'existing-filter'
+            $saved.Pairs['Leaf'].ContainsKey('ResyncPending') | Should -BeFalse
+            $saved.Pairs['Pics'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Pics'].GuardedResync | Should -BeTrue
+        }
+
+        It 'targeted add with a new ID targets only the newly added copy' {
+            $s = New-TestSetup -Tree
+            $id = New-FolderId
+            Set-TestRaw $s { param($raw) $raw.Pairs[0].Id = $id }
+            Write-TestMarker -Path $s.Pics -Id $id -Name 'Docs'
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; newId = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets -join ',' | Should -Be 'Pics'
+            (Get-TestPair $s 'Docs').Id | Should -Be $id
+            (Get-TestPair $s 'Pics').Id | Should -Not -Be $id
+            (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Docs') | Should -BeFalse
+        }
+
+        It 'targeted add with a reconnect ID marks only the reconnect for a guarded merge' {
+            $s = New-TestSetup -Tree
+            $id = New-FolderId
+            Write-TestMarker -Path $s.Pics -Id $id -Name 'Pics'
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = $s.Pics; id = $id }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.syncTargets -join ',' | Should -Be 'Pics'
+            (Get-TestPair $s 'Pics').Id | Should -Be $id
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Pics'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Pics'].GuardedResync | Should -BeTrue
+        }
+
+        It 'targeted add preview describes the new region without saving it' {
+            $s = New-TestSetup -Tree
+            $before = [IO.File]::ReadAllText($s.Path)
+            $r = Invoke-Req (New-Req 'folders.add' @{ path = (Join-Path $s.Docs 'Sub') } -Preview) $s.Path
+            $r.ok | Should -BeTrue
+            [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+            (Get-MirrorState -StateDir $s.StateDir).Pairs.Count | Should -Be 0
+            $r.data.preview -join "`n" | Should -Match 'Would sync .+ now \(only this folder\)'
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+
         It 'uses a valid unknown marker id as the new entry Id, else a new one' {
             $s = New-TestSetup
             $id = New-FolderId
@@ -1720,7 +2231,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             }
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'folders.add of a parent records an encrypted subfolder its ID file says was set up encrypted, in one save' {
+        It 'targeted add of a parent records and targets its new encrypted subfolder in one save' {
             $s = New-TestSetup -Tree
             $parent = Join-Path $s.Root 'Parent'; $lock = Join-Path $parent 'Lock'
             New-Item -ItemType Directory -Path $lock -Force | Out-Null
@@ -1739,6 +2250,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $priv[0].ContainsKey('Stopped') | Should -BeFalse
             (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
             [IO.File]::ReadAllBytes((Join-Path $lock '.pikpak-id')) | Should -Be $idBytes
+            ($r.data.syncTargets | Sort-Object) -join ',' | Should -Be 'Parent,private:Lock'
         }
         It 'folders.add saves the folder and its records in one save' {
             $s = New-TestSetup -Tree
@@ -1981,14 +2493,15 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         BeforeAll {
             function New-MovedSetup {
                 # Docs plus 'Gone' (synced, Id G, missing path) and, with -Inner, 'Inner' (encrypted, Id I, missing path).
-                param([switch]$Inner)
-                $s = New-TestSetup
+                param([switch]$Inner, [switch]$Tree)
+                $s = New-TestSetup -Tree:$Tree
                 $g = New-FolderId; $i = New-FolderId
                 $gone = Join-Path $s.Root 'Gone'
                 $oldInner = Join-Path $gone 'Inner'
                 Set-TestRaw $s {
                     param($raw)
-                    $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Gone'; Local = $gone; Remote = 'T/Gone'; Priority = 2; Id = $g })
+                    $remote = if ($Tree) { Get-PlainPlace -Path $gone } else { 'T/Gone' }
+                    $raw.Pairs = @($raw.Pairs) + @(@{ Name = 'Gone'; Local = $gone; Remote = $remote; Priority = 2; Id = $g })
                     if ($Inner) { $raw.PrivatePaths = @(@{ Path = $oldInner; Name = 'Inner'; Id = $i }) }
                 }
                 $s | Add-Member -NotePropertyName G -NotePropertyValue $g
@@ -2026,6 +2539,7 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
         }
         It 'locate (same): the path changes, Remote stays without movePikpak' {
             $s = New-MovedSetup
+            Mock Start-GuiTask { throw 'task start in unit test' }
             Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
             $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; movePikpak = $false }) $s.Path
             $r.ok | Should -BeTrue
@@ -2034,7 +2548,86 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e.Local | Should -Be $s.Pics
             $e.Remote | Should -Be 'T/Gone'
             [string]$e.Id | Should -Be $s.G
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
             Should -Invoke Invoke-GuiRclone -Times 0
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+            Should -Invoke Start-GuiTask -Times 0 -Exactly
+        }
+        It 'locate inside an active same-kind parent targets only the located child' {
+            $s = New-MovedSetup -Tree
+            $sub = Join-Path $s.Docs 'Sub'
+            $sibling = Join-Path $s.Docs 'Sibling'
+            New-Item -ItemType Directory -Path $sibling | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Sibling'; Local = $sibling; Remote = (Get-PlainPlace -Path $sibling); Priority = 3 }
+            }
+            $state = New-MirrorState
+            $state.Pairs['Docs'] = @{ Seeded = $true; FilterHash = 'prior-filter' }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+            Write-TestMarker -Path $sub -Id $s.G -Name 'Gone'
+            # Locate's free-place lookup rejects nesting under a configured plain remote.
+            Mock Get-GuiFreePairRemote { Get-PlainPlace -Path $Path }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Mock Invoke-GuiRclone { New-RcloneResult } -ParameterFilter { $RcloneArgs[0] -eq 'moveto' }
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $sub; movePikpak = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+            $r.data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            $r.data.syncDeferred.Count | Should -Be 0
+            (Get-TestPair $s 'Gone').OwnRegion | Should -BeTrue
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            foreach ($key in 'Docs', 'Gone') {
+                $saved.Pairs[$key].ResyncPending | Should -BeTrue
+                $saved.Pairs[$key].GuardedResync | Should -BeTrue
+            }
+        }
+        It 'locate preserves an independent same-kind region under its destination' {
+            $s = New-MovedSetup -Tree
+            $child = Join-Path $s.Pics 'Y'
+            New-Item -ItemType Directory -Path $child | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.Pairs += @{ Name = 'Y'; Local = $child; Remote = (Get-PlainPlace -Path $child); Priority = 3 }
+            }
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            # The free-place lookup treats the pre-existing child remote as an overlap.
+            Mock Get-GuiFreePairRemote { Get-PlainPlace -Path $Path }
+            Mock Invoke-GuiRclone { New-RcloneResult -ExitCode 3 } -ParameterFilter { $RcloneArgs[0] -eq 'lsf' }
+            Mock Invoke-GuiRclone { New-RcloneResult } -ParameterFilter { $RcloneArgs[0] -eq 'moveto' }
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; movePikpak = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+            $r.data.syncTargets -join ',' | Should -BeExactly 'Gone'
+            (Get-TestPair $s 'Y').OwnRegion | Should -BeTrue
+            $regions = @(Get-SyncRegions -Config (Get-MirrorConfig -Path $s.Path))
+            $regions.StateKey | Should -Contain 'Y'
+            ($regions | Where-Object StateKey -eq 'Gone').Excludes.PcRel | Should -Contain 'Y'
+        }
+        It 'locate defers a paused folder and retains its guarded merge' {
+            $s = New-MovedSetup
+            Set-TestRaw $s { param($raw) $raw.Pairs[1]['Paused'] = $true }
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            $data.syncTargets.Count | Should -Be 0
+            ($data.syncDeferred -is [array]) | Should -BeTrue
+            $data.syncDeferred.Count | Should -Be 1
+            $data.syncDeferred[0].name | Should -BeExactly 'Gone'
+            $data.syncDeferred[0].reason | Should -BeExactly "Syncs when 'Gone' is resumed."
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
         }
         It 'locate refuses a stopped folder before any change' {
             $s = New-MovedSetup
@@ -2113,8 +2706,18 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $r.error.code | Should -Be 'refused'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
         }
-        It 'locate with alsoLocate: the encrypted folder inside moves too, in one save, and is confirmed' {
+        It 'locate with alsoLocate: the encrypted folder inside moves and is confirmed when Stopped is <Stopped>' -ForEach @(
+            @{ Stopped = $false }
+            @{ Stopped = $true }
+        ) {
             $s = New-MovedSetup -Inner
+            $alreadyThere = Join-Path $s.Pics 'AlreadyThere'
+            New-Item -ItemType Directory -Path $alreadyThere | Out-Null
+            Set-TestRaw $s {
+                param($raw)
+                $raw.PrivatePaths[0]['Stopped'] = $Stopped
+                $raw.PrivatePaths += @{ Path = $alreadyThere; Name = 'AlreadyThere' }
+            }
             Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
             $newInner = Join-Path $s.Pics 'Inner'
             Write-TestMarker -Path $newInner -Id $s.I -Kind 'private' -Name 'Inner' -RemotePath 'private:Inner'
@@ -2124,7 +2727,20 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             $e = Get-TestPriv $s 'Inner'
             $e.Path | Should -Be $newInner
             $e.Name | Should -Be 'Inner'
-            (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
+            [bool]$e.Stopped | Should -Be $Stopped
+            $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $expectedKeys = if ($Stopped) { 'Gone' } else { 'Gone,private:Inner' }
+            ($data.syncTargets -is [array]) | Should -BeTrue
+            ($data.syncTargets | Sort-Object) -join ',' | Should -BeExactly $expectedKeys
+            $data.syncDeferred.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
+            $saved.Pairs.ContainsKey('private:Inner') | Should -Be (-not $Stopped)
+            if (-not $Stopped) {
+                $saved.Pairs['private:Inner'].ResyncPending | Should -BeTrue
+                $saved.Pairs['private:Inner'].GuardedResync | Should -BeTrue
+            }
+            $saved.PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
         }
         It 'locate with alsoLocate: refused when the inner marker id does not match' {
             $s = New-MovedSetup -Inner
@@ -2148,15 +2764,75 @@ Describe 'Invoke-GuiRequest: identify, add, locate, adopt, newId' {
             [string]$e.Id | Should -Be $s.I
             (Get-MirrorState -StateDir $s.StateDir).PrivateConfirmedHash | Should -Be (Get-PrivatePathsHash -Config (Get-MirrorConfig -Path $s.Path))
         }
+        It 'locate at the same encrypted path replaces the stale missing status with a guarded merge' {
+            $s = New-MovedSetup -Inner
+            $path = Join-Path $s.Gone 'Inner'
+            $null = New-Item -ItemType Directory -Path $path -Force
+            $state = Get-MirrorState -StateDir $s.StateDir
+            $state.Pairs['private:Inner'] = @{ Seeded = $true; AcceptRemoteId = $true }
+            $missing = @{ Pair = 'Inner'; Private = $true; Kind = 'folder-missing'; Message = 'Missing encrypted folder' }
+            $other = @{ Pair = 'Gone'; Private = $false; Kind = 'folder-missing'; Message = 'Another missing folder' }
+            $state.LastRunInfo = @{ Result = 'ok'; Issues = @($missing, $other) }
+            Save-MirrorState -StateDir $s.StateDir -State $state
+
+            $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Inner'; private = $true; path = $path; force = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['private:Inner'].ResyncPending | Should -BeTrue
+            $saved.Pairs['private:Inner'].GuardedResync | Should -BeTrue
+            $saved.Pairs['private:Inner'].AcceptRemoteId | Should -BeNullOrEmpty
+            $saved.LastRunInfo.Issues.Pair | Should -Be 'Gone'
+            (Read-FolderMarker -Path $path).Id | Should -Be $s.I
+
+            $token = Get-RunFolderToken -Kind 'private' -Name 'Inner'
+            $facts = @{ TaskEnabled = $true; About = @{}; Activity = @{ Kind = 'finished'; Run = @{
+                Order = @($token); Scope = 'some'; Done = @{ $token = 'skipped' }; Result = 'partial'
+            } } }
+            $cfg = Get-MirrorConfig -Path $s.Path
+            $status = Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts
+            ($status.Folders | Where-Object Name -eq 'Inner').Pill | Should -Be 'Waiting to sync'
+            ($status.Folders | Where-Object Name -eq 'Gone').Pill | Should -Be 'Folder not found'
+
+            $saved.LastRunInfo.Issues = @()
+            (Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts).Title | Should -Be 'Waiting to sync'
+            $facts.MissingLocal = @{ $path = $true }
+            $status = Get-GuiStatus -Config $cfg -State $saved -Now $Now -Facts $facts
+            ($status.Folders | Where-Object Name -eq 'Inner').Pill | Should -Be 'Folder not found'
+        }
         It 'locate in preview changes nothing and runs no rclone' {
             $s = New-MovedSetup
             $before = [IO.File]::ReadAllText($s.Path)
             $r = Invoke-Req (New-Req 'folders.locate' @{ name = 'Gone'; private = $false; path = $s.Pics; force = $true; movePikpak = $true } -Preview) $s.Path
             $r.ok | Should -BeTrue
             @($r.data.preview).Count | Should -BeGreaterThan 1
+            $r.data.saved | Should -BeFalse
+            ($r.data.syncTargets -is [array]) | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $r.data.preview | Should -Contain "Would sync 'Gone' now (only this folder)."
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
             Read-FolderMarker -Path $s.Pics | Should -BeNullOrEmpty
+            (Get-MirrorState -StateDir $s.StateDir).Pairs.ContainsKey('Gone') | Should -BeFalse
             Should -Invoke Invoke-GuiRclone -Times 0
+        }
+        It 'locate with deferSync omits immediate sync and saves a guarded merge' {
+            $s = New-MovedSetup
+            Write-TestMarker -Path $s.Pics -Id $s.G -Name 'Gone'
+            $locateArgs = @{ name = 'Gone'; private = $false; path = $s.Pics; deferSync = $true }
+            $preview = Invoke-Req (New-Req 'folders.locate' $locateArgs -Preview) $s.Path
+            $preview.ok | Should -BeTrue
+            $preview.data.saved | Should -BeFalse
+            ($preview.data.syncTargets -is [array]) | Should -BeTrue
+            $preview.data.syncTargets.Count | Should -Be 0
+            ($preview.data.preview -join "`n") | Should -Not -Match 'Would sync .+ now'
+
+            $r = Invoke-Req (New-Req 'folders.locate' $locateArgs) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.saved | Should -BeTrue
+            ($r.data.syncTargets -is [array]) | Should -BeTrue
+            $r.data.syncTargets.Count | Should -Be 0
+            $saved = Get-MirrorState -StateDir $s.StateDir
+            $saved.Pairs['Gone'].ResyncPending | Should -BeTrue
+            $saved.Pairs['Gone'].GuardedResync | Should -BeTrue
         }
         It 'locate refuses while a sync is running' {
             $s = New-MovedSetup
@@ -3438,13 +4114,14 @@ Describe 'Invoke-GuiRequest: final-review fixes' {
     }
 
     Context 'I2: the Settings add' {
-        It 'folders.add encrypted with reviewed adds a folder inside a synced folder (Settings showed the plain copy)' {
-            $s = New-TestSetup
+        It 'targeted add of a reviewed encrypted child targets it under a synced parent' {
+            $s = New-TestSetup -Tree
             $sub = Join-Path $s.Docs 'Sub'
             (Invoke-Req (New-Req 'folders.add' @{ path = $sub; encrypted = $true }) $s.Path).error.code | Should -Be 'refused'
             $r = Invoke-Req (New-Req 'folders.add' @{ path = $sub; encrypted = $true; reviewed = $true }) $s.Path
             $r.ok | Should -BeTrue
             (Get-TestPriv $s 'Sub').Path | Should -Be $sub
+            $r.data.syncTargets -join ',' | Should -Be 'private:Sub'
         }
     }
 
@@ -5453,6 +6130,41 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
             $view.data.events[0].Scope | Should -BeExactly 'folder'
             $view.data.events[0].Outcome | Should -BeExactly 'removed'
         }
+        It 'purges only the stopped subfolder beneath a configured parent' -ForEach @(
+            @{ Name = 'Sub'; Private = $false; RawLeaf = 'Sub'; Sibling = 'Lock' },
+            @{ Name = 'Lock'; Private = $true; RawLeaf = 'encLock'; Sibling = 'Sub' }
+        ) {
+            $s = New-NestedSetup
+            $file = Join-Path $s.$Name 'keep.txt'
+            [IO.File]::WriteAllText($file, 'keep')
+            $target = 'pikpak:PC-Mirror/' + (Get-PlainPlace -Path $s.Docs) + '/' + $RawLeaf
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = $Name; private = $Private; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue -Because ('the stop request should succeed. Bridge error: {0}' -f $r.error.message)
+            $r.data.remote.deleted | Should -BeTrue
+            (Get-TestEntry $s $Name -Private:$Private).Stopped | Should -BeTrue
+            (Get-TestEntry $s 'Docs').Stopped | Should -BeFalse
+            (Get-TestEntry $s $Sibling -Private:(-not $Private)).Stopped | Should -BeFalse
+            $config = Get-MirrorConfig -Path $s.Path
+            $parent = Get-SyncRegions -Config $config | Where-Object Name -eq 'Docs'
+            $parent.Excludes.PcRel | Should -Contain $Name
+            [IO.File]::ReadAllText($file) | Should -BeExactly 'keep'
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly
+            Should -Invoke Invoke-Rclone -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'purge' -and $Arguments[1] -eq $target }
+        }
+        It 'keeps the stop saved but protects a parent marker found inside the selected subfolder' {
+            $s = New-NestedSetup
+            $id = (Get-TestEntry $s 'Docs').Id
+            $script:stopMarker = '{"app":"pikpak-mirror","version":1,"id":"' + $id + '","kind":"plain","name":"Docs"}'
+            $script:stopListing = @('.pikpak-sync.json')
+            Mock Invoke-GuiRclone { New-RcloneResult -Output @($script:stopMarker) } -ParameterFilter { $RcloneArgs[0] -eq 'cat' }
+            $r = Invoke-Req (New-Req 'folders.stop' @{ name = 'Sub'; deleteRemote = $true }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.remote.deleted | Should -BeFalse
+            $r.data.remote.error | Should -Match 'belongs|belonging'
+            (Get-TestEntry $s 'Sub').Stopped | Should -BeTrue
+            (Get-TestEntry $s 'Docs').Stopped | Should -BeFalse
+            Should -Invoke Invoke-Rclone -Times 0 -Exactly
+        }
         It 'refuses an independently configured equal or enclosing PikPak path before saving' -ForEach @(
             @{ Nested = $false }, @{ Nested = $true }
         ) {
@@ -5658,6 +6370,102 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true }) $t.Path
         $r.error.message | Should -Be "Nothing in 'Docs' is stopped."
     }
+    It 'targeted start all inherits a child when its parent also starts' {
+        $s = New-NestedSetup -Stopped
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; all = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        $data = $r.data | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+        ($data.syncTargets -is [array]) | Should -BeTrue
+        ($data.syncTargets | Sort-Object) -join ',' | Should -Be 'Docs,private:Lock'
+        (Get-TestEntry $s 'Sub').ContainsKey('OwnRegion') | Should -BeFalse
+        $saved = Get-MirrorState -StateDir $s.StateDir
+        $saved.Pairs['Docs'].GuardedResync | Should -BeTrue
+        $saved.Pairs['private:Lock'].GuardedResync | Should -BeTrue
+        $saved.Pairs.ContainsKey('Sub') | Should -BeFalse
+    }
+
+    It 'targeted start all owns a stopped child under an already active parent' {
+        $s = New-NestedSetup
+        Set-TestRaw $s { param($raw) ($raw.Pairs | Where-Object Name -eq 'Sub').Stopped = $true }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; all = $true }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.syncTargets -join ',' | Should -Be 'Sub'
+        (Get-TestEntry $s 'Sub').OwnRegion | Should -BeTrue
+        $saved = Get-MirrorState -StateDir $s.StateDir
+        $saved.Pairs['Sub'].ResyncPending | Should -BeTrue
+        $saved.Pairs['Sub'].GuardedResync | Should -BeTrue
+        $saved.Pairs.ContainsKey('Docs') | Should -BeFalse
+    }
+
+    It 'targeted start one includes owned and other-kind descendants that become active' {
+        $s = New-NestedSetup
+        Set-TestRaw $s {
+            param($raw)
+            ($raw.Pairs | Where-Object Name -eq 'Docs').Stopped = $true
+            ($raw.Pairs | Where-Object Name -eq 'Sub').OwnRegion = $true
+        }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs' }) $s.Path
+        $r.ok | Should -BeTrue
+        ($r.data.syncTargets | Sort-Object) -join ',' | Should -Be 'Docs,private:Lock,Sub'
+        $saved = Get-MirrorState -StateDir $s.StateDir
+        foreach ($key in 'Docs', 'Sub', 'private:Lock') {
+            $saved.Pairs[$key].ResyncPending | Should -BeTrue
+            $saved.Pairs[$key].GuardedResync | Should -BeTrue
+        }
+    }
+
+    It 'Stage2Review targeted start guards the paused owner without creating a child region' {
+        $s = New-NestedSetup
+        Set-TestRaw $s {
+            param($raw)
+            ($raw.Pairs | Where-Object Name -eq 'Docs').Paused = $true
+            ($raw.Pairs | Where-Object Name -eq 'Sub').Stopped = $true
+        }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Sub' }) $s.Path
+        $r.ok | Should -BeTrue
+        (Get-TestEntry $s 'Sub').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $s 'Sub').ContainsKey('OwnRegion') | Should -BeFalse
+        @($r.data.syncTargets | Where-Object { $_ }).Count | Should -Be 0
+        ($r.data.syncDeferred -is [array]) | Should -BeTrue
+        $r.data.syncDeferred[0].name | Should -Be 'Sub'
+        $r.data.syncDeferred[0].reason | Should -Match 'Docs.*resum'
+        $saved = Get-MirrorState -StateDir $s.StateDir
+        $saved.Pairs['Docs'].ResyncPending | Should -BeTrue
+        $saved.Pairs['Docs'].GuardedResync | Should -BeTrue
+        $saved.Pairs.ContainsKey('Sub') | Should -BeFalse
+    }
+
+    It 'Stage2Review targeted start guards a paused independent root through Resume' {
+        $s = New-NestedSetup -Stopped
+        Set-TestRaw $s { param($raw) ($raw.Pairs | Where-Object Name -eq 'Docs').Paused = $true }
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs' }) $s.Path
+        $r.ok | Should -BeTrue
+        $r.data.syncTargets.Count | Should -Be 0
+        $r.data.syncDeferred[0].name | Should -Be 'Docs'
+        (Get-TestEntry $s 'Docs').ContainsKey('Stopped') | Should -BeFalse
+        (Get-TestEntry $s 'Docs').Paused | Should -BeTrue
+        $saved = Get-MirrorState -StateDir $s.StateDir
+        $saved.Pairs['Docs'].ResyncPending | Should -BeTrue
+        $saved.Pairs['Docs'].GuardedResync | Should -BeTrue
+        (Invoke-Req (New-Req 'folders.resume' @{ name = 'Docs' }) $s.Path).ok | Should -BeTrue
+        (Get-TestEntry $s 'Docs').ContainsKey('Paused') | Should -BeFalse
+        $resumed = Get-MirrorState -StateDir $s.StateDir
+        $resumed.Pairs['Docs'].ResyncPending | Should -BeTrue
+        $resumed.Pairs['Docs'].GuardedResync | Should -BeTrue
+    }
+
+    It 'targeted start preview describes the new region without saving it' {
+        $s = New-NestedSetup
+        Set-TestRaw $s { param($raw) ($raw.Pairs | Where-Object Name -eq 'Sub').Stopped = $true }
+        $before = [IO.File]::ReadAllText($s.Path)
+        $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Sub' } -Preview) $s.Path
+        $r.ok | Should -BeTrue
+        [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+        (Get-MirrorState -StateDir $s.StateDir).Pairs.Count | Should -Be 0
+        $r.data.preview -join "`n" | Should -Match 'Would sync .+ now \(only this folder\)'
+        Should -Invoke Start-GuiDetached -Times 0 -Exactly
+    }
+
     It 'folders.start sets ResyncPending on the started region roots only, before the config is saved' {
         $s = New-NestedSetup -Stopped
         Set-TestState $s { param($st) foreach ($k in 'Docs', 'Sub', 'private:Lock') { $st.Pairs[$k] = @{ Seeded = $true } } }
@@ -5828,9 +6636,15 @@ Describe 'Invoke-GuiRequest: stop, start, remove from list' {
         $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Docs'; private = $false; all = $true } -Preview) $s.Path
         $r.ok | Should -BeTrue
         $r.data.saved | Should -BeFalse
-        @($r.data.preview).Count | Should -Be 3
-        @($r.data.preview) | Should -Contain "Would start 'Docs'. Its first sync merges both sides and deletes nothing."
-        @($r.data.preview) | Should -Contain "Would start 'Lock'. Its first sync merges both sides and deletes nothing."
+        foreach ($name in 'Docs', 'Sub', 'Lock') {
+            @($r.data.preview) | Should -Contain "Would start '$name'. Its first sync merges both sides and deletes nothing."
+        }
+        foreach ($name in 'Docs', 'Lock') {
+            @($r.data.preview) | Should -Contain "Would sync '$name' now (only this folder)."
+        }
+        @($r.data.preview) | Should -Not -Contain "Would sync 'Sub' now (only this folder)."
+        [IO.File]::ReadAllText($s.Path) | Should -BeExactly $before
+        [IO.File]::ReadAllText($stateFile) | Should -BeExactly $stateBefore
         $r = Invoke-Req (New-Req 'folders.forget' @{ name = 'Docs'; private = $false } -Preview) $s.Path
         $r.ok | Should -BeTrue
         $r.data.saved | Should -BeFalse
@@ -6626,7 +7440,7 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
         $r = Invoke-StopInside $s $dir
         $r.error.message | Should -Match 'is set up already'
     }
-    It 'folders.start starts it again with ResyncPending only when it syncs on its own' {
+    It 'targeted start gives stopped same-kind children their own pending regions' {
         $s = New-NestedSetup
         (Invoke-StopInside $s $s.Plain).ok | Should -BeTrue
         (Invoke-StopInside $s $s.Inner).ok | Should -BeTrue
@@ -6642,10 +7456,15 @@ Describe 'Invoke-GuiRequest: folders.stopInside' {
         $r = Invoke-Req (New-Req 'folders.start' @{ name = 'Inner'; private = $true }) $s.Path
         $r.ok | Should -BeTrue
         (Get-TestEntry $s 'Inner' -Private).ContainsKey('Stopped') | Should -BeFalse
-        # same kind as the folder around it: that folder's filter changes, so it resyncs; these two need no mark
         $st = Get-MirrorState -StateDir $s.StateDir
-        $st.Pairs['Plain'].ContainsKey('ResyncPending') | Should -BeFalse
-        $st.Pairs['private:Inner'].ContainsKey('ResyncPending') | Should -BeFalse
+        $r.data.syncTargets -join ',' | Should -Be 'private:Inner'
+        (Get-TestEntry $s 'Plain').OwnRegion | Should -BeTrue
+        (Get-TestEntry $s 'Inner' -Private).OwnRegion | Should -BeTrue
+        foreach ($key in 'Plain', 'private:Inner') {
+            $st.Pairs[$key].ResyncPending | Should -BeTrue
+            $st.Pairs[$key].GuardedResync | Should -BeTrue
+        }
+        $st.Pairs['Docs'].ContainsKey('ResyncPending') | Should -BeFalse
     }
 }
 

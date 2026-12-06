@@ -41,6 +41,19 @@ Describe 'ConfigWriter' {
         $names.IndexOf('Alpha') | Should -BeLessThan $names.IndexOf('Zeta')
     }
 
+    It 'round-trips boolean OwnRegion through the config file' {
+        $raw = Get-RawMirrorConfig -Path $script:Shipped
+        $raw.Pairs = @(@{ Name = 'Pair'; Local = 'D:\Pair'; Remote = 'D/Pair'; Priority = 1; OwnRegion = $true })
+        $raw.PrivatePaths = @(@{ Name = 'Vault'; Path = 'D:\Vault'; OwnRegion = $false })
+        $out = Join-Path $TestDrive 'ownership.psd1'
+        @(Save-MirrorConfig -Path $out -Config $raw).Count | Should -Be 0
+        $saved = Get-MirrorConfig -Path $out
+        $saved.Pairs[0].OwnRegion | Should -BeOfType [bool]
+        $saved.Pairs[0].OwnRegion | Should -BeTrue
+        $saved.PrivatePaths[0].OwnRegion | Should -BeOfType [bool]
+        $saved.PrivatePaths[0].OwnRegion | Should -BeFalse
+    }
+
     It 'drops the removed keys when the config is written' {
         $raw = Get-RawMirrorConfig -Path $script:Shipped
         $raw['ArchiveRoot'] = 'Archive'; $raw['CacheDir'] = 'D:\.pikpak-cache'; $raw['WatchRoots'] = @('D:\'); $raw['IgnoredFolders'] = @('Game')

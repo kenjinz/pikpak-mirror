@@ -95,6 +95,164 @@ Describe 'Reconcile: Get-RegionDirectories lists a region through its filters' -
     }
 }
 
+Describe 'BoundedReconcile: target directory settlement' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    }
+
+    BeforeEach {
+        $script:target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script:item = Join-Path $script:target 'Item'
+        $script:fresh = Join-Path $script:target 'Fresh'
+        $script:outside = $script:target + '-other'
+        New-Item -ItemType Directory -Path $script:item, $script:fresh, $script:outside -Force | Out-Null
+        $script:rootId = New-FolderId
+        $script:id = New-FolderId
+        $script:stateDir = $script:target + '-state'
+        $script:cfg = @{
+            Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'; StateDir = $script:stateDir; Layout = 'tree'
+            Pairs = @(@{ Name = 'Target'; Local = $script:target; Remote = (Get-PlainPlace -Path $script:target); Priority = 1; Id = $script:rootId })
+            PrivatePaths = @()
+        }
+        $script:region = Get-SyncRegions -Config $script:cfg
+        $script:index = New-OrdinalTable
+        $script:index[$script:rootId] = @{ Path = $script:target; Kind = 'pair'; Flags = (Get-PlaceFlags -Config $script:cfg -Path $script:target) }
+        $script:searched = Get-IdSearched -Config $script:cfg
+        $null = Write-DirectoryId -Path $script:target -Id $script:rootId -Kind pair -Set $true
+        Mock Find-RemoteDirectoryIds { throw 'A bounded target must not search the remote tree.' }
+        Mock Get-RegionDirectories { throw 'The target directories are already supplied.' }
+        Mock Invoke-RcloneOutput { throw 'No rclone call is needed to settle these local IDs.' }
+    }
+
+    It 'defers before writing anything when an ID is <Evidence>' -ForEach @(
+        @{ Evidence = 'unindexed and unsearched' }
+        @{ Evidence = 'indexed outside with a missing marker' }
+        @{ Evidence = 'indexed outside with a different marker' }
+        @{ Evidence = 'indexed outside with a corrupt marker' }
+    ) {
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind pair -Set $false
+        if ($Evidence -like 'indexed outside*') {
+            $script:index[$script:id] = @{ Path = $script:outside; Kind = 'pair'; Flags = (Get-PlaceFlags -Config $script:cfg -Path $script:outside) }
+        }
+        if ($Evidence -like '*different marker') {
+            $null = Write-DirectoryId -Path $script:outside -Id (New-FolderId) -Kind pair -Set $false
+        }
+        if ($Evidence -like '*corrupt marker') {
+            [IO.File]::WriteAllText((Join-Path $script:outside '.pikpak-id'), '{')
+        }
+        Save-IdIndex -Config $script:cfg -Index $script:index
+        Save-IdSearched -Config $script:cfg -Searched $script:searched
+        $files = @(
+            (Join-Path $script:item '.pikpak-id')
+            (Join-Path $script:stateDir 'id-index.json')
+            (Join-Path $script:stateDir 'id-searched.json')
+        )
+        $hashes = @($files | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join ','
+        $indexBefore = $script:index.Count
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Fresh', 'Item') -Index $script:index -Searched $script:searched
+        $r.Deferred | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:fresh '.pikpak-id') | Should -BeFalse
+        (@($files | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join ',') | Should -BeExactly $hashes
+        $script:index.Count | Should -Be $indexBefore
+        $script:searched.Count | Should -Be 0
+        Should -Invoke Find-RemoteDirectoryIds -Times 0 -Exactly
+        Should -Invoke Get-RegionDirectories -Times 0 -Exactly
+    }
+
+    It 'mints both a new directory ID and a copy whose outside keeper still exists' {
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind pair -Set $false
+        $null = Write-DirectoryId -Path $script:outside -Id $script:id -Kind pair -Set $true
+        $script:index[$script:id] = @{ Path = $script:outside; Kind = 'pair'; Flags = (Get-PlaceFlags -Config $script:cfg -Path $script:outside) }
+        $outsideMarker = Join-Path $script:outside '.pikpak-id'
+        $before = (Get-FileHash -LiteralPath $outsideMarker).Hash
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Fresh', 'Item') -Index $script:index -Searched $script:searched
+        $r.Deferred | Should -BeFalse
+        $copyId = (Read-DirectoryId -Path $script:item).Id
+        $freshId = (Read-DirectoryId -Path $script:fresh).Id
+        Test-FolderId $copyId | Should -BeTrue
+        Test-FolderId $freshId | Should -BeTrue
+        $copyId | Should -Not -Be $script:id
+        $copyId | Should -Not -Be $freshId
+        $script:searched.Contains($copyId) | Should -BeTrue
+        $script:searched.Contains($freshId) | Should -BeTrue
+        (Get-FileHash -LiteralPath $outsideMarker).Hash | Should -BeExactly $before
+        @(Get-ChildItem -LiteralPath $script:outside -Force).Count | Should -Be 1
+    }
+
+    It 'agrees with full reconcile for an ID <Evidence> without doing full listings' -ForEach @(
+        @{ Evidence = 'indexed at the same path' }
+        @{ Evidence = 'already searched' }
+    ) {
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind pair -Set $false
+        if ($Evidence -like 'indexed*') {
+            $script:index[$script:id] = @{ Path = $script:item; Kind = 'pair'; Flags = (Get-PlaceFlags -Config $script:cfg -Path $script:item) }
+        }
+        else { $null = $script:searched.Add($script:id) }
+        $bounded = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Item') -Index $script:index -Searched $script:searched
+        $bounded.Deferred | Should -BeFalse
+        Should -Invoke Get-RegionDirectories -Times 0 -Exactly
+        Mock Get-RegionDirectories { @('', 'Item') }
+        Mock Update-FolderFilterFile { @{ Path = 'fixture-filter' } }
+        $full = Invoke-RunReconcile -Config $script:cfg -Regions @($script:region) -AllRegions @($script:region) -Index $script:index -Searched $script:searched -Context @{}
+        $full.Skips.Count | Should -Be 0
+        $boundedItem = $bounded.Dirs | Where-Object Rel -eq 'Item'
+        $fullItem = $full.Dirs['Target'] | Where-Object Rel -eq 'Item'
+        $boundedItem.Id | Should -Be $script:id
+        foreach ($field in 'Id', 'Path', 'Kind', 'Set', 'Flags') { $boundedItem[$field] | Should -BeExactly $fullItem[$field] }
+        Should -Invoke Find-RemoteDirectoryIds -Times 0 -Exactly
+    }
+
+    It 'plans an intra-target move with both endpoints under the target' {
+        $from = Join-Path $script:target 'Old'
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind pair -Set $false
+        $script:index[$script:id] = @{ Path = $from; Kind = 'pair'; Flags = (Get-PlaceFlags -Config $script:cfg -Path $from) }
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Item') -Index $script:index -Searched $script:searched
+        $r.Deferred | Should -BeFalse
+        @($r.Moves).Count | Should -Be 1
+        $r.Moves[0].Id | Should -Be $script:id
+        $r.Moves[0].FromPath | Should -BeExactly $from
+        $r.Moves[0].ToPath | Should -BeExactly $script:item
+    }
+
+    It 'keeps a config-pinned ID with its configured outside entry' {
+        $script:cfg.Pairs += @{ Name = 'Outside'; Local = $script:outside; Remote = (Get-PlainPlace -Path $script:outside); Priority = 2; Id = $script:id }
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind pair -Set $false
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Item') -Index $script:index -Searched $script:searched
+        $r.Deferred | Should -BeFalse
+        $newId = (Read-DirectoryId -Path $script:item).Id
+        Test-FolderId $newId | Should -BeTrue
+        $newId | Should -Not -Be $script:id
+        $script:searched.Contains($newId) | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:outside '.pikpak-id') | Should -BeFalse
+    }
+
+    It 'leaves an other-kind identity marker untouched and reports its Problem' {
+        $null = Write-DirectoryId -Path $script:item -Id $script:id -Kind private -Set $true
+        $file = Join-Path $script:item '.pikpak-id'
+        $hash = (Get-FileHash -LiteralPath $file).Hash
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Item') -Index $script:index -Searched $script:searched
+        @($r.Problems | Where-Object Path -eq $script:item).Kind | Should -Contain 'folder-identity-mismatch'
+        (Get-FileHash -LiteralPath $file).Hash | Should -BeExactly $hash
+        @($r.Dirs | Where-Object Rel -eq 'Item').Count | Should -Be 0
+    }
+
+    It 'defers a still-parked temp place after only its bounded probe' {
+        $parked = Join-Path $script:target '.pikpak-move-parked'
+        $flags = Get-PlaceFlags -Config $script:cfg -Path $parked
+        $script:index[$script:id] = @{ Path = $parked; Kind = 'pair'; Flags = $flags }
+        $script:parkedRemote = ConvertTo-RawPlace -Config $script:cfg -Path $parked -Flags $flags
+        Mock Invoke-RcloneOutput { @{ ExitCode = 0; Output = [string[]]@('held.txt') } } -ParameterFilter {
+            $Arguments[0] -eq 'lsf' -and $Arguments -contains $script:parkedRemote -and $Arguments -contains '--max-depth'
+        }
+        $r = Resolve-TargetDirectoryIds -Config $script:cfg -Region $script:region -Directories @('', 'Fresh') -Index $script:index -Searched $script:searched
+        $r.Deferred | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:fresh '.pikpak-id') | Should -BeFalse
+        $script:index[$script:id].Path | Should -BeExactly $parked
+        Should -Invoke Invoke-RcloneOutput -Times 1 -Exactly
+        Should -Invoke Find-RemoteDirectoryIds -Times 0 -Exactly
+    }
+}
+
 Describe 'Reconcile: ID index and places' {
     BeforeAll {
         . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
@@ -1710,5 +1868,116 @@ Describe 'Reconcile: the searched set (IDs searched for in PikPak and not found)
         (Get-IdSearched -Config $script:scfg).Count | Should -Be 0
         [IO.File]::WriteAllText($file, '["x","aaaaaaaa-0000-4000-8000-000000000000"]')
         @(Get-IdSearched -Config $script:scfg) | Should -BeExactly @('aaaaaaaa-0000-4000-8000-000000000000')
+    }
+}
+Describe 'Invoke-RunReconcile targeted scope' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
+    }
+
+    BeforeEach {
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $cfg = @{
+            Layout = 'tree'; Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
+            StateDir = (Join-Path $root 'state'); LocalHolding = (Join-Path $root 'holding')
+            GlobalFiltersFile = (Join-Path $root 'filters.txt'); PrivatePaths = @(); Pairs = @()
+        }
+        foreach ($name in 'A', 'B', 'C') {
+            $local = Join-Path $root $name
+            $null = New-Item -ItemType Directory -Path $local -Force
+            $cfg.Pairs += @{ Name = $name; Local = $local; Remote = (Get-PlainPlace -Path $local); Priority = 1 }
+        }
+        [IO.File]::WriteAllText($cfg.GlobalFiltersFile, '')
+        $regions = @(Get-SyncRegions -Config $cfg)
+        $reconcileArgs = @{
+            Config = $cfg; Regions = $regions; AllRegions = $regions; Index = @{}
+            Searched = (New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase))
+            Context = @{ StateDir = $cfg.StateDir; Now = [datetime]'2026-12-03'; LogCounter = 0 }
+        }
+        Mock Find-RemoteDirectoryIds { throw 'Fixture IDs should not require a remote search.' }
+    }
+
+    It 'reports listed regions, directories and listing time in Metrics' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $cfg.Pairs[1].Local 'one'), (Join-Path $cfg.Pairs[2].Local 'one\two') -Force
+        Mock Get-RegionDirectories {
+            ''
+            if ($Region.StateKey -in 'B', 'C') { 'one' }
+            if ($Region.StateKey -eq 'C') { 'one\two' }
+        }
+        $result = Invoke-RunReconcile @reconcileArgs
+        $result.Skips.Count | Should -Be 0
+        $result.Metrics.Listed | Should -Be 3
+        $result.Metrics.Dirs | Should -Be 6
+        $result.Metrics.ListMs | Should -BeGreaterOrEqual 0
+        $result.Metrics.IdSearchIds | Should -Be 0
+        Should -Invoke Find-RemoteDirectoryIds -Times 0 -Exactly
+    }
+
+    Context 'move across regions' {
+        BeforeEach {
+            Mock Get-RegionDirectories { '' }
+            $script:TargetMove = @{
+                Id = (New-FolderId); FromPath = (Join-Path $cfg.Pairs[0].Local 'X'); ToPath = (Join-Path $cfg.Pairs[1].Local 'X')
+            }
+            Mock Get-ReconcilePlan { @{ Unknown = @(); Moves = @($script:TargetMove) } }
+            Mock Invoke-ReconcileMoves { @{ Moved = @($Plan.Moves); Dropped = @(); Failed = @(); Deferred = @() } }
+        }
+
+        It 'ExpandSelected adds the <End> region of a cross-region move' -TestCases @(
+            @{ End = 'source'; Selected = 'B'; Added = 'A' }
+            @{ End = 'destination'; Selected = 'A'; Added = 'B' }
+        ) {
+            param($Selected, $Added)
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @($Selected) -ExpandSelected
+            ($result.Added -join ',') | Should -BeExactly $Added
+            $result.Moved | Should -Be 1
+            $result.Skips.Count | Should -Be 0
+            (($result.Forced | Sort-Object) -join ',') | Should -BeExactly 'A,B'
+        }
+
+        It 'ExpandSelected revisits earlier moves when they become connected to the selection' {
+            $second = @{
+                Id = (New-FolderId); FromPath = (Join-Path $cfg.Pairs[1].Local 'Y'); ToPath = (Join-Path $cfg.Pairs[2].Local 'Y')
+            }
+            $script:TargetChainedMoves = @($second, $script:TargetMove)
+            Mock Get-ReconcilePlan { @{ Unknown = @(); Moves = $script:TargetChainedMoves } }
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A') -ExpandSelected
+            (($result.Added | Sort-Object) -join ',') | Should -BeExactly 'B,C'
+            $result.Moved | Should -Be 2
+            $result.Skips.Count | Should -Be 0
+        }
+
+        It 'M0M1 review ExpandSelected makes a move into the selection from a prior path without an owner' {
+            $script:TargetMove.FromPath = Join-Path $root 'FormerRegion\X'
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('B') -ExpandSelected
+            $result.Added | Should -BeNullOrEmpty
+            $result.Skips.ContainsKey('B') | Should -BeFalse
+            $result.Moved | Should -Be 1
+            ($result.Forced -join ',') | Should -BeExactly 'B'
+            Should -Invoke Invoke-ReconcileMoves -Times 1 -Exactly -ParameterFilter {
+                $Plan.Moves.Count -eq 1 -and $Plan.Moves[0].FromPath -eq $script:TargetMove.FromPath
+            }
+        }
+
+        It 'ExpandSelected keeps the move deferred when the partner is <Condition>' -TestCases @(
+            @{ Condition = 'paused' }
+            @{ Condition = 'unlisted' }
+            @{ Condition = 'skipped' }
+        ) {
+            param($Condition)
+            if ($Condition -eq 'paused') { ($regions | Where-Object StateKey -eq 'B').Paused = $true }
+            if ($Condition -eq 'unlisted') { $reconcileArgs.Regions = @($regions | Where-Object StateKey -ne 'B') }
+            if ($Condition -eq 'skipped') { Mock Get-RegionDirectories { throw 'dir-list-failed: fixture' } -ParameterFilter { $Region.StateKey -eq 'B' } }
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A') -ExpandSelected
+            $result.Added | Should -BeNullOrEmpty
+            $result.Skips['A'].Kind | Should -Be 'move-deferred'
+            Should -Invoke Invoke-ReconcileMoves -Times 0 -Exactly
+        }
+
+        It 'without ExpandSelected the move into an unselected region stays deferred' {
+            $result = Invoke-RunReconcile @reconcileArgs -Selected @('A')
+            $result.Skips['A'].Kind | Should -Be 'move-deferred'
+            Should -Invoke Invoke-ReconcileMoves -Times 0 -Exactly
+        }
     }
 }

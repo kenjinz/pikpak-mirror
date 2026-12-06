@@ -127,11 +127,25 @@ and an installer for other PCs. Use the commands in this guide for those. Detail
 
 For developers: the app talks to the scripts through `scripts\Invoke-GuiAction.ps1` (JSON in on stdin, JSON out on stdout).
 
+## Sync this folder
+
+On Home, open a folder's **…** menu and choose **Sync this folder**. PikPak Sync checks both the PC and
+PikPak for that folder's sync region. If you pick a subfolder that syncs with a larger folder, Home names
+the larger folder. A move may need both regions, and Home shows when a move has to wait. If a run is
+already active, the Windows watch task can pick up the queued request afterwards.
+
+While syncing is enabled, the watch task checks this PC every five minutes, even with the app closed.
+It aims to scan each eligible region about every 15 minutes and prioritizes folders that changed.
+Large or unreadable folders can take longer or fall back to full checks, as shown on Home. PikPak-only
+edits are found by a scheduled full check, **Sync now**, or **Sync this folder** for the relevant region.
+A PC edit that preserves both size and modification time can escape the inventory and the two-way comparison.
+
 ## What runs when
 
 | What | When | What it does |
 |---|---|---|
 | `PikPakMirror-Sync` (scheduled task) | **Every hour** by default, all day. Also 15 minutes after you log on. If the PC was off at the planned time it runs as soon as possible afterwards. Never two at once. | 1. Moves folders inside PikPak that you moved or renamed on the PC (nothing is uploaded again). 2. Two-way syncs each folder with its place in `PikPak/PC-Mirror/...` (folders already synced first, then new ones; encrypted folders first, then synced folders in priority order; a folder inside another right after it). 3. Once a day, deletes holding copies older than 30 days. 4. Warns you about the monthly limit and about failures. |
+| `PikPakMirror-Watch` (scheduled task) | Every five minutes, with an optional check five minutes after logon. | Reads local folder metadata, queues differences, and runs a two-way check of the affected regions when the sync engine is available. |
 
 The sync task is installed **switched off** by `Install.ps1`, so that testing never runs against your real
 folders by accident. You switch it on when you are ready (step 4 of *First-time setup*).
@@ -182,7 +196,7 @@ You need your PikPak **email and password** (the account must use email + passwo
    - sets up the encrypted remote. On a first install choose **b**: it generates a password and a salt and shows
      them **once**. Save **both** in your password manager **and** on paper, then type `SAVED`. Without them the
      encrypted folders can never be read again (see [RECOVERY.md](RECOVERY.md));
-   - registers the scheduled task `PikPakMirror-Sync` (switched off);
+   - registers the scheduled tasks `PikPakMirror-Sync` and `PikPakMirror-Watch` (switched off);
    - runs the one-time cleanup of the old version (step 5 of the installer, see *Cleaning up after the old
      version*);
    - creates the folder for deleted files (`LocalHolding` in the config, `D:\.pikpak-holding` on this PC) and
@@ -524,8 +538,10 @@ button, and carries on once the drive is back.) Press **Locate...** and pick the
 
 For a synced folder the box also has a tick box, ticked: **Also move it in PikPak** to the new place. That is a
 move inside PikPak, nothing is uploaded again. An encrypted folder is moved too: its place in PikPak follows its
-new path, and the next sync moves it there inside PikPak (still encrypted, nothing uploaded again).
-The first sync after Locate is a merge of both sides: only what is missing is copied.
+new path, and the first sync moves it there inside PikPak (still encrypted, nothing uploaded again).
+Confirming Locate saves the new path and requests an immediate sync of the located folder and any encrypted folders
+relinked with it. The first sync merges both sides, keeps both versions of conflicting files, and deletes nothing.
+If the sync cannot start right away, the merge waits for the next eligible run.
 
 ## Pause syncing
 
@@ -544,8 +560,8 @@ There are two kinds of small hidden ID file. Neither holds a secret.
 it. It holds only an ID and the folder's kind (`{"id","kind","set"}`), no path. This PC keeps a list of them in
 `id-index.json` in the state folder (`StateDir`, `%LOCALAPPDATA%\PikPakMirror` by default). That is how a folder
 you move or rename on the PC is moved inside PikPak instead of being uploaded again. In an encrypted folder it is
-encrypted like every other file. Don't delete them: a missing one is made again at the next sync, but a folder
-that lost its ID file and was moved at the same time is uploaded again instead of moved.
+encrypted like every other file. Don't delete it. A folder that loses its ID file and is moved at the same time
+may be uploaded again instead of moved.
 
 **`.pikpak-sync.json` / `.pikpak-encrypted.json`, at the top of a folder you added.** Every synced folder on
 Home has a hidden file `.pikpak-sync.json` at its top, and every encrypted folder has `.pikpak-encrypted.json`
@@ -553,8 +569,17 @@ Home has a hidden file `.pikpak-sync.json` at its top, and every encrypted folde
 (no place when the folder is inside an encrypted folder), and no secrets. The app uses it to
 recognise the folder after you move it, to notice a copy of a folder (two folders with the same ID: a box asks
 what to do, and **Give a new ID** is one of the choices), and to reconnect an encrypted folder from PikPak.
-It is synced like any file. Don't delete it: without it the app can't tell the folder after a move, and a new
-one has to be made. If you copy a folder, the copy comes with its file, which is how copies are noticed.
+Don't delete it. The app needs it to recognise the folder after a move. If you copy a folder, the copy comes
+with its file, which is how copies are noticed.
+
+When the folder next syncs, the app can restore a missing ID file of either kind from a verified copy on
+the PC or in PikPak, keeping the same ID. If both copies of `.pikpak-id` are gone, an inherited folder gets a
+fresh ID and a folder with an ID in the settings keeps that ID. If both copies of the top marker for a
+folder that has already synced on its own are gone, its sync stops until its identity is sorted out.
+
+Recovery can wait if the remaining copy is unavailable or can't be verified. If the app crashes after
+syncing the files or the PikPak folder is deleted during recovery, you may need the usual repair steps.
+A missing ID in a paused folder or one left out of the current sync can also mean a later move needs a reupload.
 
 ## Pause or stop
 
@@ -617,6 +642,7 @@ Only if you had **your own** rclone drive on `P:` or `Q:`, the cleanup stops it 
 
 ```
 Unregister-ScheduledTask -TaskName PikPakMirror-Sync -Confirm:$false
+Unregister-ScheduledTask -TaskName PikPakMirror-Watch -Confirm:$false
 ```
 
 If the app starts with Windows, turn that off first: **Settings**, **Start PikPak Sync when I sign in to

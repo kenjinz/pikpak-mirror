@@ -5,6 +5,22 @@ BeforeAll {
 }
 
 Describe 'Get-MirrorState' {
+    It 'round-trips the optional GuardedResync flag in pair state' {
+        $dir = Join-Path $TestDrive 'guarded-resync'
+        $state = New-MirrorState
+        $state.Pairs['Parent'] = @{ Seeded = $true }
+        $state.Pairs['Child'] = @{ ResyncPending = $true; GuardedResync = $true }
+        $state.Pairs['private:Vault'] = @{ GuardedResync = $false }
+        Save-MirrorState -StateDir $dir -State $state
+        $saved = Get-MirrorState -StateDir $dir
+        $saved.Pairs['Parent'].ContainsKey('GuardedResync') | Should -BeFalse
+        $saved.Pairs['Child'].GuardedResync | Should -BeOfType [bool]
+        $saved.Pairs['Child'].GuardedResync | Should -BeTrue
+        $saved.Pairs['Child'].ResyncPending | Should -BeTrue
+        $saved.Pairs['private:Vault'].GuardedResync | Should -BeOfType [bool]
+        $saved.Pairs['private:Vault'].GuardedResync | Should -BeFalse
+    }
+
     It 'returns defaults when no file' {
         $s = Get-MirrorState -StateDir (Join-Path $TestDrive 'nostate')
         $s.Month | Should -BeNullOrEmpty

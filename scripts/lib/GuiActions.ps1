@@ -422,7 +422,9 @@ function Invoke-GuiRequest {
             'migration.preview' { $fn = 'Invoke-GuiActionMigrationPreview' }
             'migration.run' { $fn = 'Invoke-GuiActionMigrationRun' }
             'sync.start' { $fn = 'Invoke-GuiActionSyncStart' }
+            'sync.startTargets' { $fn = 'Invoke-GuiActionSyncStartTargets' }
             'sync.repair' { $fn = 'Invoke-GuiActionSyncRepair' }
+            'sync.folder' { $fn = 'Invoke-GuiActionSyncFolder' }
             'cleanup' { $fn = 'Invoke-GuiActionCleanup' }
             'schedule.get' { $fn = 'Invoke-GuiActionScheduleGet' }
             'schedule.set' { $fn = 'Invoke-GuiActionScheduleSet' }
@@ -525,6 +527,7 @@ function Invoke-GuiActionStatus {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $cfg = $Ctx.Config
     $task = Get-GuiTaskInfo -TaskName 'PikPakMirror-Sync'
+    $watch = Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch'
     $about = Get-GuiAboutInfo -Config $cfg -Now $Ctx.Now
     # Drive letters of the synced folders whose drive is not there (an unplugged drive, not a moved folder).
     $missingDrives = @()
@@ -558,6 +561,7 @@ function Invoke-GuiActionStatus {
         NextRun      = $task.NextRun
         About        = @{ UsedBytes = $about['UsedBytes']; TotalBytes = $about['TotalBytes']; Error = $about['Error'] }
         ConfigErrors = @(Test-MirrorConfig -Config $cfg)
+        ChangeDetection = (Get-GuiChangeDetection -Config $cfg -SyncEnabled:$task.Enabled -WatchEnabled:$watch.Enabled -Now $Ctx.Now)
     }
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
@@ -654,8 +658,8 @@ function Get-GuiAddRefusal {
     # Plain-words reason why $Path cannot be added as -Kind ('pair' synced, 'private' encrypted), or $null when it
     # can (first match wins): a drive root; the same as, inside or around LocalHolding, StateDir or -RepoRoot (the
     # app's own folder); the same path as a stopped configured folder, a synced one or an encrypted one
-    # (-SamePrivateOk: an encrypted folder added as encrypted again is no refusal, Invoke-GuiActionPrivateAdd and
-    # private.restore then only confirm it again); inside a stopped folder. Every other nesting is allowed. Messages name PC paths: for the app only,
+    # (-SamePrivateOk lets private.restore keep an already configured private folder); inside a stopped folder.
+    # Every other nesting is allowed. Messages name PC paths: for the app only,
     # never for a log.
     param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][ValidateSet('pair', 'private')][string]$Kind, [string]$RepoRoot, [switch]$SamePrivateOk)
@@ -819,13 +823,146 @@ function Write-GuiRecordLog {
     }
 }
 
+function Invoke-GuiFolderChange {
+    param([hashtable]$Ctx, [scriptblock]$Change)
+    if (Test-GuiPreview $Ctx) { return (& $Change $Ctx) }
+    $stateDir = [string]$Ctx.Config.StateDir
+    $lock = Enter-MirrorLock -StateDir $stateDir
+    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
+    try {
+        $latest = Get-MirrorConfig -Path $Ctx.ConfigPath
+        if ([string]$latest.StateDir -ine $stateDir) {
+            throw (New-GuiException 'locked' 'The sync settings changed. Try again.')
+        }
+        $Ctx.Config = $latest
+        & $Change $Ctx
+    }
+    finally { Exit-MirrorLock -Handle $lock }
+}
+
+function Save-GuiFolderChange {
+    # Called inside the mirror lock, except in preview.
+    param([hashtable]$Ctx, [hashtable]$Raw, [string[]]$Pending, [switch]$ConfirmPrivate, [string[]]$ClearRemoteAcceptance)
+    $ErrorActionPreference = 'Stop'
+    if (Test-GuiPreview $Ctx) {
+        Save-GuiConfig -Ctx $Ctx -Config $Raw
+        return
+    }
+    if ($Pending.Count -gt 0 -or $ConfirmPrivate -or $ClearRemoteAcceptance.Count -gt 0) {
+        $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
+        foreach ($key in ($Pending | Select-Object -Unique)) {
+            if (-not $state.Pairs.ContainsKey($key)) { $state.Pairs[$key] = @{} }
+            $state.Pairs[$key]['ResyncPending'] = $true
+            $state.Pairs[$key]['GuardedResync'] = $true
+        }
+        foreach ($key in $ClearRemoteAcceptance) {
+            if ($state.Pairs.ContainsKey($key)) { $state.Pairs[$key].Remove('AcceptRemoteId') }
+        }
+        if ($Pending.Count -gt 0 -or $ClearRemoteAcceptance.Count -gt 0) {
+            Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state
+        }
+    }
+    Save-GuiConfig -Ctx $Ctx -Config $Raw
+    if ($ConfirmPrivate) {
+        $saved = Get-MirrorConfig -Path $Ctx.ConfigPath
+        $state.PrivateConfirmedHash = Get-PrivatePathsHash -Config $saved
+        Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state
+    }
+}
+
+function Get-GuiDeferredPendingKey {
+    param([hashtable]$TreeEntry)
+    $owner = Get-TreeRegionRoot -TreeEntry $TreeEntry
+    for ($t = $TreeEntry; -not [object]::ReferenceEquals($t, $owner); $t = $t.Parent) {
+        if ($t.Entry['Paused']) {
+            # The owner can run while this separate pause still excludes the branch. Give the deferred folder
+            # a boundary so its guard survives until that subtree can sync.
+            $TreeEntry.Entry['OwnRegion'] = $true
+            $owner = $TreeEntry
+            break
+        }
+    }
+    Get-GuiTreeStateKey -TreeEntry $owner
+}
+
+function Get-GuiPausedSyncReason {
+    param([hashtable]$TreeEntry)
+    $paused = $null
+    for ($t = $TreeEntry; $null -ne $t; $t = $t.Parent) {
+        if ($t.Entry['Paused']) { $paused = $t.Entry['Name'] }
+    }
+    "Syncs when '$paused' is resumed."
+}
+
+function Add-GuiSyncResult {
+    param([hashtable]$Result, [string[]]$Targets, [object[]]$Deferred, [switch]$Preview)
+    $Result['syncTargets'] = [string[]]@($Targets | Where-Object { $_ } | Select-Object -Unique)
+    $Result['syncDeferred'] = [object[]]@($Deferred | Where-Object { $_ })
+    if ($Preview) {
+        foreach ($key in $Result.syncTargets) {
+            $name = $key -creplace '^private:', ''
+            $Result.preview += "Would sync '$name' now (only this folder)."
+        }
+        foreach ($row in $Result.syncDeferred) {
+            $Result.preview += ("Would wait for the next sync: {0}. {1}" -f $row.name, $row.reason)
+        }
+        $Result['syncTargets'] = [string[]]@()
+    }
+    $Result
+}
+
 function Invoke-GuiActionFoldersAdd {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    Invoke-GuiFolderChange -Ctx $Ctx -Change { param($Context) Invoke-GuiFoldersAddSave -Ctx $Context }
+}
+
+function Get-GuiAddSyncPlan {
+    param([hashtable]$Before, [hashtable]$Raw, [hashtable]$Added, [object[]]$Records)
+    $tree = @(Get-TreeEntries -Config $Raw)
+    $addedTree = $tree | Where-Object { [object]::ReferenceEquals($_.Entry, $Added) } | Select-Object -First 1
+    $newEntries = @($Added) + @($Records | Where-Object { $_ })
+    $previous = @{}
+    foreach ($t in @(Get-TreeEntries -Config $Before)) { $previous[$t.Key] = $t }
+    $pending = New-Object System.Collections.Generic.List[string]
+    if (-not $addedTree.Paused -and $null -ne $addedTree.Parent -and $addedTree.Parent.Kind -eq $addedTree.Kind) {
+        $owner = Get-TreeRegionRoot -TreeEntry $previous[$addedTree.Parent.Key]
+        $Added['OwnRegion'] = $true
+        # The path is new, and every configured ancestor up to the former owner is active and inherits that
+        # region. The exact subtree exclusion is therefore new even if a broader global rule already covers it.
+        $pending.Add((Get-GuiTreeStateKey -TreeEntry $owner))
+    }
+
+    # Keep existing same-kind subregions independent if this Add would otherwise absorb them.
+    foreach ($t in $tree) {
+        if ($t.Stopped -or (Test-TreeRegionRoot -TreeEntry $t)) { continue }
+        $prior = $previous[$t.Key]
+        if ($null -ne $prior -and (Test-TreeRegionRoot -TreeEntry $prior)) { $t.Entry['OwnRegion'] = $true }
+    }
+
+    $targets = New-Object System.Collections.Generic.List[string]
+    $deferred = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $tree) {
+        if (-not ($newEntries | Where-Object { [object]::ReferenceEquals($_, $t.Entry) } | Select-Object -First 1)) { continue }
+        if ($t.Stopped) { continue }
+        if ($t.Paused) {
+            $deferred.Add(@{ name = [string]$t.Entry['Name']; reason = (Get-GuiPausedSyncReason -TreeEntry $t) })
+            $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+        }
+        elseif (Test-TreeRegionRoot -TreeEntry $t) {
+            $key = Get-GuiTreeStateKey -TreeEntry $t
+            $targets.Add($key)
+            $pending.Add($key)
+        }
+    }
+    @{ Targets = $targets.ToArray(); Deferred = $deferred.ToArray(); Pending = $pending.ToArray() }
+}
+
+function Invoke-GuiFoldersAddSave {
     param([Parameter(Mandatory)][hashtable]$Ctx)
     $p = Get-GuiPathArg $Ctx
     $enc = Get-GuiArg $Ctx 'encrypted' $false
     if ($enc -is [bool] -and $enc) {
-        # Add as an encrypted folder: every refusal of Invoke-GuiActionPrivateAdd applies. A folder that is already synced
-        # (or already encrypted) is changed with folders.convert, never silently from here.
+        # A folder that is already synced or encrypted is changed with folders.convert.
         $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind 'private' -RepoRoot $Ctx.RepoRoot
         if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
         # Inside a synced folder the files are already in PikPak, readable: the add from Settings (reviewed) has
@@ -843,14 +980,24 @@ function Invoke-GuiActionFoldersAdd {
         $raw0 = Get-RawMirrorConfig -Path $Ctx.ConfigPath
         $name = Resolve-GuiAddPrivateName -Ctx $Ctx -Raw $raw0 -Path $p -NewId $ident.NewId
         $records = @(Get-GuiAddRecords -Ctx $Ctx -Path $p -Kind 'private' -Id $ident.Id)
-        $probe = @{} + $raw0
-        $probe['PrivatePaths'] = @(@($raw0['PrivatePaths']) | Where-Object { $_ }) + @(@{ Path = $p; Name = $name })
-        $entries = @(Add-GuiRecordEntries -Raw $probe -Records $records)
-        $r = Invoke-GuiActionPrivateAdd -Ctx $Ctx -UseName $name -UseId $ident.Id -Records $entries
-        $now = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-        $out = @{ pairs = (Get-GuiPairList $now); encrypted = $true; saved = [bool]$r.saved }
-        if ($r.ContainsKey('preview')) { $out['preview'] = $r.preview }
-        if ($r.ContainsKey('privatePaths')) { $out['privatePaths'] = $r.privatePaths }
+        Assert-GuiNotSyncing $Ctx
+        Assert-GuiPrivateRemote $Ctx
+        $entry = @{ Path = $p; Name = $name; Id = $ident.Id }
+        $raw0['PrivatePaths'] = @(@($raw0['PrivatePaths']) | Where-Object { $_ }) + @($entry)
+        $entries = @(Add-GuiRecordEntries -Raw $raw0 -Records $records)
+        $plan = Get-GuiAddSyncPlan -Before $Ctx.Config -Raw $raw0 -Added $entry -Records $entries
+        Save-GuiFolderChange -Ctx $Ctx -Raw $raw0 -Pending $plan.Pending -ConfirmPrivate
+        $preview = Test-GuiPreview $Ctx
+        $out = @{ pairs = (Get-GuiPairList $raw0); encrypted = $true; saved = (-not $preview) }
+        if ($preview) {
+            $out['preview'] = @(("Would make {0} an encrypted folder (locked with your recovery key) as '{1}'." -f $p, $name))
+            $out['preview'] += @(Get-GuiRecordPreview -Entries $entries)
+            $out['preview'] += 'Would record that you confirmed the encrypted folders.'
+        }
+        else {
+            $out['privatePaths'] = @($raw0['PrivatePaths'] | Where-Object { $_ })
+            Write-GuiRecordLog -Ctx $Ctx -Raw $raw0 -Entries $entries
+        }
         if ($ident.NewId) {
             if (Test-GuiPreview $Ctx) { $out['preview'] = @($out['preview']) + @(('Would give {0} a new ID and rewrite its ID file.' -f $p), 'Would check PikPak first that this new place is free; if it is taken there, the next free name is used.') }
             else { Write-GuiEntryMarker -Ctx $Ctx -Kind 'private' -Name $name -Local $p -Id $ident.Id }
@@ -859,7 +1006,7 @@ function Invoke-GuiActionFoldersAdd {
             if (Test-GuiPreview $Ctx) { $out['preview'] = @($out['preview']) + @(('Would replace the ID in the ID file of {0} with the one in PikPak.' -f $p)) }
             else { Write-GuiEntryMarker -Ctx $Ctx -Kind 'private' -Name $name -Local $p -Id $ident.Id }
         }
-        return $out
+        return (Add-GuiSyncResult -Result $out -Targets $plan.Targets -Deferred $plan.Deferred -Preview:$preview)
     }
     $why = Get-GuiAddRefusal -Config $Ctx.Config -Path $p -Kind 'pair' -RepoRoot $Ctx.RepoRoot
     if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
@@ -876,19 +1023,23 @@ function Invoke-GuiActionFoldersAdd {
     # An encrypted folder recorded here needs the recovery key, and its confirmation after the save.
     $withPrivate = @($entries | Where-Object { -not $_.ContainsKey('Local') }).Count -gt 0
     if ($withPrivate) { Assert-GuiPrivateRemote $Ctx }
-    Save-GuiConfig -Ctx $Ctx -Config $raw
-    if (Test-GuiPreview $Ctx) {
+    $plan = Get-GuiAddSyncPlan -Before $Ctx.Config -Raw $raw -Added $pair -Records $entries
+    Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $plan.Pending -ConfirmPrivate:$withPrivate
+    $preview = Test-GuiPreview $Ctx
+    $out = @{ pairs = (Get-GuiPairList $raw); saved = (-not $preview) }
+    if ($preview) {
         $lines = @(("Would sync {0} as '{1}' (PikPak folder {2}/{3})." -f $pair.Local, $pair.Name, $raw['MirrorRoot'], $pair.Remote))
         if ($ident.NewId) { $lines += ('Would give {0} a new ID and rewrite its ID file.' -f $p); $lines += 'Would check PikPak first that this new place is free; if it is taken there, the next free name is used.' }
         elseif ($ident.Rewrite) { $lines += ('Would replace the ID in the ID file of {0} with the one in PikPak.' -f $p) }
         $lines += @(Get-GuiRecordPreview -Entries $entries)
         if ($withPrivate) { $lines += 'Would record that you confirmed the encrypted folders.' }
-        return @{ pairs = (Get-GuiPairList $raw); preview = $lines }
+        $out['preview'] = $lines
     }
-    if ($ident.NewId -or $ident.Rewrite) { Write-GuiEntryMarker -Ctx $Ctx -Kind 'pair' -Name $pair.Name -Local $p -Remote $pair.Remote -Id $ident.Id }
-    Write-GuiRecordLog -Ctx $Ctx -Raw $raw -Entries $entries
-    if ($withPrivate) { Save-GuiPrivateConfirmation $Ctx }
-    Get-GuiPairList (Get-RawMirrorConfig -Path $Ctx.ConfigPath)
+    else {
+        if ($ident.NewId -or $ident.Rewrite) { Write-GuiEntryMarker -Ctx $Ctx -Kind 'pair' -Name $pair.Name -Local $p -Remote $pair.Remote -Id $ident.Id }
+        Write-GuiRecordLog -Ctx $Ctx -Raw $raw -Entries $entries
+    }
+    Add-GuiSyncResult -Result $out -Targets $plan.Targets -Deferred $plan.Deferred -Preview:$preview
 }
 
 function Set-GuiFolderPaused {
@@ -1099,6 +1250,11 @@ function Get-GuiFolderDeletePlan {
     $protected = @($places | Where-Object { -not $covered.ContainsKey($_.Folder.StateKey) })
     foreach ($place in $protected) {
         $other = [string]$place.Raw
+        # A configured ancestor excludes the stopped subtree. Its marker is still protected during the purge check.
+        if ($raw.StartsWith($other + '/', [StringComparison]::Ordinal)) {
+            $otherKey = ConvertTo-PrefixKey $place.Folder.Local
+            if ($otherKey.Length -lt $tree.Key.Length -and $tree.Key.StartsWith($otherKey, [StringComparison]::Ordinal)) { continue }
+        }
         if ((Test-GuiSameRawPath $raw $other) -or $raw.StartsWith($other + '/', [StringComparison]::OrdinalIgnoreCase)) {
             throw (New-GuiException 'refused' 'Another configured folder shares or contains this PikPak location.')
         }
@@ -1337,6 +1493,11 @@ function Invoke-GuiActionFoldersStopInside {
 
 function Invoke-GuiActionFoldersStart {
     param([Parameter(Mandatory)][hashtable]$Ctx)
+    Invoke-GuiFolderChange -Ctx $Ctx -Change { param($Context) Invoke-GuiFoldersStartSave -Ctx $Context }
+}
+
+function Invoke-GuiFoldersStartSave {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
     $sel = Get-GuiFolderSelection $Ctx
     $all = $false
     $av = Get-GuiArg $Ctx 'all' $false
@@ -1353,44 +1514,47 @@ function Invoke-GuiActionFoldersStart {
     }
     $names = [string[]]@($targets | ForEach-Object { [string]$_.Entry['Name'] })
 
-    # The config after Start (expanded, entries cloned): every folder that was stopped and then syncs on its own (a
-    # region root) gets ResyncPending, so its first sync is a merge. A same-kind folder inside a syncing one needs
-    # none: its parent's filter changes, so the parent resyncs.
-    $newCfg = @{} + $Ctx.Config
-    foreach ($k in 'Pairs', 'PrivatePaths') {
-        $newCfg[$k] = @(@($Ctx.Config[$k]) | Where-Object { $_ } | ForEach-Object { @{} + $_ })
-    }
-    Set-GuiRawStopped -Raw $newCfg -Trees $targets -Stopped $false
-    $wasStopped = @{}
-    foreach ($t in @(Get-TreeEntries -Config $Ctx.Config)) { if ($t.Stopped) { $wasStopped[$t.Kind + '|' + $t.Key] = $true } }
-    $resync = @()
-    foreach ($t in @(Get-TreeEntries -Config $newCfg)) {
-        if ($wasStopped.ContainsKey($t.Kind + '|' + $t.Key) -and (Test-TreeRegionRoot -TreeEntry $t)) { $resync += (Get-GuiTreeStateKey -TreeEntry $t) }
-    }
-
     $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
     Set-GuiRawStopped -Raw $raw -Trees $targets -Stopped $false
-    if (Test-GuiPreview $Ctx) {
-        Save-GuiConfig -Ctx $Ctx -Config $raw
-        $lines = [string[]]@($names | ForEach-Object { "Would start '{0}'. Its first sync merges both sides and deletes nothing." -f $_ })
-        return @{ saved = $false; preview = $lines }
+    $previous = @{}
+    foreach ($t in @(Get-TreeEntries -Config $Ctx.Config)) { $previous[$t.Key] = $t }
+    $started = @{}
+    foreach ($t in $targets) { $started[$t.Key] = $true }
+    $after = @(Get-TreeEntries -Config $raw)
+    foreach ($t in $after) {
+        if (-not $started.ContainsKey($t.Key) -or $t.Stopped -or $t.Paused -or $null -eq $t.Parent -or
+            $t.Parent.Kind -ne $t.Kind) { continue }
+        # Start all inherits a child into a same-kind parent started by that action. An already-owned
+        # child keeps its boundary even when the parent starts alongside it.
+        if (-not $all -or -not $previous[$t.Parent.Key].Stopped) { $t.Entry['OwnRegion'] = $true }
     }
-    # The state first, then the config, both under the sync lock: when either fails the folder stays stopped, and a
-    # run never sees the folder started without its resync mark.
-    $lock = Enter-MirrorLock -StateDir $Ctx.Config.StateDir
-    if ($null -eq $lock) { throw (New-GuiException 'locked' 'A sync is running right now. Try again when it has finished.') }
-    try {
-        $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
-        $changed = $false
-        foreach ($k in $resync) {
-            $ps = $state.Pairs[$k]
-            if ($null -ne $ps) { $ps['ResyncPending'] = $true; $changed = $true }
+
+    $syncKeys = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.List[string]
+    $deferred = New-Object System.Collections.Generic.List[object]
+    foreach ($t in ($after | Sort-Object { $_.Key.Length })) {
+        if ($t.Stopped -or -not $previous[$t.Key].Stopped) { continue }
+        $isRoot = Test-TreeRegionRoot -TreeEntry $t
+        if ($t.Paused) {
+            if ($isRoot -or $started.ContainsKey($t.Key) -or $t.Entry['Paused']) {
+                $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+                $deferred.Add(@{ name = [string]$t.Entry['Name']; reason = (Get-GuiPausedSyncReason -TreeEntry $t) })
+            }
         }
-        if ($changed) { Save-MirrorState -StateDir $Ctx.Config.StateDir -State $state }
-        Save-GuiConfig -Ctx $Ctx -Config $raw
+        elseif ($isRoot) {
+            $key = Get-GuiTreeStateKey -TreeEntry $t
+            $syncKeys.Add($key)
+            $pending.Add($key)
+        }
     }
-    finally { Exit-MirrorLock -Handle $lock }
-    @{ saved = $true; started = $names }
+    Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pending.ToArray()
+    $preview = Test-GuiPreview $Ctx
+    $out = @{ saved = (-not $preview) }
+    if ($preview) {
+        $out['preview'] = @($names | ForEach-Object { "Would start '{0}'. Its first sync merges both sides and deletes nothing." -f $_ })
+    }
+    else { $out['started'] = $names }
+    Add-GuiSyncResult -Result $out -Targets $syncKeys.ToArray() -Deferred $deferred.ToArray() -Preview:$preview
 }
 
 function Invoke-GuiActionFoldersForget {
@@ -1807,64 +1971,6 @@ function Save-GuiPrivateConfirmation {
     if (-not (Save-PrivateConfirmation -Config $saved)) {
         throw (New-GuiException 'locked' "Your encrypted folders were saved, but a sync started at the same moment, so they couldn't be confirmed yet. Try again when it has finished.")
     }
-}
-
-function Invoke-GuiActionPrivateAdd {
-    # The encrypted branch of folders.add (private.add is no longer an action of its own: it skipped the scan for
-    # set-up subfolders). -UseName / -UseId: the name and ID folders.add chose; without them the folder is named
-    # after its leaf.
-    # -Records: raw config entries folders.add records with the folder (set-up subfolders of the other kind), saved
-    # in the same save.
-    param([Parameter(Mandatory)][hashtable]$Ctx, [string]$UseName, [string]$UseId, [object[]]$Records)
-    $cfg = $Ctx.Config
-    $p = Get-GuiPathArg $Ctx
-    if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw (New-GuiException 'not-found' ("The folder {0} wasn't found." -f $p)) }
-    Assert-GuiNotSyncing $Ctx
-    $why = Get-GuiAddRefusal -Config $cfg -Path $p -Kind 'private' -RepoRoot $Ctx.RepoRoot -SamePrivateOk
-    if ($null -ne $why) { throw (New-GuiException 'refused' $why) }
-    $already = (@(@($cfg['PrivatePaths']) | Where-Object { $_ -and (Get-GuiFolderRelation $p ([string]$_.Path)) -eq 'same' }).Count -gt 0)
-    Assert-GuiPrivateRemote $Ctx
-
-    $raw = Get-RawMirrorConfig -Path $Ctx.ConfigPath
-    $preview = @()
-    $name = $null
-    $rewriteMarker = $false
-    if (-not $already) {
-        $name = $UseName
-        if ([string]::IsNullOrWhiteSpace($name)) { $name = New-ConversionPrivateName -Config $raw -Path $p }
-        $entry = @{ Path = $p; Name = $name }
-        $newEntryId = $UseId
-        $rewriteMarker = $false
-        if ([string]::IsNullOrWhiteSpace($newEntryId)) {
-            # As folders.add: a valid encrypted marker id that no configured folder uses, else a new one. A synced
-            # folder's ID file is not taken over: the folder gets a new id and its ID file is rewritten encrypted.
-            $m = Read-GuiValidMarker -Path $p
-            if ($null -ne $m -and (Get-GuiMarkerKind $m) -eq 'encrypted' -and $null -eq (Find-GuiFolderById -Config $cfg -Id ([string]$m.Id))) { $newEntryId = [string]$m.Id }
-            else {
-                $newEntryId = New-FolderId
-                if ($null -ne $m -and (Get-GuiMarkerKind $m) -ne 'encrypted') {
-                    $rewriteMarker = $true
-                    $preview += ('Would give {0} a new ID: its ID file says it was synced normally.' -f $p)
-                }
-            }
-        }
-        $entry['Id'] = $newEntryId
-        $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + @($entry)
-        $preview += ("Would make {0} an encrypted folder (locked with your recovery key) as '{1}'." -f $p, $name)
-        $recs = @($Records | Where-Object { $_ })
-        foreach ($e in $recs) {
-            if ($e.ContainsKey('Local')) { $raw['Pairs'] = @(@($raw['Pairs']) | Where-Object { $_ }) + @($e) }
-            else { $raw['PrivatePaths'] = @(@($raw['PrivatePaths']) | Where-Object { $_ }) + @($e) }
-        }
-        $preview += @(Get-GuiRecordPreview -Entries $recs)
-    }
-    $preview += 'Would record that you confirmed the encrypted folders.'
-    Save-GuiConfig -Ctx $Ctx -Config $raw
-    if (Test-GuiPreview $Ctx) { return @{ saved = $false; preview = $preview } }
-    if ($rewriteMarker) { Write-GuiEntryMarker -Ctx $Ctx -Kind 'private' -Name $name -Local $p -Id $newEntryId }
-    if (-not $already) { Write-GuiRecordLog -Ctx $Ctx -Raw $raw -Entries @($Records | Where-Object { $_ }) }
-    Save-GuiPrivateConfirmation $Ctx
-    @{ saved = $true; privatePaths = @(@((Get-RawMirrorConfig -Path $Ctx.ConfigPath)['PrivatePaths']) | Where-Object { $_ }) }
 }
 
 # ===== Actions: choose and change a folder's kind ===================================================
@@ -2479,6 +2585,12 @@ function Invoke-GuiActionFoldersLocateReview {
 }
 
 function Invoke-GuiActionFoldersLocate {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    Assert-GuiNotSyncing $Ctx
+    Invoke-GuiFolderChange -Ctx $Ctx -Change { param($Context) Invoke-GuiFoldersLocateSave -Ctx $Context }
+}
+
+function Invoke-GuiFoldersLocateSave {
     # Points a folder (and the encrypted folders that moved with it) at its new path; with movePikpak a synced
     # folder's PikPak copy is moved to its new path-derived place first. One config save.
     param([Parameter(Mandatory)][hashtable]$Ctx)
@@ -2495,7 +2607,6 @@ function Invoke-GuiActionFoldersLocate {
         throw (New-GuiException 'refused' 'This folder has no ID. Confirm to use it anyway.')
     }
     $also = @(Get-GuiAlsoLocate -Ctx $Ctx)
-    Assert-GuiNotSyncing $Ctx
     $isPair = ($sel.Key -eq 'Pairs')
     $newRemote = $null
     $mv = Get-GuiArg $Ctx 'movePikpak' $false
@@ -2506,8 +2617,60 @@ function Invoke-GuiActionFoldersLocate {
     if ($isPair) { $entry['Local'] = $p } else { $entry['Path'] = $p }
     if ($null -ne $newRemote) { $entry['Remote'] = $newRemote }
     foreach ($a in $also) { (Get-GuiRawEntry -Raw $raw -Sel @{ Key = 'PrivatePaths'; Name = $a.Name })['Path'] = $a.Path }
-    $pathChanged = (-not $isPair) -or ($also.Count -gt 0)
+    $confirmPrivate = (-not $isPair) -or ($also.Count -gt 0)
     $cfg = $Ctx.Config
+    $locatedKeys = @([string]$sel.Folder.StateKey) + @($also | ForEach-Object { 'private:' + [string]$_.Name })
+    $deferSync = Get-GuiArg $Ctx 'deferSync' $false
+    $deferSync = ($deferSync -is [bool] -and $deferSync)
+    $tree = @(Get-TreeEntries -Config $raw)
+    if (-not $deferSync) {
+        $priorRoots = @{}
+        foreach ($t in (Get-TreeEntries -Config $cfg)) {
+            if (Test-TreeRegionRoot -TreeEntry $t) { $priorRoots[$t.Key] = $true }
+        }
+        # Keep prior roots under the new locations independent so a targeted merge excludes them.
+        foreach ($t in $tree) {
+            if ($t.Stopped -or -not $priorRoots.ContainsKey($t.Key) -or
+                (Get-GuiTreeStateKey -TreeEntry $t) -in $locatedKeys -or (Test-TreeRegionRoot -TreeEntry $t)) { continue }
+            for ($ancestor = $t.Parent; $null -ne $ancestor; $ancestor = $ancestor.Parent) {
+                if ((Get-GuiTreeStateKey -TreeEntry $ancestor) -in $locatedKeys) {
+                    $t.Entry['OwnRegion'] = $true
+                    break
+                }
+            }
+        }
+        # Resolve ancestors first so a relocated child can inherit a boundary created for its relocated parent.
+        $tree = @($tree | Sort-Object { $_.Key.Length })
+    }
+    $pending = New-Object System.Collections.Generic.List[string]
+    $targets = New-Object System.Collections.Generic.List[string]
+    $deferred = New-Object System.Collections.Generic.List[object]
+    foreach ($t in $tree) {
+        $key = Get-GuiTreeStateKey -TreeEntry $t
+        if ($t.Stopped -or $key -notin $locatedKeys) { continue }
+        if ($deferSync) {
+            $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+            continue
+        }
+        if ($t.Paused) {
+            $pending.Add((Get-GuiDeferredPendingKey -TreeEntry $t))
+            $deferred.Add(@{ name = [string]$t.Entry['Name']; reason = (Get-GuiPausedSyncReason -TreeEntry $t) })
+            continue
+        }
+        $ownerKey = Get-GuiTreeStateKey -TreeEntry (Get-TreeRegionRoot -TreeEntry $t)
+        if ($ownerKey -notin $locatedKeys) {
+            # The owner's exclusion changes. Keep its guarded merge pending for a full run.
+            $t.Entry['OwnRegion'] = $true
+            $pending.Add($ownerKey)
+            $ownerKey = $key
+        }
+        $pending.Add($ownerKey)
+        $targets.Add($ownerKey)
+    }
+    $pendingKeys = $pending.ToArray()
+    $acceptanceKeys = @($locatedKeys + $pendingKeys + @($locatedKeys | ForEach-Object {
+        Get-GuiRegionStateKey -Ctx $Ctx -StateKey $_
+    }) | Select-Object -Unique)
     $oldPlace = $null; $newPlace = $null
     if ($null -ne $newRemote) {
         $oldPlace = Join-RemotePath ([string]$cfg.Remote) @([string]$cfg.MirrorRoot, [string]$sel.Folder.Remote)
@@ -2516,11 +2679,11 @@ function Invoke-GuiActionFoldersLocate {
 
     if (Test-GuiPreview $Ctx) {
         Save-GuiConfig -Ctx $Ctx -Config $raw
-        $lines = @(("Would use {0} for '{1}' from now on (was {2}). The next sync merges both sides and deletes nothing." -f $p, $sel.Name, $sel.Folder.Local))
+        $lines = @(("Would use {0} for '{1}' from now on (was {2}). The first sync merges both sides and deletes nothing." -f $p, $sel.Name, $sel.Folder.Local))
         if ($null -ne $newPlace) { $lines += ('Would move it in PikPak from {0} to {1} (moved inside PikPak, nothing is uploaded).' -f $oldPlace, $newPlace) }
         foreach ($a in $also) { $lines += ("Would use {0} for '{1}' too." -f $a.Path, $a.Name) }
         if ($match.Match -eq 'none') { $lines += ("Would give the folder the ID of '{0}'." -f $sel.Name) }
-        return @{ saved = $false; preview = [string[]]$lines }
+        return (Add-GuiSyncResult -Result @{ saved = $false; preview = [string[]]$lines } -Targets $targets.ToArray() -Deferred $deferred.ToArray() -Preview)
     }
     if ($null -ne $newPlace) {
         # The settings must be valid before anything moves in PikPak.
@@ -2529,7 +2692,7 @@ function Invoke-GuiActionFoldersLocate {
         Move-GuiPairInPikPak -Ctx $Ctx -From $oldPlace -To $newPlace
         Write-GuiLog $cfg ("Locate: moved '{0}' in PikPak from {1} to {2}" -f $sel.Name, $oldPlace, $newPlace)
         # The folder moved in PikPak: when the settings can't be saved, it goes back, or the owner is told where it is.
-        try { Save-GuiConfig -Ctx $Ctx -Config $raw }
+        try { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pendingKeys -ClearRemoteAcceptance $acceptanceKeys }
         catch {
             $saveErr = $_
             $reason = Get-GuiErrorMessage $_.Exception
@@ -2546,16 +2709,28 @@ function Invoke-GuiActionFoldersLocate {
             throw (New-GuiException 'internal' ("The folder was moved in PikPak to {0}, but the settings couldn't be saved: {1}. Run Locate again and untick the move box." -f $newPlace, $reasonText))
         }
     }
-    else { Save-GuiConfig -Ctx $Ctx -Config $raw }
-    if ($pathChanged) { Save-GuiPrivateConfirmation $Ctx }
-    Clear-GuiAcceptRemoteId -Ctx $Ctx -StateKeys (@([string]$sel.Folder.StateKey) + @($also | ForEach-Object { 'private:' + [string]$_.Name }))
+    else { Save-GuiFolderChange -Ctx $Ctx -Raw $raw -Pending $pendingKeys -ClearRemoteAcceptance $acceptanceKeys }
+    $Ctx.Config = Get-MirrorConfig -Path $Ctx.ConfigPath
     $id = [string]$sel.Folder.Id
     if ($match.Match -eq 'none' -and -not [string]::IsNullOrEmpty($id)) {
         Write-GuiEntryMarker -Ctx $Ctx -Kind ([string]$sel.Folder.Kind) -Name $sel.Name -Local $p -Remote ([string]$entry['Remote']) -Id $id
     }
+    $state = Get-MirrorState -StateDir $cfg.StateDir
+    if ($confirmPrivate) { $state.PrivateConfirmedHash = Get-PrivatePathsHash -Config $Ctx.Config }
+    if ($null -ne $state.LastRunInfo) {
+        $state.LastRunInfo['Issues'] = @($state.LastRunInfo['Issues'] | Where-Object {
+            if ($null -eq $_) { return $false }
+            if ($_['Kind'] -ne 'folder-missing') { return $true }
+            $key = [string]$_['Pair']
+            if ($_['Private']) { $key = 'private:' + $key }
+            $key -notin $locatedKeys
+        })
+    }
+    foreach ($key in $locatedKeys) { $state.Notified.Remove($key + '|folder-missing') }
+    Save-MirrorState -StateDir $cfg.StateDir -State $state
     $out = @{ saved = $true; path = $p }
     if ($isPair) { $out['remote'] = [string]$entry['Remote'] }
-    $out
+    Add-GuiSyncResult -Result $out -Targets $targets.ToArray() -Deferred $deferred.ToArray()
 }
 
 # ----- folders.adopt / folders.newId -----------------------------------------------------------------
@@ -2747,6 +2922,90 @@ function Invoke-GuiActionSyncStart {
     @{ started = $true }
 }
 
+function Invoke-GuiActionSyncStartTargets {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $keys = $Ctx.Args['keys']
+    if ($keys -isnot [array] -or $keys.Count -eq 0) {
+        throw (New-GuiException 'bad-request' 'First sync needs a nonempty array of folder keys.')
+    }
+    $unique = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $requested = New-Object System.Collections.Generic.List[string]
+    foreach ($key in $keys) {
+        if ($key -isnot [string] -or [string]::IsNullOrWhiteSpace($key) -or $key.IndexOf([char]0) -ge 0) {
+            throw (New-GuiException 'bad-request' 'Every first-sync folder key must be a nonempty string.')
+        }
+        if ($unique.Add($key)) { $requested.Add($key) }
+    }
+    if ($requested.Count -gt 100) {
+        return @{ started = $false; dropped = [object[]]@(); syncDeferred = [object[]]@(
+            foreach ($key in $requested) { @{ name = $key; reason = 'Too many folders at once. They sync with the next run.' } }
+        ) }
+    }
+
+    try { $Ctx.Config = Get-MirrorConfig -Path $Ctx.ConfigPath }
+    catch { throw (New-GuiException 'config-invalid' "Your saved settings couldn't be read. Check Settings before syncing.") }
+    $configErrors = @(Test-MirrorConfig -Config $Ctx.Config)
+    if ($configErrors.Count -gt 0) { throw (New-GuiException 'config-invalid' ($configErrors -join ' ')) }
+
+    $state = Get-MirrorState -StateDir $Ctx.Config.StateDir
+    $entries = @{}
+    foreach ($entry in @(Get-TreeEntries -Config $Ctx.Config)) {
+        $entries[(Get-GuiTreeStateKey -TreeEntry $entry)] = $entry
+    }
+    $targets = New-Object System.Collections.Generic.List[string]
+    $preview = New-Object System.Collections.Generic.List[string]
+    $dropped = New-Object System.Collections.Generic.List[object]
+    foreach ($key in $requested) {
+        $entry = $entries[$key]
+        $prior = $state.Pairs[$key]
+        $reason = $null
+        if ($null -eq $entry) { $reason = 'The folder is no longer set up.' }
+        elseif ($entry.Stopped) { $reason = 'The folder is stopped.' }
+        elseif ($entry.Paused) { $reason = Get-GuiPausedSyncReason -TreeEntry $entry }
+        elseif (-not (Test-TreeRegionRoot -TreeEntry $entry)) { $reason = 'An enclosing folder now syncs it.' }
+        elseif ($null -ne $prior -and $prior['Seeded'] -and -not ($prior['ResyncPending'] -or $prior['GuardedResync'])) {
+            $reason = 'The folder is no longer waiting for first sync.'
+        }
+        if ($reason) { $dropped.Add(@{ key = $key; reason = $reason }); continue }
+        $targets.Add((Get-GuiTreeStateKey -TreeEntry $entry))
+        $preview.Add(("Would sync '{0}' now (only this folder)." -f $entry.Entry['Name']))
+    }
+    $out = @{ started = $false; dropped = [object[]]$dropped.ToArray() }
+    if ($targets.Count -eq 0) { return $out }
+    if ([string]$Ctx.Config.Layout -cne 'tree') {
+        throw (New-GuiException 'refused' 'PikPak needs to be reorganised before these folders can sync.')
+    }
+
+    $task = Get-GuiExistingTask 'PikPakMirror-Sync'
+    if (-not $task.Enabled) {
+        throw (New-GuiException 'refused' 'Syncing is paused. These folders will sync when you turn it back on in Settings.')
+    }
+    try {
+        Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'sync'
+        Assert-GuiLockFree -Ctx $Ctx
+    }
+    catch {
+        $code = Get-GuiErrorCode $_.Exception
+        if ($null -eq $code) { throw }
+        $message = (Get-GuiErrorMessage $_.Exception) + ' The folders will sync with the next run.'
+        throw (New-GuiException $code $message)
+    }
+    if (Test-GuiPreview $Ctx) {
+        $out['preview'] = [string[]]$preview.ToArray()
+        return $out
+    }
+
+    $json = ConvertTo-Json -InputObject ($targets.ToArray()) -Compress
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+    $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
+    $cfgFull = [IO.Path]::GetFullPath($Ctx.ConfigPath)
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) +
+        ' -FirstSyncKeys ' + (ConvertTo-ProcessArgument $encoded)
+    Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line
+    $out['started'] = $true
+    $out
+}
+
 function Assert-GuiLockFree {
     # A sync or the migration holds the sync lock: starting the scheduled task now would only make it skip its run.
     # Takes the lock for an instant and gives it back (Test-SyncRunning cannot see the migration, which runs in the
@@ -2779,6 +3038,47 @@ function Invoke-GuiActionCleanup {
     $out = @{ done = [bool]$res.Done; messages = [string[]]$messages }
     if ($isPreview) { $out['preview'] = [string[]]$messages }
     $out
+}
+
+function Invoke-GuiActionSyncFolder {
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $path = Get-GuiPathArg $Ctx
+    $target = Resolve-TargetRegion -Config $Ctx.Config -Path $path
+    if ($target.Refusal) { throw (New-GuiException $target.Refusal.Code $target.Refusal.Message) }
+    $task = Get-GuiExistingTask 'PikPakMirror-Sync'
+    if (-not $task.Enabled) { throw (New-GuiException 'refused' 'Syncing is paused. Turn it back on in Settings first.') }
+    Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'sync this folder'
+    $canQueue = (Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch').Enabled
+    $busy = $false
+    try { Assert-GuiLockFree -Ctx $Ctx }
+    catch {
+        if (-not $canQueue -or (Get-GuiErrorCode $_.Exception) -ne 'locked') { throw }
+        $busy = $true
+    }
+
+    $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
+    $cfgFull = [IO.Path]::GetFullPath($Ctx.ConfigPath)
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath $cfgFull) +
+        ' -TargetPath ' + (ConvertTo-ProcessArgument $path) + ' -Targets ' + (ConvertTo-ProcessArgument $target.StateKey)
+    if (Test-GuiPreview $Ctx) {
+        if ($busy) { return @{ started = $false; preview = @(("Would queue '{0}' for sync." -f $target.Name)) } }
+        return @{ started = $false; preview = @(("Would sync '{0}': conhost.exe {1}" -f $target.Name, $line)) }
+    }
+    try {
+        $null = Invoke-QueueUpdate -StateDir $Ctx.Config.StateDir -Action {
+            param($queued)
+            Add-TargetWork -Queue $queued -StateKey $target.StateKey -Source manual -Now $Ctx.Now -Manual -Path $path
+        }
+    }
+    catch { throw (New-GuiException 'refused' 'The folder sync request could not be saved. Try again.') }
+    $scope = @{ name = $target.Name; private = $target.Private; partOf = $target.PartOf }
+    if ($busy) { return @{ started = $false; queued = $true; scope = $scope } }
+    try { Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line }
+    catch {
+        if (-not $canQueue) { throw (New-GuiException 'refused' 'The folder sync could not start. Try again.') }
+        return @{ started = $false; queued = $true; scope = $scope }
+    }
+    @{ started = $true; scope = $scope }
 }
 
 function Invoke-GuiActionSyncRepair {
@@ -3266,7 +3566,12 @@ function Invoke-GuiActionScheduleSet {
         if ($isPreview) {
             if ([bool]$paused) { $preview += 'Would pause syncing (disable PikPakMirror-Sync).' } else { $preview += 'Would turn syncing back on (enable PikPakMirror-Sync).' }
         }
-        else { Set-GuiTaskEnabled -TaskName 'PikPakMirror-Sync' -Enabled (-not [bool]$paused) }
+        else {
+            Set-GuiTaskEnabled -TaskName 'PikPakMirror-Sync' -Enabled (-not [bool]$paused)
+            if ((Get-GuiTaskInfo -TaskName 'PikPakMirror-Watch').Exists) {
+                Set-GuiTaskEnabled -TaskName 'PikPakMirror-Watch' -Enabled (-not [bool]$paused)
+            }
+        }
     }
     $res = Get-GuiSchedule -Ctx $Ctx -Config $effective
     if ($isPreview) { $res['preview'] = $preview }

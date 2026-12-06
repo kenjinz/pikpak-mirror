@@ -230,7 +230,10 @@ function Update-DirectoryIds {
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Listings,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
-        [object[]]$Entries
+        [object[]]$Entries,
+        [hashtable]$MarkerSnapshot,
+        [hashtable]$OutsideKeepers,
+        [switch]$PlanOnly
     )
     if (-not $PSBoundParameters.ContainsKey('Entries')) { $Entries = @(Get-TreeEntries -Config $Config) }
     $Entries = @($Entries | Where-Object { $null -ne $_ })
@@ -269,7 +272,8 @@ function Update-DirectoryIds {
             $path = $local
             if ($rel -ne '') { $path = [IO.Path]::Combine($local, $rel) }
             $key = ConvertTo-PrefixKey $path
-            $file = Read-DirectoryId -Path $path
+            $file = if ($null -ne $MarkerSnapshot) { $MarkerSnapshot[$key].Marker }
+                    else { Read-DirectoryId -Path $path }
             $pre = $null
             if ($null -ne $file) { $pre = [string]$file.Id }
             $isRoot = ($rel -eq '')
@@ -395,6 +399,14 @@ function Update-DirectoryIds {
     # Keepers: an ID is decided after the IDs of its holders' ancestors, so a copied folder is settled before the
     # directories under it.
     $renewed = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $OutsideKeepers) {
+        foreach ($it in $items) {
+            if ($it.Id -and $OutsideKeepers.ContainsKey($it.Id)) {
+                $it.Renew = $true
+                $renewed.Add($it.Key)
+            }
+        }
+    }
     $state = New-OrdinalTable   # ID -> 'deciding' | 'done'
     $decide = $null
     $decide = {
@@ -443,7 +455,9 @@ function Update-DirectoryIds {
         $id = $it.Id
         $new = (-not $it.Existed)
         if ($null -eq $id -or $it.Renew) { $id = New-FolderId; $new = $true; $it.Minted = $true }
-        try { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.SetUp | Out-Null }
+        try {
+            if (-not $PlanOnly) { Write-DirectoryId -Path $it.Path -Id $id -Kind $it.Kind -Set $it.SetUp | Out-Null }
+        }
         catch {
             $problems.Add(@{ StateKey = $it.StateKey; Path = $it.Path; Id = $id; Kind = 'folder-duplicate-id'; Encrypted = [bool]$it.Encrypted; Message = ('Could not write the folder ID in {0}.' -f $it.Path) })
             continue
@@ -470,6 +484,284 @@ function Update-DirectoryIds {
             })
     }
     @{ Dirs = $dirs.ToArray(); Problems = $problems.ToArray(); BlockedPaths = $blockedPaths.ToArray() }
+}
+
+function Read-TargetIdSnapshot {
+    param([string]$Path)
+    $file = Join-Path $Path (Get-DirectoryIdFileName)
+    try {
+        $attr = [IO.File]::GetAttributes($file)
+        if ($attr -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+            throw 'A directory ID file is not a regular file.'
+        }
+        $bytes = [IO.File]::ReadAllBytes($file)
+    }
+    catch [IO.FileNotFoundException] { return @{ File = $file; Marker = $null; Bytes = $null } }
+    $text = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)
+    $marker = ConvertFrom-DirectoryIdText -Text $text
+    if ($null -eq $marker -or -not $marker.Kind) { throw 'A directory ID file could not be validated.' }
+    @{ File = $file; Marker = $marker; Bytes = $bytes; Attributes = $attr }
+}
+
+function Test-LocalIndexedMarkerPath {
+    param([string]$Path)
+    # Index files can be stale or tampered with. Refuse UNC/device paths, mapped network drives, and junctions
+    # before opening a marker. Walk ancestors from the drive outward so a link cannot redirect the next check.
+    if ($Path -notmatch '^[A-Za-z]:\\' -or $Path.Substring(2) -match '[%:*?"<>|]' -or
+        (ConvertTo-MirrorPath $Path) -cne $Path) { return $false }
+    $root = [IO.Path]::GetPathRoot($Path)
+    $drive = New-Object IO.DriveInfo $root
+    if ($drive.DriveType -notin @([IO.DriveType]::Fixed, [IO.DriveType]::Removable, [IO.DriveType]::Ram)) { return $false }
+    $current = $root
+    foreach ($segment in @($Path.Substring($root.Length).Split('\') | Where-Object { $_ })) {
+        $current = Join-Path $current $segment
+        $attr = [IO.File]::GetAttributes($current)
+        if (-not ($attr -band [IO.FileAttributes]::Directory) -or ($attr -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    }
+    $true
+}
+
+function Get-FirstRootRelocation {
+    # Verify one indexed, configured root before moving it across sync regions. No tree search or marker writes.
+    param([hashtable]$Config, [hashtable]$Region, [hashtable]$Index, [string]$LogFile)
+    $id = ([string]$Region.Id).ToLowerInvariant()
+    $old = $Index[$id]
+    $from = [string]$old.Path
+    $to = [string]$Region.Local
+    try {
+        if ($old.Kind -cne $Region.Kind -or $from -notmatch '^[A-Za-z]:\\[^\\]' -or
+            $from.Substring(2) -match '[%:*?"<>|]|\.pikpak-move-' -or (ConvertTo-MirrorPath $from) -cne $from -or
+            (Test-ReconcilePathsOverlap -A $from -B $to)) { return }
+        if (-not (Test-LocalIndexedMarkerPath -Path ([IO.Path]::GetDirectoryName($from))) -or
+            -not (Test-LocalIndexedMarkerPath -Path $to) -or (Test-Path -LiteralPath $from -ErrorAction Stop)) { return }
+        $local = (Read-TargetIdSnapshot -Path $to).Marker
+        if ($null -eq $local -or $local.Id -cne $id -or $local.Kind -cne $Region.Kind) { return }
+
+        $entries = @(Get-TreeEntries -Config $Config)
+        $fromKey = ConvertTo-PrefixKey $from
+        $toKey = ConvertTo-PrefixKey $to
+        $toFlags = Get-PlaceFlags -Config $Config -Path $to -Entries $entries
+        foreach ($record in $Index.GetEnumerator()) {
+            $recordKey = ConvertTo-PrefixKey ([string]$record.Value.Path)
+            if ($recordKey.StartsWith($fromKey, [StringComparison]::Ordinal) -and
+                (-not ([string]$record.Value.Flags).StartsWith([string]$old.Flags, [StringComparison]::Ordinal) -or
+                    ($recordKey -ceq $fromKey -and $record.Key -cne $id))) { return }
+        }
+        foreach ($entry in $entries) {
+            if ($entry.Key.StartsWith($fromKey, [StringComparison]::Ordinal) -or
+                (($entry.Stopped -or $entry.Paused) -and $fromKey.StartsWith($entry.Key, [StringComparison]::Ordinal))) { return }
+            $prior = $Index[([string]$entry.Entry['Id']).ToLowerInvariant()]
+            $carried = $null
+            if ($null -ne $prior) {
+                $carried = Move-ReconcilePlace -Path $prior.Path -Flags $prior.Flags -FromPath $from -FromFlags $old.Flags -ToPath $to -ToFlags $toFlags
+            }
+            if ($null -ne $carried) {
+                if ($entry.Paused -or $entry.Stopped -or (ConvertTo-PrefixKey $carried.Path) -cne $entry.Key) { return }
+            }
+            elseif ($entry.Key -cne $toKey -and $entry.Key.StartsWith($toKey, [StringComparison]::Ordinal) -and
+                ($entry.Paused -or $entry.Stopped -or (Test-TreeRegionRoot -TreeEntry $entry))) {
+                # A whole-root move must not fill the remote location of a separate destination folder.
+                return
+            }
+        }
+
+        $source = ConvertTo-RawPlace -Config $Config -Path $from -Flags $old.Flags -AsGiven
+        $destination = ConvertTo-RawPlace -Config $Config -Path $to -Flags $toFlags -Entries $entries
+        if ($source -ieq $destination -or $source.StartsWith($destination + '/', [StringComparison]::OrdinalIgnoreCase) -or
+            $destination.StartsWith($source + '/', [StringComparison]::OrdinalIgnoreCase)) { return }
+        $sourceMarker = $source
+        $markerKind = 'synced'
+        if ($Region.Kind -eq 'private') {
+            $sourceMarker = '{0},remote={1}:' -f [string]$Config.PrivateRemote, (ConvertTo-RcloneQuoted $source)
+            $markerKind = 'encrypted'
+        }
+        $observed = Get-RemoteMarker -RemotePath $sourceMarker -Kind $Region.Kind -LogFile $LogFile
+        if ($observed.Failed) { return }
+        $alreadyMoved = -not $observed.Found
+        if ($alreadyMoved) {
+            # Locate can move a plain copy itself. A restart after a successful move can also leave an old index.
+            $probe = Invoke-RcloneOutput -Arguments @('lsf', $source, '--max-depth', '1')
+            if ($probe.ExitCode -ne 3) { return }
+            $observed = Get-RemoteMarker -RemotePath $Region.RemotePath -Kind $Region.Kind -LogFile $LogFile
+        }
+        if ($observed.Failed -or -not $observed.Found -or $observed.Marker.Id -ine $id -or
+            $observed.Marker.Kind -cne $markerKind) { return }
+        @{ Id = $id; FromPath = $from; FromFlags = $old.Flags; ToPath = $to; ToFlags = $toFlags; AlreadyMoved = $alreadyMoved }
+    }
+    catch { return }
+}
+
+function Resolve-TargetDirectoryIds {
+    # Settle one already-listed region. The caller executes validated moves and commits the index after syncing.
+    param($Config, $Region, [AllowEmptyCollection()][string[]]$Directories, [hashtable]$Index, $Searched)
+    $failure = @{
+        Deferred = $true; Kind = 'first-sync-deferred'; Dirs = @(); Moves = @(); Problems = @()
+        Reason = 'The folder IDs could not be settled safely. This folder will be checked in a full sync.'
+    }
+    $snapshots = New-OrdinalTable
+    $attempted = New-Object System.Collections.Generic.List[object]
+    try {
+        $entries = @(Get-TreeEntries -Config $Config)
+        $root = ConvertTo-MirrorPath ([string]$Region.Local)
+        $target = ConvertTo-PrefixKey $root
+        $targetFlags = Get-PlaceFlags -Config $Config -Path $root -Entries $entries
+        $excluded = @($entries | Where-Object {
+            $_.Key -cne $target -and $_.Key.StartsWith($target, [StringComparison]::Ordinal) -and
+            ($_.Stopped -or $_.Paused -or (Test-TreeRegionRoot -TreeEntry $_))
+        } | ForEach-Object Key)
+        $pins = New-OrdinalTable
+        $pinAt = New-OrdinalTable
+        foreach ($entry in $entries) {
+            $id = [string]$entry.Entry['Id']
+            if (-not (Test-FolderId $id)) { continue }
+            $id = $id.ToLowerInvariant()
+            $pins[$id] = $entry.Key
+            $pinAt[$entry.Key] = $id
+        }
+        if (Test-FolderId ([string]$Region.Id)) {
+            $id = ([string]$Region.Id).ToLowerInvariant()
+            $pins[$id] = $target
+            $pinAt[$target] = $id
+        }
+
+        # Resolve every relative path and read its marker once. Reject traversal and reparse points before reads.
+        $safeDirs = New-OrdinalTable
+        foreach ($rel in $Directories) {
+            if ($rel -match '(^|\\)\.{1,2}(\\|$)|(^|\\)[^\\]*[. ](\\|$)|(^\\|\\$|\\\\)|[/:<>|"*?\x00-\x1f]') { return $failure }
+            $path = $root
+            foreach ($segment in (@('') + @($rel.Split('\') | Where-Object { $_ }))) {
+                if ($segment) { $path = [IO.Path]::Combine($path, $segment) }
+                $key = ConvertTo-PrefixKey $path
+                if (Test-ReconcileUnder -Key $key -Roots $excluded -OrSelf) { return $failure }
+                if (-not $safeDirs.ContainsKey($key)) {
+                    $attr = [IO.File]::GetAttributes($path)
+                    if (-not ($attr -band [IO.FileAttributes]::Directory) -or ($attr -band [IO.FileAttributes]::ReparsePoint)) {
+                        return $failure
+                    }
+                    $safeDirs[$key] = $true
+                }
+            }
+            if ($snapshots.ContainsKey($key)) { return $failure }
+            $snapshots[$key] = Read-TargetIdSnapshot -Path $path
+        }
+        if (-not $snapshots.ContainsKey($target)) { return $failure }
+
+        # Parked places can block a region even when no listed directory still carries their ID.
+        $gone = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $gonePaths = New-Object System.Collections.Generic.List[string]
+        $parked = @($Index.Keys | Where-Object {
+            $path = [string]$Index[$_].Path
+            $path -match '\.pikpak-move-' -and (ConvertTo-PrefixKey $path).StartsWith($target, [StringComparison]::Ordinal)
+        } | Sort-Object { ([string]$Index[$_].Path).Length })
+        foreach ($id in $parked) {
+            $old = $Index[$id]
+            $path = [string]$old.Path
+            $key = ConvertTo-PrefixKey $path
+            if (Test-ReconcileUnder -Key $key -Roots $excluded -OrSelf) { continue }
+            if (-not ([string]$old.Flags).StartsWith($targetFlags, [StringComparison]::Ordinal)) {
+                $failure.Kind = 'move-deferred'
+                return $failure
+            }
+            if (-not (Test-ReconcileUnder -Key $key -Roots $gonePaths -OrSelf)) {
+                $raw = ConvertTo-RawPlace -Config $Config -Path $path -Flags $old.Flags -AsGiven
+                $probe = Invoke-RcloneOutput -Arguments @('lsf', $raw, '--max-depth', '1')
+                if ($null -eq $probe -or $probe.ExitCode -ne 3) { $failure.Kind = 'move-deferred'; return $failure }
+                $gonePaths.Add($key)
+            }
+            $null = $gone.Add([string]$id)
+        }
+
+        $boundedIndex = New-OrdinalTable
+        $outsideKeepers = New-OrdinalTable
+        foreach ($key in $snapshots.Keys) {
+            $marker = $snapshots[$key].Marker
+            $id = if ($pinAt.ContainsKey($key)) { $pinAt[$key] } elseif ($null -ne $marker) { $marker.Id }
+            if (-not $id) { continue }
+            if ($Index.ContainsKey($id) -and -not $gone.Contains($id)) { $boundedIndex[$id] = $Index[$id] }
+            if ($pins.ContainsKey($id) -and $pins[$id] -cne $key -and -not $snapshots.ContainsKey($pins[$id])) {
+                $outsideKeepers[$id] = $true
+                continue
+            }
+            if (-not $boundedIndex.ContainsKey($id) -or $outsideKeepers.ContainsKey($id)) { continue }
+            $indexed = [string]$boundedIndex[$id].Path
+            $indexedKey = ConvertTo-PrefixKey $indexed
+            if ($indexedKey.StartsWith($target, [StringComparison]::Ordinal)) { continue }
+            if ($pins.ContainsKey($id) -and $snapshots.ContainsKey($pins[$id])) {
+                # Never mint a replacement for a pin belonging to this target. The full run settles its move.
+                $failure.Kind = 'move-deferred'
+                return $failure
+            }
+            # Only a matching marker at the indexed outside path proves the new holder is a copy.
+            if (-not (Test-LocalIndexedMarkerPath -Path $indexed)) { $failure.Kind = 'move-deferred'; return $failure }
+            $other = Read-TargetIdSnapshot -Path $indexed
+            if ($null -eq $other.Marker -or $other.Marker.Id -cne $id -or $other.Marker.Kind -cne $boundedIndex[$id].Kind) {
+                $failure.Kind = 'move-deferred'
+                return $failure
+            }
+            $outsideKeepers[$id] = $true
+        }
+
+        $settled = Update-DirectoryIds -Config $Config -Listings @(@{ Region = $Region; Directories = $Directories }) `
+            -Index $boundedIndex -Entries $entries -MarkerSnapshot $snapshots -OutsideKeepers $outsideKeepers -PlanOnly
+        if ($settled.Problems.Count -gt 0) { $failure.Problems = $settled.Problems; return $failure }
+        $plan = Get-ReconcilePlan -Dirs $settled.Dirs -Index $boundedIndex
+        foreach ($id in $plan.Unknown) {
+            if (-not $Searched.Contains($id) -and -not $gone.Contains($id)) { return $failure }
+        }
+        foreach ($dir in $settled.Dirs) {
+            if (-not $boundedIndex.ContainsKey($dir.Id) -and ($Searched.Contains($dir.Id) -or $gone.Contains($dir.Id))) {
+                $dir.New = $true
+            }
+        }
+        foreach ($move in $plan.Moves) {
+            if (-not ([string]$move.FromFlags).StartsWith($targetFlags, [StringComparison]::Ordinal) -or
+                -not ([string]$move.ToFlags).StartsWith($targetFlags, [StringComparison]::Ordinal)) {
+                $failure.Kind = 'move-deferred'
+                return $failure
+            }
+            foreach ($path in @($move.FromPath, $move.ToPath)) {
+                $key = ConvertTo-PrefixKey (ConvertTo-MirrorPath $path)
+                if ($key -ceq $target -or -not $key.StartsWith($target, [StringComparison]::Ordinal) -or
+                    (Test-ReconcileUnder -Key $key -Roots $excluded -OrSelf) -or
+                    @($excluded | Where-Object { $_.StartsWith($key, [StringComparison]::Ordinal) }).Count -gt 0) {
+                    $failure.Kind = 'move-deferred'
+                    return $failure
+                }
+            }
+        }
+
+        foreach ($dir in $settled.Dirs) {
+            $snapshot = $snapshots[(ConvertTo-PrefixKey $dir.Path)]
+            if ($null -ne $snapshot.Marker -and $snapshot.Marker.Id -ceq $dir.Id -and
+                $snapshot.Marker.Kind -ceq $dir.Kind -and $snapshot.Marker.Set -eq $dir.Set) { continue }
+            $attempted.Add($snapshot)
+            Write-DirectoryId -Path $dir.Path -Id $dir.Id -Kind $dir.Kind -Set $dir.Set | Out-Null
+        }
+        foreach ($dir in $settled.Dirs) { if ($dir.Minted) { $null = $Searched.Add([string]$dir.Id) } }
+        return @{ Deferred = $false; Dirs = $settled.Dirs; Moves = $plan.Moves; Problems = @(); GoneParkedIds = [string[]]@($gone) }
+    }
+    catch {
+        # Revert marker changes on a write failure. Even an unsuccessful rollback must prevent a bisync.
+        for ($n = $attempted.Count - 1; $n -ge 0; $n--) {
+            $old = $attempted[$n]
+            try {
+                if ([IO.File]::Exists($old.File)) { [IO.File]::SetAttributes($old.File, [IO.FileAttributes]::Normal) }
+                if ($null -eq $old.Bytes) { [IO.File]::Delete($old.File) }
+                else {
+                    $tmp = $old.File + '.rollback-' + [guid]::NewGuid().ToString('N')
+                    try {
+                        [IO.File]::WriteAllBytes($tmp, $old.Bytes)
+                        if ([IO.File]::Exists($old.File)) { [IO.File]::Replace($tmp, $old.File, [NullString]::Value) }
+                        else { [IO.File]::Move($tmp, $old.File) }
+                        [IO.File]::SetAttributes($old.File, $old.Attributes)
+                    }
+                    finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+                }
+            }
+            catch { $failure.Reason = 'The folder ID update could not be completely restored. This folder needs a full sync.' }
+        }
+        return $failure
+    }
 }
 
 function ConvertTo-RawPlace {
@@ -1032,13 +1324,17 @@ function Invoke-RunReconcile {
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable]$Index,
         [Parameter(Mandatory)][AllowEmptyCollection()]$Searched,
         [Parameter(Mandatory)][hashtable]$Context,
-        [AllowNull()][string[]]$Selected
+        [AllowNull()][AllowEmptyCollection()][string[]]$Selected,
+        [hashtable]$MarkerRecovery,
+        [switch]$ExpandSelected
     )
     $skips = @{}
     $forced = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $dirsBy = @{}
     $filters = @{}
     $moved = 0
+    $added = New-Object 'System.Collections.Generic.List[string]'
+    $metrics = @{ Listed = 0; Dirs = 0; ListMs = 0; IdSearchIds = 0; IdSearchMs = 0; MovesPlanned = 0; MovesMade = 0; Expanded = 0 }
     $treeEntries = @(Get-TreeEntries -Config $Config)
     $sel = $null
     if ($null -ne $Selected) {
@@ -1069,13 +1365,19 @@ function Invoke-RunReconcile {
     $deferredMsg = 'Some folders could not be moved in PikPak yet; {0} will sync after they are.'
 
     # 1. Listings.
+    $listTime = New-Object Diagnostics.Stopwatch
     $listings = New-Object System.Collections.Generic.List[object]
     foreach ($r in $Regions) {
         $key = [string]$r.StateKey
         try {
             $f = Update-FolderFilterFile -Config $Config -Folder $r
             $filters[$key] = $f
-            $listings.Add(@{ Region = $r; Directories = @(Get-RegionDirectories -Region $r -FilterFile $f.Path) })
+            $metrics.Listed++
+            $listTime.Start()
+            try { $directories = @(Get-RegionDirectories -Region $r -FilterFile $f.Path) }
+            finally { $listTime.Stop() }
+            $metrics.Dirs += $directories.Count
+            $listings.Add(@{ Region = $r; Directories = $directories })
         }
         catch {
             $msg = [string]$_.Exception.Message
@@ -1086,6 +1388,17 @@ function Invoke-RunReconcile {
                 & $skip $key 'dir-list-failed' ('{0}: its folders could not be listed, so nothing was synced. It is tried again at the next sync. ({1})' -f $r.Name, $msg) $null
             }
             else { & $skip $key 'other' ('Sync {0} failed: {1}' -f $r.Name, $msg) $null }
+        }
+    }
+    $metrics.ListMs = $listTime.ElapsedMilliseconds
+
+    if ($MarkerRecovery -and $listings.Count -gt 0) {
+        $pending = Restore-ListedLocalMarkers $MarkerRecovery $listings.ToArray()
+        for ($i = $listings.Count - 1; $i -ge 0; $i--) {
+            $r = $listings[$i].Region
+            if (-not $pending.ContainsKey([string]$r.StateKey)) { continue }
+            & $skip $r.StateKey 'marker-recovery-deferred' 'A missing marker could not be checked safely.' $null
+            $listings.RemoveAt($i)
         }
     }
 
@@ -1129,8 +1442,11 @@ function Invoke-RunReconcile {
         $toSearch = @(@($plan.Unknown) | Where-Object { -not $Searched.Contains([string]$_) })
         if ($toSearch.Count -gt 0) {
             $slog = & $newLog 'id-search'
+            $metrics.IdSearchIds = $toSearch.Count
             try {
-                $found = Find-RemoteDirectoryIds -Config $Config -Ids $toSearch -LogFile $slog
+                $idTime = [Diagnostics.Stopwatch]::StartNew()
+                try { $found = Find-RemoteDirectoryIds -Config $Config -Ids $toSearch -LogFile $slog }
+                finally { $metrics.IdSearchMs = $idTime.ElapsedMilliseconds }
                 $hit = $false
                 foreach ($id in @($found.Keys)) { $Index[[string]$id] = $found[$id]; $hit = $true }
                 foreach ($id in $toSearch) {
@@ -1156,7 +1472,34 @@ function Invoke-RunReconcile {
 
         # 4. Moves: hold back those that touch a region that does not sync, then make the others.
         $all = @(@($plan.Moves) | Where-Object { $null -ne $_ })
+        $metrics.MovesPlanned = $all.Count
         if ($all.Count -gt 0) {
+            if ($ExpandSelected -and $null -ne $sel) {
+                $eligible = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+                foreach ($listing in $listings) {
+                    $region = $listing.Region
+                    $key = [string]$region.StateKey
+                    if (-not $region.Paused -and -not $region.Stopped -and -not $skips.ContainsKey($key)) {
+                        [void]$eligible.Add($key)
+                    }
+                }
+                do {
+                    $before = $added.Count
+                    foreach ($move in $all) {
+                        $from = & $ownerOf ([string]$move.FromPath)
+                        $to = & $ownerOf ([string]$move.ToPath)
+                        if ($null -eq $from -or $null -eq $to) { continue }
+                        $fromKey = [string]$from.StateKey
+                        $toKey = [string]$to.StateKey
+                        if (-not $eligible.Contains($fromKey) -or -not $eligible.Contains($toKey)) { continue }
+                        if (-not $syncing.Contains($fromKey) -and -not $syncing.Contains($toKey)) { continue }
+                        foreach ($partner in @($fromKey, $toKey)) {
+                            if ($sel.Add($partner)) { [void]$syncing.Add($partner); $added.Add($partner) }
+                        }
+                    }
+                } while ($added.Count -gt $before)
+                $metrics.Expanded = $added.Count
+            }
             $held = New-Object 'bool[]' $all.Count
             do {
                 $again = $false
@@ -1167,6 +1510,7 @@ function Invoke-RunReconcile {
                     $toO = & $ownerOf ([string]$m.ToPath)
                     $why = $null
                     if (-not (& $isSyncing $toO)) { $why = 'the folder it goes to does not sync this run' }
+                    elseif ($ExpandSelected -and $null -ne $sel -and $null -ne $fromO -and -not (& $isSyncing $fromO)) { $why = 'the folder it comes from does not sync this run' }
                     elseif ($null -ne $sel -and $null -ne $fromO -and -not $sel.Contains([string]$fromO.StateKey)) { $why = 'the folder it comes from is not part of this sync' }
                     else {
                         for ($j = 0; $j -lt $all.Count; $j++) {
@@ -1227,6 +1571,7 @@ function Invoke-RunReconcile {
                     }
                 }
                 $moved = @($res.Moved).Count
+                $metrics.MovesMade = $moved
                 & $log ('{0} moved, {1} dropped, {2} failed, {3} deferred, {4} waiting (see {5})' -f $moved, @($res.Dropped).Count, @($res.Failed).Count, @($res.Deferred).Count, ($all.Count - $run.Count), $mlog)
             }
         }
@@ -1293,5 +1638,5 @@ function Invoke-RunReconcile {
         try { Save-IdIndex -Config $Config -Index $Index; Save-IdSearched -Config $Config -Searched $Searched }
         catch { & $log ('saving the ID index failed: ' + $_.Exception.Message) }
     }
-    @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved }
+    @{ Skips = $skips; Forced = $forced; Dirs = $dirsBy; Filters = $filters; Moved = $moved; Added = $added.ToArray(); Metrics = $metrics }
 }

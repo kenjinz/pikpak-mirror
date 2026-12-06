@@ -335,12 +335,20 @@ function Clear-StaleBisyncLocks {
     # Call only while holding sync.lock: this engine is the sole user of <StateDir>\bisync, so any *.lck there is a
     # leftover from an interrupted run (otherwise bisync fails with "prior lock file found" until --max-lock expires).
     # Returns the removed file names.
-    param([Parameter(Mandatory)]$Config)
+    param([Parameter(Mandatory)]$Config, [string]$Session)
     $dir = [IO.Path]::Combine($Config.StateDir, 'bisync')
     if (-not (Test-Path -LiteralPath $dir)) { return }
     $removed = New-Object System.Collections.Generic.List[string]
-    # -Filter '*.lck' would also match '*.lckx' (8.3 short names), so check the extension exactly.
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -ieq '.lck' })) {
+    $locks = if ($PSBoundParameters.ContainsKey('Session')) {
+        if ([string]::IsNullOrEmpty($Session) -or $Session -match '[\\/:*?"<>|]') { return }
+        $file = [IO.Path]::Combine($dir, $Session + '.lck')
+        if ([IO.File]::Exists($file)) { Get-Item -LiteralPath $file -Force }
+    }
+    else {
+        # -Filter '*.lck' would also match '*.lckx' (8.3 short names), so check the extension exactly.
+        Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension -ieq '.lck' }
+    }
+    foreach ($f in $locks) {
         try {
             Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
         }
@@ -358,7 +366,40 @@ function Clear-StaleBisyncLocks {
 function Invoke-RcloneOutput {
     # Runs rclone and returns @{ ExitCode; Output = <string[]> } (stdout lines; stderr dropped). rclone writes UTF-8,
     # so the console decoding is switched to UTF-8 for the call (names with diacritics survive).
-    param([Parameter(Mandatory)][string[]]$Arguments)
+    param([Parameter(Mandatory)][string[]]$Arguments, [int]$TimeoutSeconds)
+    if ($TimeoutSeconds -gt 0) {
+        $exe = Get-Command rclone -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = $exe.Source
+        $info.Arguments = ($Arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' '
+        $info.WorkingDirectory = (Get-Location).ProviderPath
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $limit = $TimeoutSeconds * 1000
+            if (-not $process.WaitForExit($limit) -or
+                -not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), [Math]::Max(0, $limit - [int]$timer.ElapsedMilliseconds))) {
+                return @{ ExitCode = -1; TimedOut = $true; Output = @() }
+            }
+            $lines = @()
+            if ($process.ExitCode -eq 0 -and $stdout.Result) { $lines = @($stdout.Result.TrimEnd("`r", "`n") -split "`r?`n") }
+            return @{ ExitCode = $process.ExitCode; TimedOut = $false; Output = $lines }
+        }
+        finally {
+            if (-not $process.HasExited) {
+                try { $process.Kill() } catch [InvalidOperationException] { if (-not $process.HasExited) { throw } }
+                $null = $process.WaitForExit(5000)
+            }
+            $process.Dispose()
+        }
+    }
     $out = New-Object System.Collections.Generic.List[string]
     $prevPref = $ErrorActionPreference
     $prevEnc = $null
