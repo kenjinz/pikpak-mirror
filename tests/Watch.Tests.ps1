@@ -1,7 +1,3 @@
-BeforeDiscovery {
-    $script:WatchNoRclone = -not (Get-Command rclone -ErrorAction SilentlyContinue)
-}
-
 BeforeAll {
     . (Join-Path $PSScriptRoot '..\scripts\lib\_load.ps1')
     . (Join-Path $PSScriptRoot 'fixtures\targeted-fixtures.ps1')
@@ -283,7 +279,8 @@ Describe 'Watch inventory to engine' {
     ) {
         param($Mode)
         $realListing = $Mode -eq 'local-rclone-size'
-        if ($realListing -and $script:WatchNoRclone) {
+        # Checked here, not in BeforeDiscovery: Pester 5 does not pass BeforeDiscovery variables to a test body.
+        if ($realListing -and -not (Get-Command rclone -ErrorAction SilentlyContinue)) {
             Set-ItResult -Skipped -Because 'rclone is needed for the local listing fixture.'
             return
         }

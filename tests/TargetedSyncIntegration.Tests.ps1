@@ -24,7 +24,9 @@ Describe 'TargetedSync: first-run scope and recovery' {
 
     BeforeEach {
         $script:now = [datetime]'2026-12-02T13:45:00'
-        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        # A short folder name: rclone's bisync session name repeats this whole path, and the lock file built from it
+        # must stay under the 260-character Windows path limit on a runner whose temp folder is longer than usual.
+        $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N').Substring(0, 8))
         $script:parent = Join-Path $root 'Parent'
         $script:child = Join-Path $script:parent 'Child'
         $script:fresh = Join-Path $script:child 'Fresh'
