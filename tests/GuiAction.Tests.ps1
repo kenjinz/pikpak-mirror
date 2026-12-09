@@ -582,6 +582,102 @@ Describe 'Invoke-GuiRequest' {
             }
             (Invoke-Req (New-Req 'sync.repair' @{ name = 'Nope' }) $s.Path).error.code | Should -Be 'not-found'
         }
+        It 'watch.roots lists the region roots that sync, not paused, stopped or nested ones' {
+            $s = New-TestSetup -Tree -Private
+            $cfg = Get-MirrorConfig -Path $s.Path
+            $other = Join-Path $s.Root 'Other'
+            New-Item -ItemType Directory -Path $other, (Join-Path $s.Docs 'Inner') -Force | Out-Null
+            $cfg.Pairs += @{ Name = 'Other'; Local = $other; Remote = (Get-PlainPlace -Path $other); Priority = 2; Paused = $true }
+            $cfg.Pairs += @{ Name = 'Inner'; Local = (Join-Path $s.Docs 'Inner'); Remote = (Get-PlainPlace -Path (Join-Path $s.Docs 'Inner')); Priority = 3 }
+            [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            $r = Invoke-Req (New-Req 'watch.roots') $s.Path
+            $r.error.message | Should -BeNullOrEmpty
+            $r.ok | Should -BeTrue
+            $r.data.enabled | Should -BeTrue
+            @($r.data.roots) | Should -Contain $s.Docs
+            @($r.data.roots) | Should -Contain $s.Photos
+            @($r.data.roots) | Should -Not -Contain $other
+            @($r.data.roots) | Should -Not -Contain (Join-Path $s.Docs 'Inner')
+            $r.data.config | Should -Be ([IO.Path]::GetFullPath($s.Path))
+        }
+        It 'watch.roots is off before the tree layout' {
+            $s = New-TestSetup
+            $r = Invoke-Req (New-Req 'watch.roots') $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.enabled | Should -BeFalse
+            @($r.data.roots).Count | Should -Be 0
+        }
+        It 'watch.changed mark queues a PC change for the owning region and starts nothing' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'watch.changed' @{ path = (Join-Path $s.Docs 'Sub'); phase = 'mark' }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.done | Should -BeTrue
+            $q = Get-TargetQueue -StateDir $s.StateDir
+            $q.Items['Docs'].Sources | Should -Contain 'pc-change'
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+        It 'watch.changed sync queues the change and starts a sync of that region' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $r = Invoke-Req (New-Req 'watch.changed' @{ path = $s.Docs; phase = 'sync' }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.done | Should -BeTrue
+            (Get-TargetQueue -StateDir $s.StateDir).Items['Docs'].Sources | Should -Contain 'pc-change'
+            Should -Invoke Start-GuiDetached -Times 1 -Exactly -ParameterFilter {
+                $FilePath -eq 'conhost.exe' -and $Arguments -match 'Invoke-Sync\.ps1' -and $Arguments -match '-Targets "?Docs"?$'
+            }
+        }
+        It 'watch.changed answers busy and changes nothing while a sync holds the lock' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $lock = Enter-MirrorLock -StateDir $s.StateDir
+            try {
+                foreach ($phase in 'mark', 'sync') {
+                    $r = Invoke-Req (New-Req 'watch.changed' @{ path = $s.Docs; phase = $phase }) $s.Path
+                    $r.ok | Should -BeTrue
+                    $r.data.done | Should -BeFalse
+                    $r.data.reason | Should -BeExactly 'busy'
+                }
+            }
+            finally { Exit-MirrorLock -Handle $lock }
+            (Get-TargetQueue -StateDir $s.StateDir).Items.psbase.Count | Should -Be 0
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+        It 'watch.changed keeps the change queued but starts nothing when today''s limit is used up' {
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $st = New-MirrorState
+            $st.DayStopped = '2026-10-25'
+            Save-MirrorState -StateDir $s.StateDir -State $st
+            $r = Invoke-Req (New-Req 'watch.changed' @{ path = $s.Docs; phase = 'sync' }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.reason | Should -BeExactly 'limit'
+            (Get-TargetQueue -StateDir $s.StateDir).Items['Docs'].Sources | Should -Contain 'pc-change'
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
+        It 'watch.changed ignores <Case>' -TestCases @(
+            @{ Case = 'a paused folder' }
+            @{ Case = 'a path that is not synced' }
+            @{ Case = 'syncing turned off' }
+        ) {
+            param($Case)
+            $s = New-TestSetup -Tree
+            Mock Start-GuiDetached { }
+            $path = $s.Docs
+            if ($Case -eq 'a paused folder') {
+                $cfg = Get-MirrorConfig -Path $s.Path
+                $cfg.Pairs[0].Paused = $true
+                [IO.File]::WriteAllText($s.Path, (ConvertTo-MirrorConfigText -Config $cfg), (New-Object Text.UTF8Encoding $true))
+            }
+            if ($Case -eq 'a path that is not synced') { $path = $s.Other }
+            if ($Case -eq 'syncing turned off') { Mock Get-GuiTaskInfo { @{ Exists = $true; Enabled = $false; State = 'Disabled' } } }
+            $r = Invoke-Req (New-Req 'watch.changed' @{ path = $path; phase = 'sync' }) $s.Path
+            $r.ok | Should -BeTrue
+            $r.data.done | Should -BeFalse
+            (Get-TargetQueue -StateDir $s.StateDir).Items.psbase.Count | Should -Be 0
+            Should -Invoke Start-GuiDetached -Times 0 -Exactly
+        }
         It 'sync.folder starts the detached engine with the owning region key as Targets' {
             $s = New-TestSetup -Tree
             $cfg = Get-MirrorConfig -Path $s.Path
