@@ -12,7 +12,7 @@ import {
   attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
-import { detectionText } from './sync-folder.js';
+import { detectionText, pendingText } from './sync-folder.js';
 import { canStartSync, initSyncActivity } from './activity.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
@@ -270,7 +270,8 @@ function updateTray() {
 function renderHome() {
   renderStatusBlock();
   const detection = $('#homeDetectionNote');
-  detection.textContent = detectionText(home.status?.ChangeDetection) || '';
+  const cd = home.status?.ChangeDetection;
+  detection.textContent = detectionText(cd) || pendingText(cd, home.status) || '';
   detection.hidden = !detection.textContent;
   renderAttention();
   renderMigrationBanner();

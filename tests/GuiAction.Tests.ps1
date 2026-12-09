@@ -711,6 +711,10 @@ Describe 'Invoke-GuiRequest' {
             $cd = $r.data.ChangeDetection
             $cd.Mode | Should -BeExactly 'inventory'
             $cd.Pending | Should -Be 2
+            $cd.Waiting | Should -Be 1
+            $cd.Checking | Should -Be 1
+            $cd.WaitingSince | Should -Not -BeNullOrEmpty
+            ($cd | ConvertTo-Json -Depth 5 -Compress) | Should -Not -Match 'private:Photos'
             @($cd.Untrusted).Count | Should -Be 1
             $cd.Untrusted[0].Private | Should -BeTrue
             $cd.Untrusted[0].Reason | Should -BeExactly 'too-large'

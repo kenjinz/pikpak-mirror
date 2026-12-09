@@ -562,6 +562,7 @@ function Invoke-GuiActionStatus {
         About        = @{ UsedBytes = $about['UsedBytes']; TotalBytes = $about['TotalBytes']; Error = $about['Error'] }
         ConfigErrors = @(Test-MirrorConfig -Config $cfg)
         ChangeDetection = (Get-GuiChangeDetection -Config $cfg -SyncEnabled:$task.Enabled -WatchEnabled:$watch.Enabled -Now $Ctx.Now)
+        WaitingChanges = (Get-GuiWaitingChanges -Config $cfg -Queue (Get-TargetQueue -StateDir $cfg.StateDir))
     }
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
