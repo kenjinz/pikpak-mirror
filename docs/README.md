@@ -157,8 +157,16 @@ at `SyncTime` (for example `'20:00'`). `SyncAtLogon = $true` adds the run 15 min
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install.ps1` so the scheduled task follows (the app does this itself).
 
 Things you may notice:
-- A new file is safe in PikPak **only after the sync that uploaded it**, so up to one sync interval later (an
-  hour by default). Do not count on PikPak having a file you saved a minute ago.
+- A new file is safe in PikPak **only after the sync that uploaded it**. While PikPak Sync runs (also in the
+  tray), Windows tells it when a file in a synced folder changes: the folder shows **Changes waiting** at once,
+  and it syncs once nothing has changed in it for 30 seconds (at most once every 2 minutes per folder). Nothing
+  is polled for this. Folders on removable, USB or network drives are not watched this way (a watch would stop
+  Windows from safely removing the drive). Changes made while a sync runs wait for it to finish. Otherwise, with
+  the watch task on, it is usually within 5 to 20 minutes of saving; a folder that is too big or slow to scan waits for the scheduled sync (an hour
+  by default). Nothing uploads while the PC sleeps: a file saved just before you close the lid goes up a few
+  minutes after the PC wakes. Home tells you where things stand: a folder with changes not in PikPak yet shows
+  **Changes waiting** with the time they were found and when they upload, and the line under the status says
+  "Changes in N folders on this PC are not in PikPak yet" or "Every change found on this PC is in PikPak".
 - Files you add on the phone or in the PikPak web app reach the PC **only if they are saved under
   `PC-Mirror/...`**, inside a synced folder's place (for an encrypted folder: only if the other app opens it as
   described above).

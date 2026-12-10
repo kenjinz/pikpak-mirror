@@ -12,7 +12,7 @@ import {
   attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
-import { detectionText } from './sync-folder.js';
+import { detectionText, pendingText } from './sync-folder.js';
 import { canStartSync, initSyncActivity } from './activity.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
@@ -160,6 +160,7 @@ const home = {
   pendingRun: null,
   revealKey: null,
   configBusy: false,
+  watchLoaded: false, // the folder watcher has been asked to load its list since this page loaded
   tree: newTree()  // the folder tree (tree.js): which levels are open and their folders.tree answers
 };
 
@@ -204,6 +205,8 @@ function pollStatus() {
     try {
       home.status = await call('status');
       home.error = null;
+      // Once Home works (also right after setup), the watcher loads the folder list it watches.
+      if (!home.watchLoaded) { home.watchLoaded = true; invoke('watch_reload').catch(() => {}); }
       const sp = home.status.Space || {};
       if (sp.UsedBytes !== null && sp.UsedBytes !== undefined && sp.TotalBytes) {
         home.space = { used: Number(sp.UsedBytes), total: Number(sp.TotalBytes) };
@@ -270,7 +273,8 @@ function updateTray() {
 function renderHome() {
   renderStatusBlock();
   const detection = $('#homeDetectionNote');
-  detection.textContent = detectionText(home.status?.ChangeDetection) || '';
+  const cd = home.status?.ChangeDetection;
+  detection.textContent = detectionText(cd) || pendingText(cd, home.status) || '';
   detection.hidden = !detection.textContent;
   renderAttention();
   renderMigrationBanner();
@@ -1289,6 +1293,8 @@ function wire() {
     else pollStatus();
     if (app.current === 'settings') settingsTrayChanged();
   }).catch(() => {});
+  // The app's folder watcher marked a changed folder or started its sync: show it now, not at the next poll.
+  listen('folder-changed', () => pollSoon()).catch(() => {});
 }
 
 async function start() {

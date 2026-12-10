@@ -98,7 +98,7 @@ first merge for eligible pending regions. See [the implementation plan](superpow
 
 - PikPak reports no file times. When a file was changed on both sides, the PC's version keeps the name and the other one is saved as `.conflict1`.
 - An edit made in PikPak that keeps the exact same file size is not detected.
-- A new file is safe in PikPak only after the sync that uploaded it (up to the sync interval).
+- A new file is safe in PikPak only after the sync that uploaded it (usually 5 to 20 minutes with the watch task, up to the sync interval otherwise). Home shows folders with **Changes waiting**; it counts folders, not files.
 - An upload killed by a power cut can leave a hidden stub that blocks that one file name in PikPak, and PikPak does not clear it by itself. The fix is to rename the file on the PC (README "Stuck uploads").
 - Files deleted in PikPak are kept 30 days on this PC only; they are lost with its disk. For encrypted folders those PC-side copies are readable, not encrypted.
 - `D:\PrivateMock` is mock data. Replace it with real files you want encrypted, then confirm again (the app does this when you add the folder).

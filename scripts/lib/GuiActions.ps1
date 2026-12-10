@@ -425,6 +425,8 @@ function Invoke-GuiRequest {
             'sync.startTargets' { $fn = 'Invoke-GuiActionSyncStartTargets' }
             'sync.repair' { $fn = 'Invoke-GuiActionSyncRepair' }
             'sync.folder' { $fn = 'Invoke-GuiActionSyncFolder' }
+            'watch.roots' { $fn = 'Invoke-GuiActionWatchRoots' }
+            'watch.changed' { $fn = 'Invoke-GuiActionWatchChanged' }
             'cleanup' { $fn = 'Invoke-GuiActionCleanup' }
             'schedule.get' { $fn = 'Invoke-GuiActionScheduleGet' }
             'schedule.set' { $fn = 'Invoke-GuiActionScheduleSet' }
@@ -562,6 +564,7 @@ function Invoke-GuiActionStatus {
         About        = @{ UsedBytes = $about['UsedBytes']; TotalBytes = $about['TotalBytes']; Error = $about['Error'] }
         ConfigErrors = @(Test-MirrorConfig -Config $cfg)
         ChangeDetection = (Get-GuiChangeDetection -Config $cfg -SyncEnabled:$task.Enabled -WatchEnabled:$watch.Enabled -Now $Ctx.Now)
+        WaitingChanges = (Get-GuiWaitingChanges -Config $cfg -Queue (Get-TargetQueue -StateDir $cfg.StateDir))
     }
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
@@ -3079,6 +3082,70 @@ function Invoke-GuiActionSyncFolder {
         return @{ started = $false; queued = $true; scope = $scope }
     }
     @{ started = $true; scope = $scope }
+}
+
+function Invoke-GuiActionWatchRoots {
+    # The folders the app watches for changes: every folder that syncs as a region of its own, on a drive letter.
+    # Paused or stopped folders are left out; a change to them waits for Resume or Start. The app reloads this list
+    # when the config file changes. Paths stay on this PC: the app never logs them.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $cfg = $Ctx.Config
+    $enabled = [string]$cfg.Layout -ceq 'tree'
+    $roots = New-Object System.Collections.Generic.List[string]
+    if ($enabled) {
+        foreach ($entry in @(Get-TreeEntries -Config $cfg)) {
+            if ($entry.Paused -or $entry.Stopped -or -not (Test-TreeRegionRoot -TreeEntry $entry)) { continue }
+            $raw = [string]$entry.Entry['Local']
+            if ($entry.Kind -eq 'private') { $raw = [string]$entry.Entry['Path'] }
+            try { $local = ConvertTo-MirrorPath $raw } catch { continue }
+            if ($local -match '^[A-Za-z]:\\' -and -not $roots.Contains($local)) { $roots.Add($local) }
+        }
+    }
+    @{ enabled = $enabled; roots = [string[]]$roots.ToArray(); config = [IO.Path]::GetFullPath($Ctx.ConfigPath) }
+}
+
+function Invoke-GuiActionWatchChanged {
+    # The app saw files change under a watched folder. Phase 'mark' (at the first change) queues the folder, so Home
+    # shows Changes waiting at once; phase 'sync' (once the changes went quiet) also starts a sync of that folder.
+    # While a sync holds the lock it answers busy and changes nothing: the app keeps the folder and asks again, so
+    # what a sync writes itself is never marked as a change.
+    param([Parameter(Mandatory)][hashtable]$Ctx)
+    $path = Get-GuiPathArg $Ctx
+    $phase = [string](Get-GuiArg $Ctx 'phase' 'mark')
+    if ($phase -notin @('mark', 'sync')) { throw (New-GuiException 'bad-request' 'Unknown watch phase.') }
+    $cfg = $Ctx.Config
+    if ([string]$cfg.Layout -cne 'tree') { return @{ done = $false; reason = 'layout' } }
+    $target = Resolve-TargetRegion -Config $cfg -Path $path
+    if ($target.Refusal) { return @{ done = $false; reason = 'not-synced' } }
+    if (-not (Get-GuiExistingTask 'PikPakMirror-Sync').Enabled) { return @{ done = $false; reason = 'paused' } }
+    $lock = Enter-MirrorLock -StateDir $cfg.StateDir
+    if ($null -eq $lock) { return @{ done = $false; reason = 'busy' } }
+    Exit-MirrorLock -Handle $lock
+    $budget = $null
+    if ($phase -eq 'sync') {
+        try { Assert-GuiNotBudgetPaused -Ctx $Ctx -Then 'sync' } catch { $budget = 'limit' }
+    }
+    $script = Join-Path $Ctx.RepoRoot 'scripts\Invoke-Sync.ps1'
+    $line = (Get-HeadlessPowerShellArgument -ScriptPath $script -ConfigPath ([IO.Path]::GetFullPath($Ctx.ConfigPath))) +
+        ' -Targets ' + (ConvertTo-ProcessArgument $target.StateKey)
+    if (Test-GuiPreview $Ctx) {
+        $what = "Would mark '{0}' as changed." -f $target.Name
+        if ($phase -eq 'sync' -and -not $budget) { $what = "Would sync '{0}': conhost.exe {1}" -f $target.Name, $line }
+        return @{ done = $false; preview = @($what) }
+    }
+    try {
+        $null = Invoke-QueueUpdate -StateDir $cfg.StateDir -Action {
+            param($queued)
+            Add-TargetWork -Queue $queued -StateKey $target.StateKey -Source pc-change -Now $Ctx.Now
+        }
+    }
+    catch { return @{ done = $false; reason = 'queue' } }
+    if ($phase -eq 'mark') { return @{ done = $true; reason = $null } }
+    # The change stays queued: the next run after the limit resets carries it.
+    if ($budget) { return @{ done = $false; reason = $budget } }
+    try { Start-GuiDetached -FilePath 'conhost.exe' -Arguments $line }
+    catch { return @{ done = $false; reason = 'start-failed' } }
+    @{ done = $true; reason = $null }
 }
 
 function Invoke-GuiActionSyncRepair {
