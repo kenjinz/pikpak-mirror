@@ -135,6 +135,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "holding.restore"
             | "sync.repair"
             | "sync.folder"
+            | "watch.changed"
             | "sync.startTargets"
             | "cleanup"
             | "folders.ensureIds"
@@ -160,6 +161,11 @@ pub fn is_write_action(action: &str) -> bool {
 
 /// Held for the whole child run of every write action, from the page and the tray alike.
 static WRITE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+/// For the updater: while it holds this, no write action starts.
+pub fn try_write_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    WRITE_LOCK.try_lock().ok()
+}
 
 /// A finished child (`output`) or one stopped at its deadline (`output: None`).
 pub struct ChildRun {
@@ -620,13 +626,53 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A repo whose bridge writes `s-<pid>.txt`, then waits until two start files exist or `secs` seconds have
+    /// passed, and records `met` or `timeout` in `m-<pid>.txt`. No timing assumption about how fast a child starts.
+    fn meeting_repo(name: &str, secs: u32) -> PathBuf {
+        let base = temp_tree(name);
+        fs::create_dir_all(base.join("scripts")).unwrap();
+        let script = format!(
+            "Set-Content -LiteralPath (Join-Path $PSScriptRoot ('s-' + $PID + '.txt')) -Value 'x'\r\n\
+             $end = [DateTime]::UtcNow.AddSeconds({secs})\r\n\
+             $r = 'timeout'\r\n\
+             while ([DateTime]::UtcNow -lt $end) {{\r\n\
+               if (@(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 's-*.txt').Count -ge 2) {{ $r = 'met'; break }}\r\n\
+               Start-Sleep -Milliseconds 50\r\n\
+             }}\r\n\
+             Set-Content -LiteralPath (Join-Path $PSScriptRoot ('m-' + $PID + '.txt')) -Value $r\r\n\
+             '{{\"ok\":true,\"data\":{{}}}}'\r\n"
+        );
+        fs::write(base.join("scripts").join("Invoke-GuiAction.ps1"), script).unwrap();
+        base
+    }
+
+    /// What each child of a `meeting_repo` reported.
+    fn meetings_of(base: &Path) -> Vec<String> {
+        fs::read_dir(base.join("scripts"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("m-"))
+            .map(|e| fs::read_to_string(e.path()).unwrap().trim().to_string())
+            .collect()
+    }
+
     #[test]
     fn read_actions_run_side_by_side() {
-        let base = sleeping_repo("reads", 3000);
+        let base = meeting_repo("reads", 30);
         run_two_at_once(&base, "status");
-        let runs = runs_of(&base);
-        assert_eq!(runs.len(), 2, "runs: {runs:?}");
-        assert!(runs[1].0 < runs[0].1, "reads waited for each other: {runs:?}");
+        let met = meetings_of(&base);
+        assert_eq!(met, ["met", "met"], "the two reads never ran at the same time: {met:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The same fixture through a write action must report that the children did not meet (the check can fail).
+    #[test]
+    fn the_meeting_fixture_fails_for_serialized_writes() {
+        let base = meeting_repo("writes-meet", 3);
+        run_two_at_once(&base, "config.save");
+        let met = meetings_of(&base);
+        assert_eq!(met.len(), 2, "{met:?}");
+        assert!(met.iter().any(|m| m == "timeout"), "serialized writes must not meet: {met:?}");
         let _ = fs::remove_dir_all(&base);
     }
 

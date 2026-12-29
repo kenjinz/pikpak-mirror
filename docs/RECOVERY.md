@@ -305,6 +305,17 @@ day's upload). Then delete the old copy in the PikPak app or web page; it goes t
 trash frees the space. Check first that the folder you delete is the old copy and not a place of another folder you
 sync. If you are not sure, leave it: an old copy that stays costs only space in PikPak.
 
+## If an app update was interrupted
+
+`X.exe` below is your app file. Settings and synced folders are never touched by an update.
+
+- `X.exe` is missing: open `X.old.exe` next to it (it renames itself back), or rename it to `X.exe` yourself.
+- The new version doesn't work: quit it first (tray icon, **Quit**, or end PikPak Sync in Task Manager), then open
+  `X.old.exe`. To stay on it, quit, delete `X.exe`, and open `X.old.exe` again.
+- The previous version stays next to the app as `X.old.exe`. Delete it whenever you like once the new version works;
+  the next update replaces it. An older version can also be saved again from **Settings**, **App updates**.
+- If you switched on start-with-Windows in `X.old.exe`, switch it off and on again in `X.exe`.
+
 ## If the project folder is lost too
 
 rclone alone is enough. Install it (download the Windows zip for 1.75.2 from https://downloads.rclone.org/v1.75.2/ and put `rclone.exe` in a folder on your PATH; winget only has up to 1.75.1), then create the

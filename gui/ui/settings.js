@@ -8,6 +8,7 @@
 import { call, invoke, pickFolder, pickSaveFile, writeTextFile, copyText, autostartEnabled, setAutostart } from './bridge.js';
 import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
 import { keyBox, encRow, tickRow, tickDefaults, foundRow } from './restore.js';
+import { showUpdateSection, wireUpdates } from './update.js';
 
 const KEY_FILE_NAME = 'PikPak recovery key.txt';
 const DEFAULT_BW = { from: '18:00', speed: '2M', to: '23:00' };   // BwLimit '18:00,2M:off 23:00,off'
@@ -98,7 +99,7 @@ async function show() {
   for (const m of ['setLoadMsg', 'setMsg', 'setPrivMsg', 'setRemoteMsg', 'setKeyMsg', 'setAutoMsg', 'advMsg']) say(m, '');
   say('setLoadMsg', 'Loading' + ELLIPSIS, 'quiet');
   // Each part loads on its own, so one slow or failing call doesn't hold up the rest.
-  const parts = [loadSchedule(), loadConfig(), loadAutostart(), loadAccount(), loadKeyState()];
+  const parts = [loadSchedule(), loadConfig(), loadAutostart(), loadAccount(), loadKeyState(), showUpdateSection()];
   await Promise.all(parts);
   if (id === settings.loadId) say('setLoadMsg', '');
 }
@@ -818,6 +819,7 @@ export function settingsTrayChanged() {
 }
 
 export function wireSettings() {
+  wireUpdates();
   $('#setPause').addEventListener('change', togglePause);
   $('#setEvery').addEventListener('change', changeEvery);
   $('#setTime').addEventListener('change', changeTime);

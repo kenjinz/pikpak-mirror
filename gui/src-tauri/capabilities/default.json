@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "What the PikPak Sync page may use. File writes only reach paths the user picked in a Save dialog (the dialog plugin adds each picked path to the fs scope at run time). PikPak's web page is opened as a URL, and only that one.",
+  "description": "What the PikPak Sync page may use. File writes only reach paths the user picked in a Save dialog (the dialog plugin adds each picked path to the fs scope at run time). The only URLs opened are PikPak's web page and this app's releases on GitHub.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -13,7 +13,10 @@
     },
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://mypikpak.com/drive" }]
+      "allow": [
+        { "url": "https://mypikpak.com/drive" },
+        { "url": "https://github.com/kenjinz/pikpak-mirror/releases/*" }
+      ]
     },
     "autostart:default"
   ]

@@ -166,10 +166,42 @@ function Get-GuiChangeDetection {
             @{ Name = $name; Private = $private; Reason = $detector.Untrusted[$key] }
         }
     })
+    # Waiting: folders with PC changes queued for upload. Only counts and times leave this function, never folder keys.
+    $waiting = Get-GuiWaitingChanges -Config $Config -Queue $queue
+    $changed = @($waiting.Values | Where-Object { $_.Changed })
+    $since = $null; $nextTry = $null
+    foreach ($w in $changed) {
+        $s = ConvertTo-GuiDate $w.Since
+        if ($null -ne $s -and ($null -eq $since -or $s -lt $since)) { $since = $s }
+        $n = ConvertTo-GuiDate $w.NextTry
+        if ($null -ne $n -and ($null -eq $nextTry -or $n -lt $nextTry)) { $nextTry = $n }
+    }
     @{
         Mode = $mode; Pending = $queue.Items.psbase.Count; Untrusted = $untrusted; LastScan = $detector.LastScan
         LastError = $detector.LastError; Reason = $reason; CanQueue = [bool]($SyncEnabled -and $WatchEnabled)
+        Waiting = $changed.Count; Checking = $waiting.Count - $changed.Count
+        WaitingSince = (ConvertTo-IsoText $since); NextTry = (ConvertTo-IsoText $nextTry); LastTick = $detector.LastTick
     }
+}
+
+function Get-GuiWaitingChanges {
+    # The queued work of active region roots, keyed by state key (internal: the key names an encrypted folder's label).
+    # Changed: a PC change or a requested sync is waiting. Otherwise the folder only waits for a recheck.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Queue)
+    $active = @{}
+    foreach ($entry in @(Get-TreeEntries -Config $Config)) {
+        if (-not $entry.Paused -and -not $entry.Stopped -and (Test-TreeRegionRoot -TreeEntry $entry)) { $active[(Get-TargetTreeKey $entry)] = $true }
+    }
+    $out = @{}
+    foreach ($key in @($Queue.Items.psbase.Keys)) {
+        if (-not $active.ContainsKey($key)) { continue }
+        $item = $Queue.Items[$key]
+        $out[$key] = @{
+            Since = [string]$item.FirstAdded; NextTry = [string]$item.NextTry
+            Changed = (@(@($item.Sources) | Where-Object { $_ -in @('pc-change', 'manual') }).Count -gt 0)
+        }
+    }
+    $out
 }
 
 function Get-GuiStatus {
@@ -211,6 +243,8 @@ function Get-GuiStatus {
     $anyWaitingToSync = $false
     $missingDrives = @(); if ($Facts.ContainsKey('MissingDrives')) { $missingDrives = @(@($Facts['MissingDrives']) | Where-Object { $_ } | ForEach-Object { ([string]$_).Substring(0, 1).ToUpperInvariant() }) }
     $missingLocal = $Facts['MissingLocal']
+    $waitingChanges = @{}; if ($Facts['WaitingChanges'] -is [hashtable]) { $waitingChanges = $Facts['WaitingChanges'] }
+    $dayFull = ($null -ne $mstat.DayBudgetGB -and [double]$mstat.DayUsedGB -ge [double]$mstat.DayBudgetGB)
     $runWait = $null
     if ($null -ne $run -and $activity.Kind -eq 'finished') {
         $started = ConvertTo-GuiDate $run.Started
@@ -225,7 +259,7 @@ function Get-GuiStatus {
         }
     }
     $newRow = {
-        param($Name, $Local, $IsPrivate, $Seeded, $Paused, $Id, $Stopped, $Pair, $Owner)
+        param($Name, $Local, $IsPrivate, $Seeded, $Paused, $Id, $Stopped, $Pair, $Owner, $Waiting)
         $kindKey = 'pair'
         if ($IsPrivate) { $kindKey = 'private' }
         $token = Get-RunFolderToken -Kind $kindKey -Name $Name
@@ -350,13 +384,26 @@ function Get-GuiStatus {
             $pill = 'Waiting to sync'; $tone = 'wait'
             $progressDetail = 'Its next sync merges both sides and deletes nothing.'
         }
+        # PC changes the watch task queued and no sync has carried yet. Only a calm row turns into this, so a
+        # problem, a running sync or a first sync keeps its own pill.
+        $waitingSince = $null
+        if ($null -ne $Waiting -and $Waiting.Changed -and -not $Paused -and -not $Stopped -and $null -eq $coverageName -and
+            $pill -in @('Up to date', 'Completed')) {
+            $pill = 'Changes waiting'; $tone = 'wait'
+            $waitingSince = $Waiting.Since
+            $progressDetail = 'Changes on this PC since {0} are not in PikPak yet.' -f (Format-GuiWhen $Waiting.Since $Now)
+            $next = ConvertTo-GuiDate $Waiting.NextTry
+            if ($dayFull) { $progressDetail += " They upload after today's transfer limit resets." }
+            elseif ($null -ne $next -and $next -gt $Now) { $progressDetail += ' Next try {0}.' -f (Format-GuiWhen $next $Now) }
+            else { $progressDetail += ' They upload at the next check, within about 5 minutes.' }
+        }
         if ($Paused -or $Stopped) { $progress = $null; $progressDetail = $null; $coverageActive = $false }
         # IssueKind lets the app word Repair for the problem (delete-safety: Repair brings the files back).
         [pscustomobject]@{
             Name = $Name; Local = $Local; Private = $IsPrivate; Pill = $pill; PillTone = $tone; Issue = $msg; IssueKind = $kind
             Paused = [bool]$Paused; Missing = $missingKind; Id = $Id; Stopped = [bool]$Stopped
             RunToken = $token; RunState = $progress; ProgressDetail = $progressDetail; LastSynced = $lastSynced
-            CoverageName = $coverageName; CoverageActive = $coverageActive
+            CoverageName = $coverageName; CoverageActive = $coverageActive; WaitingSince = $waitingSince
         }
     }
     $localByKey = @{}; $pausedByKey = @{}; $idByKey = @{}
@@ -401,7 +448,7 @@ function Get-GuiStatus {
         if ($isPrivate) { $key = 'private:' + $key }
         $owner = $null
         if ($null -ne $tt -and -not (Test-TreeRegionRoot -TreeEntry $tt)) { $owner = Get-TreeRegionRoot -TreeEntry $tt }
-        $r = & $newRow $row.Name $localByKey[$rk] $isPrivate $row.Seeded $isPaused $idByKey[$rk] $isStopped $State.Pairs[$key] $owner
+        $r = & $newRow $row.Name $localByKey[$rk] $isPrivate $row.Seeded $isPaused $idByKey[$rk] $isStopped $State.Pairs[$key] $owner $waitingChanges[$key]
         if ($r.Pill -eq 'First sync incomplete') { $anyFirstIncomplete = $true }
         if ($r.Pill -eq 'Waiting to sync') { $anyWaitingToSync = $true }
         $stoppedBy = $null; $topLevel = $true; $stoppedInside = 0

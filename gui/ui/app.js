@@ -12,13 +12,14 @@ import {
   attentionRows, folderKey, revealSteps, revealChildren, isUnder
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
-import { detectionText } from './sync-folder.js';
+import { detectionText, pendingText } from './sync-folder.js';
 import { canStartSync, initSyncActivity } from './activity.js';
 import { convertBox } from './convert.js';
 import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
 import { pikpakTip } from './pikpak-name.js';
 import { settingsScreen, wireSettings, settingsTrayChanged } from './settings.js';
+import { createUpdates } from './update.js';
 
 // ===== confirm box ==================================================================================
 
@@ -79,6 +80,8 @@ function initConfirmBox() {
     if (r) r(dlg.returnValue);
   });
 }
+
+const updates = createUpdates({ invoke, say, confirmBox });
 
 // ===== router =======================================================================================
 
@@ -160,6 +163,7 @@ const home = {
   pendingRun: null,
   revealKey: null,
   configBusy: false,
+  watchLoaded: false, // the folder watcher has been asked to load its list since this page loaded
   tree: newTree()  // the folder tree (tree.js): which levels are open and their folders.tree answers
 };
 
@@ -204,6 +208,8 @@ function pollStatus() {
     try {
       home.status = await call('status');
       home.error = null;
+      // Once Home works (also right after setup), the watcher loads the folder list it watches.
+      if (!home.watchLoaded) { home.watchLoaded = true; invoke('watch_reload').catch(() => {}); }
       const sp = home.status.Space || {};
       if (sp.UsedBytes !== null && sp.UsedBytes !== undefined && sp.TotalBytes) {
         home.space = { used: Number(sp.UsedBytes), total: Number(sp.TotalBytes) };
@@ -225,6 +231,7 @@ function pollStatus() {
     if (app.current === 'home') renderHome();
     syncActivity.refresh(home.status, home.pendingRun);
     updateTray();
+    updates.onStatus(home.status, home.error);
   })().finally(() => {
     home.inflight = null;
     if (home.again) { home.again = false; pollStatus(); return; }
@@ -270,7 +277,8 @@ function updateTray() {
 function renderHome() {
   renderStatusBlock();
   const detection = $('#homeDetectionNote');
-  detection.textContent = detectionText(home.status?.ChangeDetection) || '';
+  const cd = home.status?.ChangeDetection;
+  detection.textContent = detectionText(cd) || pendingText(cd, home.status) || '';
   detection.hidden = !detection.textContent;
   renderAttention();
   renderMigrationBanner();
@@ -1289,6 +1297,8 @@ function wire() {
     else pollStatus();
     if (app.current === 'settings') settingsTrayChanged();
   }).catch(() => {});
+  // The app's folder watcher marked a changed folder or started its sync: show it now, not at the next poll.
+  listen('folder-changed', () => pollSoon()).catch(() => {});
 }
 
 async function start() {
@@ -1303,12 +1313,12 @@ async function start() {
     go('setup');
     return;
   }
-  try {
-    await call('config.get');
-  } catch (e) {
-    if (e && e.code === 'config-missing') { go('setup'); return; }
-    // Anything else (a broken settings file, the helper not starting): Home shows it as its status.
-  }
+  let failure = null;
+  try { await call('config.get'); } catch (e) { failure = e; }
+  // The engine answered, so this version works: a leftover download can go.
+  if (failure?.code !== 'internal') invoke('update_started').catch(() => {});
+  // Any other failure (a broken settings file, the helper not starting): Home shows it as its status.
+  if (failure?.code === 'config-missing') { go('setup'); return; }
   home.started = true;
   go('home'); // showHome reads `status` and `about`, and polling carries on from there
   runCleanupOnce();

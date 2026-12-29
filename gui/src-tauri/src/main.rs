@@ -5,6 +5,8 @@ mod autostart_migrate;
 mod bridge;
 mod engine;
 mod tray;
+mod updater;
+mod watcher;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -48,6 +50,12 @@ async fn gui_action(
     bridge::run_async(root, action, args, preview).await
 }
 
+/// Loads the watched folder list again (the window calls it once Home has a working status, e.g. after setup).
+#[tauri::command]
+fn watch_reload() {
+    watcher::reload();
+}
+
 #[tauri::command]
 fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
     AppInfo {
@@ -69,6 +77,9 @@ fn window_state_flags() -> StateFlags {
 }
 
 fn main() {
+    // Both before anything else: an update's new process must not reach single-instance while the old one runs.
+    updater::restore_name_if_old();
+    let handover = updater::handover_from_args();
     let preview_setup = has_flag("--preview-setup");
     let start_minimized = has_flag("--minimized");
     // PIKPAK_BACKUP_REPO, then the folders above the exe, then the engine the exe carries.
@@ -108,14 +119,27 @@ fn main() {
             preview_setup,
             app_name: app_name.clone(),
         })
+        .manage(updater::Updater::new(handover, dev.is_none(), preview_setup))
         .invoke_handler(tauri::generate_handler![
             gui_action,
             app_info,
             tray::set_tray_status,
-            tray::set_tray_paused
+            tray::set_tray_paused,
+            updater::update_state,
+            updater::update_check,
+            updater::update_download,
+            updater::update_save_copy,
+            updater::update_install,
+            updater::update_cancel,
+            updater::update_started,
+            watch_reload
         ])
         .setup(move |app| {
             tray::create(app.handle(), &app_name)?;
+            if !preview_setup {
+                let state = app.state::<AppState>();
+                watcher::start(app.handle().clone(), state.repo_root.clone());
+            }
             if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
                 let _ = window.set_title(&app_name);
             }

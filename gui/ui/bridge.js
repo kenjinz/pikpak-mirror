@@ -156,7 +156,7 @@ export async function openPath(path) {
   return invoke('plugin:opener|open_path', { path });
 }
 
-/** Opens a URL with its Windows handler; only URLs the capability's scope allows (PikPak's web page). */
+/** Opens a URL with its Windows handler; only URLs the capability's scope allows (PikPak's web page and this app's releases). */
 export async function openUrl(url) {
   const t = tauri();
   if (t.opener && typeof t.opener.openUrl === 'function') return t.opener.openUrl(url);

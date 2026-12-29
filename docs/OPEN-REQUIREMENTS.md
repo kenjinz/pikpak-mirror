@@ -73,6 +73,7 @@ you merge to main").
 | V34 | **Make encrypted on a subfolder row.** | Use a small synced test folder (under 1 MB) with a plain subfolder that is not set up on its own: **...** on the subfolder, **Make encrypted**, confirm. The subfolder gets its own row, **Encrypted**, its files are encrypted in PikPak, and the plain copy is in PikPak's trash. **Make encrypted** is off on a subfolder inside a stopped folder, with the reason on hover |
 | V35 | **The pending line after a budget-cut change.** | With a small test folder (under 1 MB) and `DailyBudgetGB` set very low for a moment (as in V11), make the folder encrypted: until the upload is complete, its row says "Its old copy in PikPak is deleted once the new copy is complete and checked." The old copy stays in PikPak until the upload is complete; when it is, the old copy goes to PikPak's trash, a notification says so, and the line disappears |
 | V36 | **Sync Activity during a 100 to 200 GB comparison and transfer.** | Open the panel during an authorized large sync. Check that comparison remains indeterminate, active files show measured progress, and the Uploaded tab agrees with completed PikPak uploads. |
+| V39 | **In-app update (owner).** Use a virtual machine or another PC, and a spare PikPak account. Never the live PC or your own PikPak account, not even with a second Windows account: the scheduled tasks and the folder list backup in PikPak are shared. Sync only a test PikPak folder under 1 MB. Two releases that have the updater (0.4.0 has none) are enough for the main check; checking that a second update replaces `.old.exe` needs three. | Update while a sync runs (it waits); quit, delete `X.exe` and open `X.old.exe`; see whether SmartScreen asks about the new exe. Save an older version as a copy. Check that the old process is gone and the app opens again by itself. After the update `.old.exe` is there and `.download` is not. With a third release, a second update replaces `.old.exe`. |
 
 ### Targeted first sync owner checks
 
@@ -98,7 +99,7 @@ first merge for eligible pending regions. See [the implementation plan](superpow
 
 - PikPak reports no file times. When a file was changed on both sides, the PC's version keeps the name and the other one is saved as `.conflict1`.
 - An edit made in PikPak that keeps the exact same file size is not detected.
-- A new file is safe in PikPak only after the sync that uploaded it (up to the sync interval).
+- A new file is safe in PikPak only after the sync that uploaded it (usually 5 to 20 minutes with the watch task, up to the sync interval otherwise). Home shows folders with **Changes waiting**; it counts folders, not files.
 - An upload killed by a power cut can leave a hidden stub that blocks that one file name in PikPak, and PikPak does not clear it by itself. The fix is to rename the file on the PC (README "Stuck uploads").
 - Files deleted in PikPak are kept 30 days on this PC only; they are lost with its disk. For encrypted folders those PC-side copies are readable, not encrypted.
 - `D:\PrivateMock` is mock data. Replace it with real files you want encrypted, then confirm again (the app does this when you add the folder).

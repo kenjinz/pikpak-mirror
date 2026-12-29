@@ -166,6 +166,10 @@
     <p class="small" id="homeBackupNote" style="margin:.5rem 0 0" hidden></p>
     <p class="small" id="homeDetectionNote" style="margin:.5rem 0 0" hidden></p>
     <p class="msg" id="homeMsg" aria-live="polite" hidden></p>
+    <div class="status" id="updateBanner" role="status" hidden>
+      <div><h3 id="updateBannerTitle"></h3><p id="updateBannerNote" hidden></p></div>
+      <div class="row-actions"><button class="btn btn-quiet" id="updateBannerNotes">What&rsquo;s new</button><button class="btn" id="updateBannerCancel" hidden>Cancel</button><button class="btn btn-primary" id="updateBannerGo">Update&hellip;</button></div>
+    </div>
     <div class="status warn" id="migrationBanner" role="status" hidden>
       <div><h3>PikPak needs to be reorganised for the new folder tree. Nothing syncs until it is.</h3></div>
       <div class="row-actions"><button class="btn btn-primary" id="migrationOpen">Reorganise&hellip;</button></div>
@@ -284,6 +288,16 @@
         <div class="srow"><label for="setAutostart"><span>Start PikPak Sync when I sign in to Windows<span class="small">It waits quietly in the tray icon.</span></span></label><input type="checkbox" class="switch" id="setAutostart"></div>
       </div>
       <p class="msg" id="setAutoMsg" aria-live="polite" hidden></p>
+
+      <h4 class="section">App updates</h4>
+      <div class="set">
+        <div class="srow"><span><span id="updCurrent">Version</span><span class="small" id="updChecked"></span></span><button class="btn" id="updCheck">Check for updates</button></div>
+      </div>
+      <p class="note" id="updOff" hidden></p>
+      <div class="set" id="updList"></div>
+      <div class="row-actions"><span class="small" id="updJob" aria-live="polite" hidden></span><button class="btn" id="updCancel" hidden>Cancel</button></div>
+      <p class="msg" id="updMsg" aria-live="polite" hidden></p>
+      <p class="small" id="updNote"></p>
 
       <details class="adv" id="setAdv">
         <summary>Advanced</summary>
