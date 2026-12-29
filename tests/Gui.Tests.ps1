@@ -65,6 +65,41 @@ Describe 'Get-GuiStatus' {
         @($r.Folders | Where-Object { $_.Name -eq 'Apart' })[0].InsidePair | Should -BeFalse
         @($r.Folders | Where-Object { $_.Name -eq 'Secret' })[0].Private | Should -BeTrue
     }
+    It 'a calm row with PC changes waiting says Changes waiting, since when and when they upload' {
+        $facts.WaitingChanges = @{
+            Alpha = @{ Since = $Now.AddMinutes(-20).ToString('o'); NextTry = $Now.AddMinutes(-20).ToString('o'); Changed = $true }
+            Beta  = @{ Since = $Now.AddMinutes(-20).ToString('o'); NextTry = $Now.ToString('o'); Changed = $false }
+        }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $alpha = @($r.Folders | Where-Object Name -eq 'Alpha')[0]
+        $alpha.Pill | Should -Be 'Changes waiting'; $alpha.PillTone | Should -Be 'wait'
+        $alpha.WaitingSince | Should -Not -BeNullOrEmpty
+        $alpha.ProgressDetail | Should -Be 'Changes on this PC since today at 13:25 are not in PikPak yet. They upload at the next check, within about 5 minutes.'
+        # A recheck alone is not a change the user made.
+        @($r.Folders | Where-Object Name -eq 'Beta')[0].Pill | Should -Be 'Up to date'
+    }
+    It 'Changes waiting names a later retry, or the daily limit when it is used up' {
+        $facts.WaitingChanges = @{ Alpha = @{ Since = $Now.AddMinutes(-20).ToString('o'); NextTry = $Now.AddMinutes(10).ToString('o'); Changed = $true } }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts
+        $r.Folders[0].ProgressDetail | Should -Match 'Next try today at 13:55\.$'
+        $st = New-GuiState (Get-Ago 1)
+        $st.Day = (Get-DayKey -Now $Now); $st.DayBytes = [long]2GB
+        $r = Get-GuiStatus -Config $cfg -State $st -Now $Now -Facts $facts
+        $r.Folders[0].ProgressDetail | Should -Match "today's transfer limit resets\.$"
+    }
+    It 'Changes waiting never hides a problem, a pause or a first sync' {
+        $facts.WaitingChanges = @{
+            Alpha = @{ Since = $Now.ToString('o'); NextTry = $Now.ToString('o'); Changed = $true }
+            Beta  = @{ Since = $Now.ToString('o'); NextTry = $Now.ToString('o'); Changed = $true }
+        }
+        $cfg.Pairs[1].Paused = $true
+        $info = @{ Started = $null; Finished = $null; Result = 'failed'; Issues = @(@{ Pair = 'Alpha'; Kind = 'delete-safety'; Message = 'Too many deletes.' }) }
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) $info) -Now $Now -Facts $facts
+        @($r.Folders | Where-Object Name -eq 'Alpha')[0].Pill | Should -Be 'Needs attention'
+        @($r.Folders | Where-Object Name -eq 'Beta')[0].Pill | Should -Be 'Paused'
+        $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1) -Seeded $false) -Now $Now -Facts $facts
+        @($r.Folders | Where-Object Name -eq 'Alpha')[0].Pill | Should -Be 'First sync incomplete'
+    }
     It 'config-error: bad, with the first error as detail' {
         $facts.ConfigErrors = @('Pair X has no Local')
         $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 1)) -Now $Now -Facts $facts

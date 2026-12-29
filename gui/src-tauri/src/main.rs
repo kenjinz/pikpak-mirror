@@ -6,6 +6,7 @@ mod bridge;
 mod engine;
 mod tray;
 mod updater;
+mod watcher;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -47,6 +48,12 @@ async fn gui_action(
     let root = state.repo_root.clone();
     let preview = preview || state.preview_setup;
     bridge::run_async(root, action, args, preview).await
+}
+
+/// Loads the watched folder list again (the window calls it once Home has a working status, e.g. after setup).
+#[tauri::command]
+fn watch_reload() {
+    watcher::reload();
 }
 
 #[tauri::command]
@@ -124,10 +131,15 @@ fn main() {
             updater::update_save_copy,
             updater::update_install,
             updater::update_cancel,
-            updater::update_started
+            updater::update_started,
+            watch_reload
         ])
         .setup(move |app| {
             tray::create(app.handle(), &app_name)?;
+            if !preview_setup {
+                let state = app.state::<AppState>();
+                watcher::start(app.handle().clone(), state.repo_root.clone());
+            }
             if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW) {
                 let _ = window.set_title(&app_name);
             }

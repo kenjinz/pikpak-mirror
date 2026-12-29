@@ -135,6 +135,7 @@ pub fn is_write_action(action: &str) -> bool {
             | "holding.restore"
             | "sync.repair"
             | "sync.folder"
+            | "watch.changed"
             | "sync.startTargets"
             | "cleanup"
             | "folders.ensureIds"
