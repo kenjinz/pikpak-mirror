@@ -1,0 +1,180 @@
+[
+  {
+    "tag_name": "v0.9.0",
+    "name": "listed before 0.10.0",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.9.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.9.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.9.0/PikPak-Sync-v0.9.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.4.0",
+    "name": "installed",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.4.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.4.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.4.0/PikPak-Sync-v0.4.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.10.0",
+    "name": "stable update",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.10.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.10.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.10.0/PikPak-Sync-v0.10.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.3.0",
+    "name": "older",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.3.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.3.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.3.0/PikPak-Sync-v0.3.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.0.0-rc.1",
+    "name": "not an X.Y.Z tag",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v1.0.0-rc.1",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v1.0.0-rc.1-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v1.0.0-rc.1/PikPak-Sync-v1.0.0-rc.1-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.0.0",
+    "name": "prerelease",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v1.0.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v1.0.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v1.0.0/PikPak-Sync-v1.0.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v2.0.0",
+    "name": "draft",
+    "draft": true,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v2.0.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v2.0.0-windows-x64.exe",
+        "size": 3,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v2.0.0/PikPak-Sync-v2.0.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "nightly",
+    "name": "bad tag",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/nightly",
+    "assets": []
+  },
+  {
+    "tag_name": "v0.8.0",
+    "name": "no digest",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.8.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.8.0-windows-x64.exe",
+        "size": 3,
+        "digest": null,
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.8.0/PikPak-Sync-v0.8.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.7.0",
+    "name": "no exe asset",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.7.0",
+    "assets": []
+  },
+  {
+    "tag_name": "v0.6.0",
+    "name": "over 200 MB",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.6.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.6.0-windows-x64.exe",
+        "size": 209715201,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.6.0/PikPak-Sync-v0.6.0-windows-x64.exe"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.5.0",
+    "name": "empty asset",
+    "draft": false,
+    "prerelease": false,
+    "published_at": "2026-11-01T12:00:00Z",
+    "html_url": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.5.0",
+    "assets": [
+      {
+        "name": "PikPak-Sync-v0.5.0-windows-x64.exe",
+        "size": 0,
+        "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "browser_download_url": "https://github.com/kenjinz/pikpak-mirror/releases/download/v0.5.0/PikPak-Sync-v0.5.0-windows-x64.exe"
+      }
+    ]
+  }
+]

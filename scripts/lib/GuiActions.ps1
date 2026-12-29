@@ -566,6 +566,8 @@ function Invoke-GuiActionStatus {
     $status = Get-GuiStatus -Config $cfg -State $state -Now $Ctx.Now -Facts $facts
     $status['backup'] = Get-GuiBackupInfo -Config $cfg -Now $Ctx.Now
     $conversions = @(Get-ConversionActivity $cfg.StateDir)
+    # The app updater takes sync.lock here while it replaces the program.
+    $status['StateDir'] = [string]$cfg.StateDir
     $status['ConversionActive'] = @($conversions | Where-Object Kind -eq 'active').Count -gt 0
     $status['ConversionStamp'] = (@($conversions | ForEach-Object { $_.Id + ':' + $_.Updated + ':' + $_.Kind }) -join '|')
     $purge = Get-LatestPurgeActivity $cfg.StateDir

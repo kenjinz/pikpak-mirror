@@ -5,6 +5,7 @@ mod autostart_migrate;
 mod bridge;
 mod engine;
 mod tray;
+mod updater;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -69,6 +70,9 @@ fn window_state_flags() -> StateFlags {
 }
 
 fn main() {
+    // Both before anything else: an update's new process must not reach single-instance while the old one runs.
+    updater::restore_name_if_old();
+    let handover = updater::handover_from_args();
     let preview_setup = has_flag("--preview-setup");
     let start_minimized = has_flag("--minimized");
     // PIKPAK_BACKUP_REPO, then the folders above the exe, then the engine the exe carries.
@@ -108,11 +112,19 @@ fn main() {
             preview_setup,
             app_name: app_name.clone(),
         })
+        .manage(updater::Updater::new(handover, dev.is_none(), preview_setup))
         .invoke_handler(tauri::generate_handler![
             gui_action,
             app_info,
             tray::set_tray_status,
-            tray::set_tray_paused
+            tray::set_tray_paused,
+            updater::update_state,
+            updater::update_check,
+            updater::update_download,
+            updater::update_save_copy,
+            updater::update_install,
+            updater::update_cancel,
+            updater::update_started
         ])
         .setup(move |app| {
             tray::create(app.handle(), &app_name)?;

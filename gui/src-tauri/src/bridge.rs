@@ -161,6 +161,11 @@ pub fn is_write_action(action: &str) -> bool {
 /// Held for the whole child run of every write action, from the page and the tray alike.
 static WRITE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
+/// For the updater: while it holds this, no write action starts.
+pub fn try_write_lock() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    WRITE_LOCK.try_lock().ok()
+}
+
 /// A finished child (`output`) or one stopped at its deadline (`output: None`).
 pub struct ChildRun {
     pub pid: u32,
