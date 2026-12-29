@@ -219,6 +219,13 @@ These checks could not be done from the branch without touching the live sync. D
 6. **Tidy the branch:** `git worktree remove G:\pikpak-mirror\.worktrees\sync-focus`, then
    `git branch -d feat/sync-focus`.
 
+## App updates
+
+The app checks GitHub once a day and downloads only after a click (`gui/src-tauri/src/updater`, `gui/ui/update.js`).
+It installs when no sync, conversion, purge or app write runs, holding `sync.lock` through the swap and restart.
+The previous version stays in the app's folder as `<name>.old.exe` until the user deletes it or the next update
+replaces it. The download `<name>.download` is removed at the next start.
+
 ## Free and Premium accounts
 
 On a **free account** (6 GiB storage) keep the limits low: `DailyBudgetGB = 1` and `MonthlyBudgetGB = 30` (the

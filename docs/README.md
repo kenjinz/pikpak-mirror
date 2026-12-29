@@ -66,10 +66,12 @@ it. It is one file: the scripts are inside it, so there is nothing to install an
   `.exe` afterwards. The tray app does: if you switch on **Start PikPak Sync when I sign in to Windows**, Windows
   starts that exact file, so keep it in a permanent place (not Downloads). If you move it later, switch that
   setting off and on again.
-- **Update:** quit PikPak Sync from the tray icon (**Quit**), then run the new `.exe`. It replaces the scripts and
-  keeps your settings (including an edited `config\filters.txt`). An older `.exe` never replaces the scripts of a
-  newer one, so starting an old copy by mistake does no harm to the engine. If start-with-Windows is on, switch it
-  off and on again from the new `.exe` so Windows starts the new file.
+- **Update:** use **Settings**, **App updates**, or the banner on Home. The app keeps its file name and place, waits
+  for a running sync, and keeps the previous version next to it as `<name>.old.exe`: delete it whenever you like once
+  the new version works; the next update replaces it (see [Updating](../README.md#updating)). By hand: quit PikPak Sync from the tray icon (**Quit**), then run the new
+  `.exe`; if start-with-Windows is on, switch it off and on again from the new `.exe` so Windows starts the new file.
+  Either way your settings stay (including an edited `config\filters.txt`). An older `.exe` never replaces the
+  scripts of a newer one.
 - **Check the download:** compare `(Get-FileHash .\PikPak-Sync-*.exe -Algorithm SHA256).Hash` with the `.sha256`
   file on the Releases page.
 - Which scripts an `.exe` uses, in this order: the folder in `PIKPAK_BACKUP_REPO` if it is set; else the project

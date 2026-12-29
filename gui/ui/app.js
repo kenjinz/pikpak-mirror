@@ -19,6 +19,7 @@ import { setupScreens, wireSetup } from './setup.js';
 import { restoreScreens, wireRestore } from './restore.js';
 import { pikpakTip } from './pikpak-name.js';
 import { settingsScreen, wireSettings, settingsTrayChanged } from './settings.js';
+import { createUpdates } from './update.js';
 
 // ===== confirm box ==================================================================================
 
@@ -79,6 +80,8 @@ function initConfirmBox() {
     if (r) r(dlg.returnValue);
   });
 }
+
+const updates = createUpdates({ invoke, say, confirmBox });
 
 // ===== router =======================================================================================
 
@@ -228,6 +231,7 @@ function pollStatus() {
     if (app.current === 'home') renderHome();
     syncActivity.refresh(home.status, home.pendingRun);
     updateTray();
+    updates.onStatus(home.status, home.error);
   })().finally(() => {
     home.inflight = null;
     if (home.again) { home.again = false; pollStatus(); return; }
@@ -1309,12 +1313,12 @@ async function start() {
     go('setup');
     return;
   }
-  try {
-    await call('config.get');
-  } catch (e) {
-    if (e && e.code === 'config-missing') { go('setup'); return; }
-    // Anything else (a broken settings file, the helper not starting): Home shows it as its status.
-  }
+  let failure = null;
+  try { await call('config.get'); } catch (e) { failure = e; }
+  // The engine answered, so this version works: a leftover download can go.
+  if (failure?.code !== 'internal') invoke('update_started').catch(() => {});
+  // Any other failure (a broken settings file, the helper not starting): Home shows it as its status.
+  if (failure?.code === 'config-missing') { go('setup'); return; }
   home.started = true;
   go('home'); // showHome reads `status` and `about`, and polling carries on from there
   runCleanupOnce();
