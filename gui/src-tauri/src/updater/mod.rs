@@ -364,7 +364,7 @@ pub fn update_cancel(up: State<'_, Updater>) {
     }
 }
 
-/// The new version works: let syncs run again and remove a leftover download. The old copy stays.
+/// The new version works: let syncs run again, and remove the old copy and a leftover download.
 #[tauri::command]
 pub fn update_started(up: State<'_, Updater>) {
     up.handover.lock().unwrap().take();

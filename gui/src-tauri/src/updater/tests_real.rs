@@ -128,8 +128,8 @@ fn a_running_app_is_replaced_and_the_new_one_takes_over_the_sync_lock() {
 
     until("cleanup", || swap::cleanup(&names).is_empty());
     let left: Vec<_> = fs::read_dir(&app).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(left, ["X.exe", "X.old.exe"]); // no X.download
-    assert_eq!(download::sha256_file(&names.old).unwrap(), old_hash, "the old copy is kept");
+    assert_eq!(left, ["X.exe"]);
+    assert_eq!(download::sha256_file(&names.exe).unwrap(), expected.sha256, "the new version stays");
     put(&root.0.join("go"), b"");
     until("the new app to exit", || fs::remove_file(&names.exe).is_ok());
     assert!(snapshot(&user) == before, "the user's files changed");

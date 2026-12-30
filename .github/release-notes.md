@@ -13,7 +13,7 @@ Early release: so far it has been used on one Windows 11 PC.
 - The first run needs **internet**: setup downloads rclone (a pinned version, checked against its SHA-256).
 - Where it keeps things: the app's scripts in `%LOCALAPPDATA%\PikPakSync` (your settings are in `config` there and are never overwritten by an update), and logs and sync state in `%LOCALAPPDATA%\PikPakMirror`.
 - Keep the `.exe` somewhere permanent (not Downloads) if you turn on "Start PikPak Sync when I sign in to Windows": Windows starts that exact file.
-- To update, quit PikPak Sync from the tray icon, then run the new `.exe`. Your settings stay, and an older `.exe` never replaces a newer one's scripts.
+- To update from 0.5.0 or later, use **Settings**, **App updates** in the app. By hand: quit PikPak Sync from the tray icon, then run the new `.exe`. Your settings stay, and an older `.exe` never replaces a newer one's scripts.
 
 ## Check your download
 
