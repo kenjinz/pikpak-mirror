@@ -2,7 +2,7 @@
 // decides when to ask. It only reads the sync status Home already has and never starts or stops a sync.
 
 import { openUrl, listen } from './bridge.js';
-import { ELLIPSIS, $, h, asList, messageOf, fmtDay } from './util.js';
+import { ELLIPSIS, $, h, messageOf } from './util.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const MB = 1024 * 1024;
@@ -25,16 +25,13 @@ function waitingText(version, why) {
 const errorText = (e, fallback) => (typeof e === 'string' ? e : messageOf(e, fallback));
 const hasPage = () => typeof document !== 'undefined';
 
-const saveDialog = defaultPath => window.__TAURI__.dialog.save(
-  { title: 'Save a copy of PikPak Sync', defaultPath, filters: [{ name: 'Program', extensions: ['exe'] }] });
-
 /** The instance the Settings hooks below talk to. */
 let current = null;
 
-export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDest = saveDialog }) {
+export function createUpdates({ invoke, say, confirmBox, now = Date.now }) {
   let state = null;       // update_state()
   let lastCheck;          // when this run last asked GitHub
-  let job = null;         // {version, phase: 'downloading' | 'saving' | 'waiting' | 'installing', why, done, total}
+  let job = null;         // {version, notesUrl, phase: 'downloading' | 'waiting' | 'installing', why, done, total}
   let why = 'unknown';    // idleFrom of the last status poll
 
   const tell = (text, kind) => { say('homeMsg', text, kind); say('updMsg', text, kind); };
@@ -63,18 +60,19 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
     }
   }
 
+  /** The Settings button. A newer version shows as its own row, so only the other answers need a message. */
   async function checkNow() {
     say('updMsg', 'Checking' + ELLIPSIS, 'busy');
     try {
       const feed = await check();
-      say('updMsg', feed.latest ? 'PikPak Sync ' + feed.latest + ' is available.' : 'You have the newest version.');
+      say('updMsg', feed.latest ? '' : 'You have the newest version.');
     } catch (e) {
       say('updMsg', errorText(e, 'Couldn’t reach GitHub. Try again later.'), 'problem');
     }
   }
 
   /** Runs one download with its progress. False when it failed or was cancelled. */
-  async function download(mine, command, args) {
+  async function download(mine) {
     job = mine;
     tell('');
     render();
@@ -86,7 +84,7 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
         mine.total = p.total;
         render();
       });
-      if (job === mine) await invoke(command, args);
+      if (job === mine) await invoke('update_download', { version: mine.version });
     } catch (e) {
       if (job === mine) {
         job = null;
@@ -101,13 +99,15 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
 
   async function update(version) {
     if (job) return;
+    const latest = state?.feed?.latest;
+    const notesUrl = latest?.version === version ? latest.notesUrl : '';
     const body = !hasPage() ? [] : [
       h('p', { text: 'PikPak Sync closes and opens again on the new version. Your folders and settings stay as they are.' }),
       h('p', { text: 'Before you update, check that all your folders have finished syncing.' })
     ];
     if (!await confirmBox({ title: 'Update to ' + version + '?', body, ok: 'Update' }) || job) return;
-    const mine = { version, phase: 'downloading' };
-    if (!await download(mine, 'update_download', { version })) return;
+    const mine = { version, notesUrl, phase: 'downloading' };
+    if (!await download(mine)) return;
     mine.phase = 'waiting';
     mine.why = why === 'idle' ? 'app' : why;
     render();
@@ -138,16 +138,6 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
     await refresh();
   }
 
-  async function saveCopy(version) {
-    if (job) return;
-    const dest = await pickDest('PikPak-Sync-v' + version + '-windows-x64.exe');
-    if (!dest || job) return;
-    if (!await download({ version, phase: 'saving' }, 'update_save_copy', { version, dest })) return;
-    job = null;
-    say('updMsg', 'Saved a copy of ' + version + ' to ' + dest + '.');
-    render();
-  }
-
   function jobText() {
     if (!job) return '';
     if (job.phase === 'waiting') return waitingText(job.version, job.why);
@@ -163,33 +153,19 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
     $(cancelId).hidden = !job || job.phase === 'installing';
   }
 
-  function renderBanner() {
-    if (!hasPage()) return;
-    const feed = state?.feed;   // the banner: only a newer release that is not a prerelease
-    const found = !state?.off && asList(feed?.releases).find(r => r.version === feed.latest && r.relation === 'newer' && !r.prerelease);
-    const shown = found || (job && job.phase !== 'saving');
-    $('#updateBanner').hidden = !shown;
+  /** The banner or the Settings row: the version being installed, or else the newer one found. */
+  function renderFound(id, shown) {
+    $(id).hidden = !shown;
     if (!shown) return;
-    const named = (job?.phase !== 'saving' && job?.version) || found.version;
-    const notes = asList(feed?.releases).find(r => r.version === named);
-    $('#updateBannerTitle').textContent = 'PikPak Sync ' + named + ' is available.';
-    Object.assign($('#updateBannerNotes'), { hidden: !notes }).dataset.url = notes?.notesUrl || '';
-    Object.assign($('#updateBannerGo'), { hidden: !found || !!job }).dataset.version = found ? found.version : '';
-    showJob('#updateBannerNote', '#updateBannerCancel');
+    $(id + 'Title').textContent = 'PikPak Sync ' + shown.version + ' is available.';
+    Object.assign($(id + 'Notes'), { hidden: !shown.notesUrl }).dataset.url = shown.notesUrl;
+    Object.assign($(id + 'Go'), { hidden: !!job || !!state?.off }).dataset.version = shown.version;
   }
 
-  function row(r) {
-    const button = (text, run, primary) =>
-      h('button', { class: primary ? 'btn btn-primary' : 'btn', text, disabled: !!job, onclick: () => run(r.version) });
-    const label = [r.version, fmtDay(String(r.date || '').slice(0, 10)), r.relation === 'current' ? 'installed' : '', r.prerelease ? 'prerelease' : '']
-      .filter(Boolean).join(' · ');
-    return h('div', { class: 'srow' },
-      h('span', {}, label + ' ',
-        h('button', { class: 'btn btn-quiet', text: 'What’s new', onclick: () => openUrl(r.notesUrl).catch(() => {}) })),
-      h('span', { class: 'row-actions' },
-        !r.installable ? h('span', { class: 'small', text: 'No verified download' }) : null,
-        r.installable && !state.off && r.relation === 'newer' ? button('Update' + ELLIPSIS, update, true) : null,
-        r.installable && !state.off ? button('Save a copy' + ELLIPSIS, saveCopy) : null));
+  function renderBanner() {
+    if (!hasPage()) return;
+    renderFound('#updateBanner', job || (state?.off ? null : state?.feed?.latest));
+    showJob('#updateBannerNote', '#updateBannerCancel');
   }
 
   function renderSettings() {
@@ -206,16 +182,14 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now, pickDes
     $('#updOff').hidden = !off;
     const at = state.feed?.checkedAt;
     $('#updChecked').textContent = at ? 'Last checked ' + new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + '.' : '';
-    const rows = asList(state.feed?.releases).map(row);
-    $('#updList').hidden = !rows.length;
-    $('#updList').replaceChildren(...rows);
+    renderFound('#updFound', job || state.feed?.latest);
     $('#updNote').textContent = 'PikPak Sync looks for new versions on GitHub once a day and downloads only when you click. An update '
       + 'keeps the previous version next to the app as ' + state.oldName + '; delete it whenever you like once the new version works. '
       + 'The next update replaces it. Downloads use ' + exe.replace(/\.exe$/i, '.download') + ' in the same folder.';
     showJob('#updJob', '#updCancel');
   }
 
-  return (current = { onStatus, checkNow, update, cancel, saveCopy, renderSettings, renderBanner, refresh });
+  return (current = { onStatus, checkNow, update, cancel, renderSettings, renderBanner, refresh });
 }
 
 /** Settings opened: show what Rust already knows (no network). */
@@ -228,6 +202,8 @@ export function wireUpdates() {
   click('#updCheck', () => current.checkNow());
   click('#updCancel', () => current.cancel());
   click('#updateBannerCancel', () => current.cancel());
-  click('#updateBannerGo', b => current.update(b.dataset.version));
-  click('#updateBannerNotes', b => openUrl(b.dataset.url).catch(() => {}));
+  for (const id of ['#updateBanner', '#updFound']) {
+    click(id + 'Go', b => current.update(b.dataset.version));
+    click(id + 'Notes', b => openUrl(b.dataset.url).catch(() => {}));
+  }
 }

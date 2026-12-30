@@ -294,7 +294,9 @@
         <div class="srow"><span><span id="updCurrent">Version</span><span class="small" id="updChecked"></span></span><button class="btn" id="updCheck">Check for updates</button></div>
       </div>
       <p class="note" id="updOff" hidden></p>
-      <div class="set" id="updList"></div>
+      <div class="set" id="updFound" aria-live="polite" hidden>
+        <div class="srow"><span id="updFoundTitle"></span><span class="row-actions"><button class="btn btn-quiet" id="updFoundNotes">What&rsquo;s new</button><button class="btn btn-primary" id="updFoundGo">Update&hellip;</button></span></div>
+      </div>
       <div class="row-actions"><span class="small" id="updJob" aria-live="polite" hidden></span><button class="btn" id="updCancel" hidden>Cancel</button></div>
       <p class="msg" id="updMsg" aria-live="polite" hidden></p>
       <p class="small" id="updNote"></p>

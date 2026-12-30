@@ -13,7 +13,7 @@ mod tests;
 mod tests_real;
 
 use download::{Http, Web};
-use release::{Release, Version};
+use release::{Asset, Release, Version};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -148,14 +148,14 @@ struct Feed {
 
 pub struct Updater {
     names: swap::Names,
-    /// Why download, install and save are refused: "dev", "preview" or "old-copy".
+    /// Why download and install are refused: "dev", "preview" or "old-copy".
     off: Option<&'static str>,
     current: Version,
     handover: Arc<Mutex<Option<File>>>,
     feed: Mutex<Option<Feed>>,
     downloaded: Mutex<Option<Expected>>,
     cancel: Arc<AtomicBool>,
-    /// Held by the one download, save or install that runs.
+    /// Held by the one download or install that runs.
     job: AsyncMutex<()>,
 }
 
@@ -203,35 +203,24 @@ impl Updater {
     fn feed_json(&self) -> Option<Value> {
         let feed = self.feed.lock().unwrap();
         let feed = feed.as_ref()?;
-        let releases: Vec<Value> = feed
-            .releases
-            .iter()
-            .map(|r| {
-                json!({
-                    "version": r.version.to_string(),
-                    "date": r.date,
-                    "notesUrl": r.notes_url,
-                    "prerelease": r.prerelease,
-                    "relation": release::relation(&r.version, &self.current),
-                    "installable": r.asset.is_some(),
-                })
-            })
-            .collect();
-        let latest = release::latest_upgrade(&feed.releases, &self.current).map(|r| r.version.to_string());
-        Some(json!({ "checkedAt": feed.checked_at, "latest": latest, "releases": releases }))
+        let latest = release::latest_upgrade(&feed.releases, &self.current)
+            .map(|r| json!({ "version": r.version.to_string(), "notesUrl": r.notes_url }));
+        Some(json!({ "checkedAt": feed.checked_at, "latest": latest }))
+    }
+
+    /// The download for `version`, which must be the newest release: no other version is ever downloaded.
+    fn offered(&self, version: &str) -> Result<(Version, Asset), String> {
+        let feed = self.feed.lock().unwrap();
+        feed.as_ref()
+            .and_then(|f| release::latest_upgrade(&f.releases, &self.current))
+            .filter(|r| r.version.to_string() == version)
+            .and_then(|r| Some((r.version, r.asset.clone()?)))
+            .ok_or_else(|| "That version can't be downloaded. Check for updates again.".into())
     }
 
     /// Downloads `version` to `X.download` and verifies it.
     async fn fetch(&self, app: &AppHandle, version: &str) -> Result<Expected, String> {
-        let (version, asset) = {
-            let feed = self.feed.lock().unwrap();
-            let releases = feed.as_ref().map(|f| f.releases.as_slice()).unwrap_or_default();
-            releases
-                .iter()
-                .find(|r| r.version.to_string() == version)
-                .and_then(|r| Some((r.version, r.asset.clone()?)))
-                .ok_or("That version can't be downloaded. Check for updates again.")?
-        };
+        let (version, asset) = self.offered(version)?;
         self.cancel.store(false, Ordering::SeqCst);
         *self.downloaded.lock().unwrap() = None;
         let path = self.names.download.clone();
@@ -296,31 +285,6 @@ pub async fn update_download(app: AppHandle, up: State<'_, Updater>, version: St
     let expected = up.fetch(&app, &version).await?;
     *up.downloaded.lock().unwrap() = Some(expected);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn update_save_copy(app: AppHandle, up: State<'_, Updater>, version: String, dest: String) -> Result<(), String> {
-    up.allowed()?;
-    let _job = up.job.try_lock().map_err(|_| WORKING)?;
-    if up.downloaded.lock().unwrap().is_some() {
-        return Err("An update is waiting. Cancel it before saving a copy.".into());
-    }
-    let dest = PathBuf::from(dest);
-    if swap::is_reserved(&up.names, &dest) {
-        return Err("PikPak Sync uses that file name itself. Choose another name or folder.".into());
-    }
-    up.fetch(&app, &version).await?;
-    let download = up.names.download.clone();
-    spawn_blocking(move || {
-        let copied = fs::copy(&download, &dest);
-        let _ = fs::remove_file(&download);
-        copied.map(drop).map_err(|e| {
-            crate::bridge::log(&format!("update: saving a copy failed: {e}"));
-            format!("Saving to {} didn't finish. Check or delete that file, then save again.", dest.display())
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

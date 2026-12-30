@@ -1,7 +1,7 @@
 //! Acceptance criteria of the simple updater. Temp folders only; no network, no engine, no real log.
 
 use super::download::{self, Http};
-use super::release::{self, Asset, Relation, Version};
+use super::release::{self, Asset, Version};
 use super::swap::{self, Names, SwapError};
 use super::{idle_from_status, install_core, Busy, Expected, Outcome};
 use serde_json::{json, Value};
@@ -136,9 +136,6 @@ fn the_feed_lists_plain_versions_and_offers_only_what_can_be_verified() {
     let current = Version(0, 4, 0);
     assert_eq!(release::latest_upgrade(&list, &current).unwrap().tag, "v0.10.0", "not the prerelease");
     assert!(release::latest_upgrade(&list, &Version(0, 10, 0)).is_none());
-    assert_eq!(release::relation(&Version(0, 10, 0), &current), Relation::Newer);
-    assert_eq!(release::relation(&current, &current), Relation::Current);
-    assert_eq!(release::relation(&Version(0, 3, 0), &current), Relation::Older);
     assert!(release::parse_releases(r#"{"message":"API rate limit exceeded"}"#).is_err());
 }
 
@@ -406,17 +403,6 @@ fn a_versioned_exe_name_keeps_its_name() {
 }
 
 #[test]
-fn a_saved_copy_cannot_take_the_updaters_names() {
-    let rig = Rig::new();
-    for name in ["X.exe", "x.OLD.exe", "X.Download"] {
-        assert!(swap::is_reserved(&rig.names, &rig.app.join(name)), "{name}");
-        assert!(!swap::is_reserved(&rig.names, &rig.user.join(name)), "{name} elsewhere is fine");
-    }
-    assert!(swap::is_reserved(&rig.names, &rig.app.join(".").join("X.exe")));
-    assert!(!swap::is_reserved(&rig.names, &rig.app.join("X-0.3.0.exe")));
-}
-
-#[test]
 fn a_write_action_waits_while_an_install_holds_the_write_lock() {
     let dir = Temp::new();
     // A stand-in bridge, so nothing runs the real engine or logs to the real gui.log.
@@ -445,20 +431,34 @@ fn dev_and_preview_builds_refuse_to_change_anything() {
     assert_eq!(off(true, false), Ok(()));
 }
 
-/// The names the page reads (update.js); its tests use a hand-written copy of this shape.
-#[test]
-fn the_feed_reaches_the_page_in_the_shape_it_reads() {
+fn with_feed(current: Version) -> super::Updater {
     let mut up = super::Updater::new(None, true, false);
-    up.current = Version(0, 4, 0);
+    up.current = current;
     assert_eq!(up.feed_json(), None);
     let releases = release::parse_releases(include_str!("../../tests/fixtures/updater/releases.json")).unwrap();
     *up.feed.lock().unwrap() = Some(super::Feed { checked_at: "now".into(), releases });
-    let feed = up.feed_json().unwrap();
-    assert_eq!((&feed["checkedAt"], &feed["latest"]), (&json!("now"), &json!("0.10.0")));
+    up
+}
+
+/// The names the page reads (update.js); its tests use a hand-written copy of this shape.
+#[test]
+fn the_feed_reaches_the_page_in_the_shape_it_reads() {
+    let notes = "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.10.0";
     assert_eq!(
-        feed["releases"][1],
-        json!({ "version": "0.10.0", "date": "2026-11-01T12:00:00Z",
-            "notesUrl": "https://github.com/kenjinz/pikpak-mirror/releases/tag/v0.10.0",
-            "prerelease": false, "relation": "newer", "installable": true })
+        with_feed(Version(0, 4, 0)).feed_json(),
+        Some(json!({ "checkedAt": "now", "latest": { "version": "0.10.0", "notesUrl": notes } }))
     );
+    assert_eq!(with_feed(Version(0, 10, 0)).feed_json(), Some(json!({ "checkedAt": "now", "latest": null })));
+}
+
+#[test]
+fn only_the_newest_release_can_be_downloaded() {
+    let up = with_feed(Version(0, 4, 0));
+    let (version, asset) = up.offered("0.10.0").unwrap();
+    assert_eq!((version, asset.name.as_str()), (Version(0, 10, 0), "PikPak-Sync-v0.10.0-windows-x64.exe"));
+    // A prerelease, a newer but not newest one, the installed one, an older one, one that does not exist.
+    for refused in ["1.0.0", "0.9.0", "0.4.0", "0.3.0", "9.9.9"] {
+        assert!(up.offered(refused).is_err(), "{refused}");
+    }
+    assert!(super::Updater::new(None, true, false).offered("0.10.0").is_err(), "nothing checked yet");
 }
