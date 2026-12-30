@@ -357,24 +357,30 @@ const NEIGHBOURS: [&str; 6] =
     ["X.old.exe.txt", "X.download.bak", "X.old2.exe", "X (1).old.exe", "Other.old.exe", "Other.download"];
 
 #[test]
-fn cleanup_deletes_only_the_download() {
+fn cleanup_deletes_the_old_copy_and_the_download_and_nothing_else() {
     let rig = Rig::new();
     put(&rig.names.old, OLD);
     for name in NEIGHBOURS {
         put(&rig.app.join(name), b"mine");
     }
-    let mut kept: Vec<String> = NEIGHBOURS.iter().map(|n| n.to_string()).chain(["X.exe".into(), "X.old.exe".into()]).collect();
+    let mut kept: Vec<String> = NEIGHBOURS.iter().map(|n| n.to_string()).chain(["X.exe".into()]).collect();
     kept.sort();
+    // A locked file is reported and left for the next start; it doesn't keep the other one.
+    let held = hold(&rig.names.old, 0);
+    assert_eq!(swap::cleanup(&rig.names), std::slice::from_ref(&rig.names.old));
+    assert!(rig.names.old.exists() && !rig.names.download.exists());
+    drop(held);
+    put(&rig.names.download, NEW);
     let held = hold(&rig.names.download, 0);
-    assert_eq!(swap::cleanup(&rig.names), std::slice::from_ref(&rig.names.download), "a locked file is reported");
-    assert!(rig.names.download.exists());
+    assert_eq!(swap::cleanup(&rig.names), std::slice::from_ref(&rig.names.download));
+    assert!(rig.names.download.exists() && !rig.names.old.exists());
     drop(held);
     assert!(swap::cleanup(&rig.names).is_empty());
     assert!(swap::cleanup(&rig.names).is_empty(), "nothing there is not a failure");
     let mut left: Vec<String> = rig.files().into_iter().map(|f| f.0).collect();
     left.sort();
     assert_eq!(left, kept);
-    assert_eq!(fs::read(&rig.names.old).unwrap(), OLD);
+    assert_eq!(fs::read(&rig.names.exe).unwrap(), OLD, "the app itself stays");
     rig.assert_user_data_untouched();
 }
 

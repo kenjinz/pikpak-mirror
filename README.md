@@ -21,9 +21,9 @@ internet. Early release: so far it has been used on one Windows 11 PC.
 - Use **Settings**, **App updates**, or the banner on Home. The app looks on GitHub once a day and installs only after you click and confirm.
 - It waits for a running sync, and never starts or stops one. It checks the download against the SHA-256 GitHub publishes.
 - The app keeps its file name and place, so shortcuts and start-with-Windows keep working. A name such as `PikPak-Sync-v0.4.0-windows-x64.exe` keeps its old number after an update.
-- The previous version stays next to the app as `<name>.old.exe`. Delete it whenever you like once the new version works; the next update replaces it.
+- The previous version stays next to the app as `<name>.old.exe`. The app deletes it by itself once the new version has started and its sync engine answers.
 - The download is `<name>.download`, removed afterwards. PikPak Sync uses both names in that folder, so don't use them for your own files.
-- The app only offers the newest version. If an update doesn't work for you, quit, delete the app's `.exe` and open `<name>.old.exe`. It still uses the sync scripts of the newest version you have run.
+- The app only offers the newest version. If the new version doesn't start properly, `<name>.old.exe` is still there: quit, delete the app's `.exe` and open it. It still uses the sync scripts of the newest version you have run. After that, older versions are on the [releases page](../../releases).
 - By hand still works: **Quit** in the tray menu, then run the new `.exe`.
 
 ## Your folder list is backed up

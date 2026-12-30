@@ -1315,7 +1315,7 @@ async function start() {
   }
   let failure = null;
   try { await call('config.get'); } catch (e) { failure = e; }
-  // The engine answered, so this version works: a leftover download can go.
+  // The engine answered, so this version works: the old copy and a leftover download can go.
   if (failure?.code !== 'internal') invoke('update_started').catch(() => {});
   // Any other failure (a broken settings file, the helper not starting): Home shows it as its status.
   if (failure?.code === 'config-missing') { go('setup'); return; }

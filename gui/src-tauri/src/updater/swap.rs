@@ -89,14 +89,17 @@ pub fn swap_back(names: &Names) -> Result<(), SwapError> {
     rename(&names.old, &names.exe).map_err(|_| SwapError::Halfway)
 }
 
-/// Deletes the download; returns it when it could not be deleted. The old copy stays for the user to delete or
-/// the next update to replace. Run as that old copy, this deletes nothing.
+/// Deletes the old copy and the download; returns those that could not be deleted. Only for a version that works:
+/// until then the old copy is the way back. Run as that old copy, this deletes nothing.
 pub fn cleanup(names: &Names) -> Vec<PathBuf> {
     if names.running_as_old {
         return Vec::new();
     }
-    let failed = fs::remove_file(&names.download).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
-    failed.then(|| names.download.clone()).into_iter().collect()
+    [&names.old, &names.download]
+        .into_iter()
+        .filter(|p| fs::remove_file(p).is_err_and(|e| e.kind() != io::ErrorKind::NotFound))
+        .cloned()
+        .collect()
 }
 
 /// Started as `X.old.exe` with `X.exe` missing: takes the name back. Returns the new path.
