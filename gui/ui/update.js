@@ -184,8 +184,8 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now }) {
     $('#updChecked').textContent = at ? 'Last checked ' + new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + '.' : '';
     renderFound('#updFound', job || state.feed?.latest);
     $('#updNote').textContent = 'PikPak Sync looks for new versions on GitHub once a day and downloads only when you click. An update '
-      + 'keeps the previous version next to the app as ' + state.oldName + '; delete it whenever you like once the new version works. '
-      + 'The next update replaces it. Downloads use ' + exe.replace(/\.exe$/i, '.download') + ' in the same folder.';
+      + 'keeps the previous version next to the app as ' + state.oldName + ' until the new version has started and works, then deletes it. '
+      + 'Downloads use ' + exe.replace(/\.exe$/i, '.download') + ' in the same folder.';
     showJob('#updJob', '#updCancel');
   }
 

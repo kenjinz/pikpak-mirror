@@ -224,8 +224,9 @@ These checks could not be done from the branch without touching the live sync. D
 The app checks GitHub once a day and downloads only after a click (`gui/src-tauri/src/updater`, `gui/ui/update.js`).
 It offers only the newest release: older versions and prereleases are never listed or downloaded.
 It installs when no sync, conversion, purge or app write runs, holding `sync.lock` through the swap and restart.
-The previous version stays in the app's folder as `<name>.old.exe` until the user deletes it or the next update
-replaces it. The download `<name>.download` is removed at the next start.
+The previous version stays in the app's folder as `<name>.old.exe` until the new version has started and the engine
+answers (`update_started`). It is then deleted together with a leftover `<name>.download`; a locked file is tried again
+at the next start.
 
 ## Free and Premium accounts
 
