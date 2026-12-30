@@ -109,17 +109,6 @@ pub fn restore_name(running: &Path) -> Option<PathBuf> {
     Some(names.exe)
 }
 
-/// Whether `dest` is one of the three names in the app's folder, which a saved copy must not take.
-pub fn is_reserved(names: &Names, dest: &Path) -> bool {
-    let folder = |p: &Path| {
-        let dir = p.parent().unwrap_or(p);
-        fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().to_lowercase()
-    };
-    let name = file_name(dest).to_lowercase();
-    folder(dest) == folder(&names.exe)
-        && [&names.exe, &names.old, &names.download].iter().any(|p| file_name(p).to_lowercase() == name)
-}
-
 pub fn start(exe: &Path, args: &[OsString]) -> io::Result<()> {
     Command::new(exe).args(args).spawn().map(drop)
 }
