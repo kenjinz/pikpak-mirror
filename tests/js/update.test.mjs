@@ -14,9 +14,8 @@ const busyStatuses = [
   ['purge', { ...idle, PurgeActive: true }],
 ];
 const failed = { code: 'internal', message: 'Something went wrong in PikPak Sync. Details are in the log.' };
-const release = (version, relation, prerelease = false) =>
-  ({ version, relation, prerelease, installable: true, date: '2026-11-01', notesUrl: 'https://github.com/kenjinz/pikpak-mirror/releases/tag/v' + version });
-const feed = { checkedAt: new Date(START).toISOString(), latest: '0.5.0', releases: [release('0.5.0', 'newer'), release('0.4.0', 'current')] };
+const release = version => ({ version, notesUrl: 'https://github.com/kenjinz/pikpak-mirror/releases/tag/v' + version });
+const feed = { checkedAt: new Date(START).toISOString(), latest: release('0.5.0') };
 const settle = () => new Promise(r => setImmediate(r));
 
 // A stand-in for the Rust commands. Like Tauri it rejects with a plain string, a cancelled download rejects, and it
@@ -151,7 +150,7 @@ test('a refused confirmation or a failed download queues nothing', async () => {
   assert.equal(broken.count('update_install'), 0);
 });
 
-// Just enough DOM for the banner and the Settings rows: elements by id, and what h() builds.
+// Just enough DOM for the banner and the Settings row: elements by id, and what h() builds.
 function fakePage(t) {
   class El {
     children = []; dataset = {}; hidden = false; textContent = ''; on = {};
@@ -159,8 +158,6 @@ function fakePage(t) {
     replaceChildren(...kids) { this.children = kids; }
     setAttribute(key, value) { this[key] = value; }
     addEventListener(type, run) { this.on[type] = run; }
-    get text() { return this.textContent + this.children.map(c => c.text ?? c).join(''); }
-    buttons() { return this.children.flatMap(c => (c instanceof El ? [...(c.tag === 'button' ? [c.textContent] : []), ...c.buttons()] : [])); }
   }
   const byId = {};
   globalThis.Node = El;
@@ -172,70 +169,76 @@ function fakePage(t) {
   return id => document.querySelector('#' + id);
 }
 
-test('the banner appears only for a newer release that is not a prerelease', async t => {
+test('the banner appears only when there is a newer release', async t => {
   const at = fakePage(t);
-  const shown = async (check, state) => {
+  const shown = async check => {
     at('updateBanner').hidden = true;
-    const app = fakeApp({ update_check: check, ...state });
-    await app.poll();
+    await fakeApp({ update_check: check }).poll();
     return !at('updateBanner').hidden;
   };
   assert.ok(await shown(() => feed));
   assert.match(at('updateBannerTitle').textContent, /0\.5\.0 is available/);
-  assert.ok(!await shown(() => ({ ...feed, latest: null, releases: [release('0.4.0', 'current')] })));
-  assert.ok(!await shown(() => ({ ...feed, latest: null, releases: [release('0.6.0', 'newer', true)] })));
+  assert.equal(at('updateBannerNotes').dataset.url, feed.latest.notesUrl);
+  assert.ok(!await shown(() => ({ ...feed, latest: null })));
   assert.ok(!await shown(() => { throw 'offline'; }));
 });
 
-test('the banner links the notes of the version it names, and none when that version is no longer listed', async t => {
+test('a waiting update keeps its own name and notes when a check finds a newer release', async t => {
   const at = fakePage(t);
   globalThis.window = {};
   t.after(() => { delete globalThis.window; });
-  let releases = [release('0.5.0', 'newer')];
-  const app = fakeApp({ update_check: () => ({ ...feed, latest: releases[0].version, releases }) });
+  let latest = release('0.5.0');
+  const app = fakeApp({ update_check: () => ({ ...feed, latest }) });
   await app.poll({ ...idle, SyncRunning: true });
   await app.updates.update('0.5.0');
-  releases = [release('0.6.0', 'newer'), release('0.5.0', 'newer')];
+  latest = release('0.6.0');
   await app.updates.checkNow();
-  assert.match(at('updateBannerTitle').textContent, /0\.5\.0/);
-  assert.equal(at('updateBannerNotes').dataset.url, releases[1].notesUrl);
-  assert.ok(!at('updateBannerNotes').hidden);
-  releases = [release('0.6.0', 'newer')];
-  await app.updates.checkNow();
-  assert.ok(at('updateBannerNotes').hidden);
-});
-
-test('saving a copy of an older version leaves the banner on the newer one', async t => {
-  const at = fakePage(t);
-  globalThis.window = { __TAURI__: { dialog: { save: async () => 'D:\\copy.exe' } } };
-  t.after(() => { delete globalThis.window; });
-  const releases = [release('0.5.0', 'newer'), release('0.3.0', 'older')];
-  const app = fakeApp({ update_check: () => ({ ...feed, releases }), update_save_copy: (_args, rust) => rust.hold() });
-  await app.poll();
-  const saving = app.updates.saveCopy('0.3.0');
-  await settle();
-  assert.equal(app.count('update_save_copy'), 1);
-  assert.match(at('updateBannerTitle').textContent, /0\.5\.0/);
-  assert.equal(at('updateBannerNotes').dataset.url, releases[0].notesUrl);
+  for (const id of ['updateBanner', 'updFound']) {
+    assert.match(at(id + 'Title').textContent, /0\.5\.0/);
+    assert.equal(at(id + 'Notes').dataset.url, release('0.5.0').notesUrl);
+    assert.ok(at(id + 'Go').hidden);
+  }
   await app.updates.cancel();
-  await saving;
+  for (const id of ['updateBanner', 'updFound']) {
+    assert.match(at(id + 'Title').textContent, /0\.6\.0/);
+    assert.equal(at(id + 'Go').dataset.version, '0.6.0');
+    assert.ok(!at(id + 'Go').hidden);
+  }
 });
 
-test('Settings offers Update on newer releases and a saved copy of every one, neither when updates are off', async t => {
+test('Settings shows one row with Update only when a newer release exists, and no button when updates are off', async t => {
   const at = fakePage(t);
-  const releases = [release('0.5.0', 'newer'), release('0.4.0', 'current'), release('0.3.0', 'older')];
-  const rows = async off => {
+  const open = async (latest, off = null) => {
     const app = fakeApp({
-      update_state: () => ({ current: '0.4.0', off, exeName: 'X.exe', oldName: 'X.old.exe', feed: { ...feed, releases } }),
+      update_state: () => ({ current: '0.4.0', off, exeName: 'X.exe', oldName: 'X.old.exe', feed: { ...feed, latest } }),
     });
     await app.updates.refresh();
-    return at('updList').children.map(row => row.buttons().filter(b => !b.startsWith('What')));
   };
-  assert.deepEqual(await rows(null), [['Update…', 'Save a copy…'], ['Save a copy…'], ['Save a copy…']]);
-  assert.deepEqual(await rows('dev'), [[], [], []]);
+  await open(release('0.5.0'));
+  assert.ok(!at('updFound').hidden);
+  assert.match(at('updFoundTitle').textContent, /0\.5\.0 is available/);
+  assert.ok(!at('updFoundGo').hidden);
+  await open(null);
+  assert.ok(at('updFound').hidden);
+  await open(release('0.5.0'), 'dev');
+  assert.ok(!at('updFound').hidden);
+  assert.ok(at('updFoundGo').hidden);
   assert.equal(at('updOff').textContent, 'Updates are off in development builds.');
-  await rows('old-copy');
+  await open(null, 'old-copy');
   assert.match(at('updOff').textContent, /previous version.*X\.exe/);
+});
+
+test('Check for updates says so when there is nothing newer, and when GitHub cannot be reached', async () => {
+  let answer = () => ({ ...feed, latest: null });
+  const app = fakeApp({ update_check: () => answer() });
+  await app.updates.checkNow();
+  assert.deepEqual(app.said.at(-1), ['updMsg', 'You have the newest version.']);
+  answer = () => feed;
+  await app.updates.checkNow();
+  assert.deepEqual(app.said.at(-1), ['updMsg', '']); // the row says it
+  answer = () => { throw 'offline'; };
+  await app.updates.checkNow();
+  assert.deepEqual(app.said.at(-1), ['updMsg', 'offline', 'problem']);
 });
 
 test('app start reports a working version after the engine answers, not after a helper failure', async () => {

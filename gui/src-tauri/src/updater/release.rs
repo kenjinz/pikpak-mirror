@@ -1,8 +1,6 @@
 //! Versions and the GitHub release list.
 
-use serde::Serialize;
 use serde_json::Value;
-use std::cmp::Ordering;
 use std::fmt;
 
 pub const RELEASES_URL: &str = "https://api.github.com/repos/kenjinz/pikpak-mirror/releases?per_page=100";
@@ -50,14 +48,6 @@ pub struct Release {
     pub asset: Option<Asset>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Relation {
-    Newer,
-    Current,
-    Older,
-}
-
 fn asset(release: &Value, version: Version) -> Option<Asset> {
     let name = format!("PikPak-Sync-v{version}-windows-x64.exe");
     let a = release["assets"].as_array()?.iter().find(|a| a["name"] == name.as_str())?;
@@ -94,14 +84,6 @@ pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.version));
     Ok(out)
-}
-
-pub fn relation(v: &Version, current: &Version) -> Relation {
-    match v.cmp(current) {
-        Ordering::Greater => Relation::Newer,
-        Ordering::Equal => Relation::Current,
-        Ordering::Less => Relation::Older,
-    }
 }
 
 /// The newest installable release above `current` that is not a prerelease.

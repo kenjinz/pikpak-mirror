@@ -128,7 +128,6 @@ fn main() {
             updater::update_state,
             updater::update_check,
             updater::update_download,
-            updater::update_save_copy,
             updater::update_install,
             updater::update_cancel,
             updater::update_started,
