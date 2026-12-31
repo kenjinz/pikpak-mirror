@@ -133,6 +133,7 @@ function go(name, params = {}) {
   const screen = screens[name];
   if (!screen) return;
   closeMenus();
+  pressed = homeHeld = false;   // the press was on the screen that goes
   const left = screens[app.current];
   if (left && left.hide && app.current !== name) left.hide();
   app.current = name;
@@ -276,6 +277,7 @@ function updateTray() {
 }
 
 function renderHome() {
+  if (heldByPress()) return;
   renderStatusBlock();
   const detection = $('#homeDetectionNote');
   const cd = home.status?.ChangeDetection;
@@ -289,6 +291,7 @@ function renderHome() {
 }
 
 function renderStatusBlock() {
+  if (heldByPress()) return;
   const st = $('#status');
   let tone = '';
   let title = 'Checking your folders' + ELLIPSIS;
@@ -450,6 +453,24 @@ const MORE_MARK = String.fromCharCode(0x22EF);    // the midline ellipsis on the
 const OPENERS = '.more, .jump, .prob';
 // True when renderFolders was skipped because a menu was open: closing the menu draws the rows then.
 let foldersSkipped = false;
+// A redraw between a press and its release replaces the pressed button, and the browser then sends no click. So Home
+// is not drawn while the left button is down on one of its controls; endPress draws it once.
+let pressed = false;
+let homeHeld = false;   // a draw was held back by the press
+const heldByPress = () => pressed && (homeHeld = true);
+
+function endPress() {
+  if (!pressed) return;
+  pressed = false;
+  // Later, because the click comes right after the release, in the same turn.
+  if (homeHeld) setTimeout(drawHeld, 0);
+}
+
+function drawHeld() {
+  if (!homeHeld || pressed) return;   // pressed again: that release draws
+  homeHeld = false;
+  renderHome();
+}
 
 const statusRows = () => asList(home.status && home.status.Folders);
 const kindTag = kind => h('span', { class: kind === 'encrypted' ? 'kind enc' : 'kind', text: kindText(kind) });
@@ -544,6 +565,7 @@ function renderPath(rows) {
 }
 
 function renderFolders() {
+  if (heldByPress()) return;
   // Don't pull the rows away while a menu is open; closing it (or the next poll) catches up.
   if ($('#homePath .menu, #homeFolders .menu')) { foldersSkipped = true; return; }
   foldersSkipped = false;
@@ -830,6 +852,16 @@ document.addEventListener('keydown', e => {
     items[e.key === 'ArrowDown' ? (i + 1) % items.length : (i <= 0 ? items.length : i) - 1].focus();
   }
 });
+
+// Only a press that can become a click on Home counts. A press on a scrollbar has no release event.
+document.addEventListener('mousedown', e => {
+  if (e.button === 0 && e.target.closest('#s-home button, #s-home .can-open')) pressed = true;
+}, true);
+// mouseup is not sent over a disabled button, pointerup is. A move with the button up means the release was missed.
+for (const type of ['mouseup', 'pointerup', 'pointermove', 'pointercancel']) {
+  document.addEventListener(type, e => { if (!(e.buttons & 1)) endPress(); }, true);
+}
+window.addEventListener('blur', endPress);   // not capturing: every blur inside the page would end the press
 
 async function openFolder(path) {
   try {
