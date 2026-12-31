@@ -12,10 +12,11 @@ import rows from './rows.mjs';
 import keyboard from './keyboard.mjs';
 import reveal from './reveal.mjs';
 import browsing from './browsing.mjs';
+import press from './press.mjs';
 
 const DEADLINE_MS = 240000;
 // The long sessions first. Half the processors, at most six browsers, so the computer stays usable.
-const CHECKS = [...menus, ...rows, ...reveal, ...keyboard, ...browsing];
+const CHECKS = [...menus, ...rows, ...reveal, ...keyboard, ...browsing, ...press];
 const AT_ONCE = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
 
 const args = process.argv.slice(2);

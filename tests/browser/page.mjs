@@ -5,8 +5,9 @@ export function pageHooks() {
   // Nothing on the page moves by the clock, only when a check asks. Two timers of the app would:
   // - A "done" note (say() in util.js) removes itself after 20 s and the list below moves up a row's height. A click aimed
   //   just before that lands on the next menu item, or misses "..." so that no menu opens.
-  // - The next status poll (pollStatus in app.js) redraws the rows. Between a press and its release that loses the click.
-  //   The checks poll themselves.
+  // - The next status poll (pollStatus in app.js) redraws the rows. The app holds that draw while the button is down on
+  //   Home, but not between aiming at a control and pressing it, and it would draw what a check has only just changed
+  //   in the fake. The checks poll themselves.
   const timer = window.setTimeout.bind(window);
   window.setTimeout = (fn, ms, ...a) => (ms === 20000 || fn.name === 'pollStatus' ? 0 : timer(fn, ms, ...a));
 
@@ -30,7 +31,8 @@ export function pageHooks() {
 
   // Watches one press: aim at the control, press and release, then missed() says where the click went if not there.
   // The list may be redrawn between aiming and pressing, which gives an equal new element, so the row, class, label and
-  // text are compared, not the node. No click event at all means a redraw between press and release took it.
+  // text are compared, not the node. No click event at all can mean a redraw between press and release took it: the app
+  // holds its draws during a press, so that is a failure of the hold.
   const name = e => {
     const t = e.closest('button,[tabindex],[data-focus-key]') || e;
     return [t.closest('[data-folder-key]')?.dataset.folderKey, t.className, t.getAttribute('aria-label'), t.textContent].join('|');
