@@ -116,7 +116,7 @@ async function attempt(check, { url, edgePath, temp, shots, progress }) {
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk, modifiers });
     };
     // Escape, then a turn of the page's timers: closing a menu redraws the rows it held back, which must not happen
-    // under the next press.
+    // between aiming at the next control and pressing it.
     const esc = async () => { await key('Escape', 'Escape', 27); await ev('new Promise(r=>setTimeout(r,0))'); };
     const hover = async el => {
       const [x, y] = await ev(`(()=>{const e=${el};e.scrollIntoView({block:'nearest'});const b=e.getBoundingClientRect();return [b.x+b.width/2,b.y+b.height/2]})()`);
@@ -172,8 +172,8 @@ async function attempt(check, { url, edgePath, temp, shots, progress }) {
 
     lastStep = 'loading the page';
     await send('Page.enable'); await send('Runtime.enable'); await size(1100, 800);
-    // Focused from the start. Otherwise the first press focuses the page, the app polls on 'focus' (if 3 s have passed,
-    // as on a busy machine), the list is redrawn between press and release and the click is lost.
+    // Focused from the start. Otherwise the first press focuses the page and the app polls on 'focus' (if 3 s have passed,
+    // as on a busy machine): a status read no check asked for, drawn once the button is up.
     await send('Emulation.setFocusEmulationEnabled', { enabled: true });
     await send('Page.navigate', { url });
     if (!await until("window.fake && document.querySelector('#homeFolders .more')")) throw new Error('page did not load');
