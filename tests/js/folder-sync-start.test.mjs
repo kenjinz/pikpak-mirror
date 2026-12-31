@@ -6,7 +6,7 @@ const path = 'D:\\Docs';
 
 function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch = { started: true }, launchError, refreshError,
   confirm = true, encrypted = false, identified = {}, choices = [], keeper = 'a',
-  locate = { ok: true, data: { saved: true } }, review = { match: 'same', oldPath: 'D:\\Old', nested: [] } } = {}) {
+  locate = { ok: true, data: { saved: true } }, review = { match: 'same', oldPath: 'D:\\Old', nested: [] }, reveal = false } = {}) {
   class Element {
     children = [];
     append(child) { this.children.push(child); }
@@ -50,6 +50,7 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
   });
   let busy = false;
   initFolderBoxes({
+    ...(reveal ? { reveal: at => { calls.push(['reveal', at]); } } : {}),
     isBusy: () => busy,
     setBusy: value => { busy = value; },
     refresh: async () => {
@@ -239,4 +240,66 @@ test('Start all launches eligible roots and also reports a deferred branch', asy
   await startFolder({ Name: 'Docs' }, true);
   assert.deepEqual(calls.at(-1), ['sync.startTargets', keys]);
   assert.match(msg.textContent, /Paused branch.*resumed/);
+});
+
+const reveals = calls => calls.filter(([action]) => action === 'reveal').map(([, at]) => at);
+
+test('an add reveals the added folder once, after its sync is launched', async t => {
+  const { calls } = setup(t, { reveal: true });
+  await addFolder();
+  assert.deepEqual(calls.map(([action]) => action), ['folders.add', 'refresh', 'sync.startTargets', 'reveal']);
+  assert.deepEqual(reveals(calls), [path]);
+});
+
+test('a locate reveals the located folder, after its sync is launched', async t => {
+  const { calls } = setup(t, { reveal: true, locate: { ok: true, data: { saved: true, syncTargets: ['Gone'] } } });
+  await locateFolder({ Name: 'Gone' });
+  assert.deepEqual(calls.map(([action]) => action),
+    ['folders.locateReview', 'folders.locate', 'refresh', 'sync.startTargets', 'reveal']);
+  assert.deepEqual(reveals(calls), [path]);
+});
+
+test('Keep both reveals the added copy', async t => {
+  const { calls } = setup(t, {
+    reveal: true,
+    identified: { case: 'copy', configured: { path: 'D:\\Old', name: 'Old', exists: true } },
+    choices: ['both']
+  });
+  await addFolder();
+  assert.deepEqual(reveals(calls), [path]);
+  assert.deepEqual(calls.at(-1), ['reveal', path]);
+});
+
+test('Keep both after Locate reveals the added copy only', async t => {
+  const { calls } = setup(t, {
+    reveal: true,
+    identified: { case: 'copy', configured: { path: 'D:\\Old', name: 'Old', exists: true } },
+    choices: ['both'],
+    keeper: 'b',
+    locate: { ok: true, data: { saved: true, syncTargets: ['Old'] } },
+    save: { ok: true, data: { syncTargets: ['Old (2)'] } }
+  });
+  await addFolder();
+  assert.deepEqual(reveals(calls), ['D:\\Old']);
+  assert.deepEqual(calls.at(-1), ['reveal', 'D:\\Old']);
+});
+
+test('a cancelled add or locate reveals nothing', async t => {
+  const { calls } = setup(t, { reveal: true, confirm: false });
+  await addFolder();
+  await locateFolder({ Name: 'Gone' });
+  assert.deepEqual(reveals(calls), []);
+});
+
+test('a refused add reveals nothing', async t => {
+  const { calls } = setup(t, { reveal: true, save: { ok: false, error: { message: 'Folder is busy.' } } });
+  await addFolder();
+  assert.deepEqual(calls.map(([action]) => action), ['folders.add']);
+});
+
+test('a refused locate reveals nothing', async t => {
+  const { calls } = setup(t, { reveal: true, locate: { ok: false, error: { message: 'Folder is busy.' } } });
+  await locateFolder({ Name: 'Gone' });
+  assert.ok(calls.some(([action]) => action === 'folders.locate'));
+  assert.deepEqual(reveals(calls), []);
 });

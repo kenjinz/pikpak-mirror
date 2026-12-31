@@ -115,7 +115,8 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   **Remove from list** and add the folder again (it keeps its kind). Nobody has run a stopped folder against the
   live account yet; the integration test (`tests/StopStartIntegration.Tests.ps1`) runs real rclone against local folders only.
 - **Part 4c (done on branch `part4`, not merged):** Home lists top-level folders only and opens one level at a time
-  (`folders.tree`, `gui/ui/tree.js`); **Stop sync** on a subfolder that is not set up (`folders.stopInside`). Decisions
+  (`folders.tree`, `gui/ui/tree.js`), shown in place under a path bar since the breadcrumb view (it replaced the triangle
+  tree and the "Needs attention" box); **Stop sync** on a subfolder that is not set up (`folders.stopInside`). Decisions
   and carry-over: [the 4c note](superpowers/notes/2026-11-27-mirror-tree-part4c-carryover.md).
 - **Part 4d (done on branch `part4`, not merged):** changing a folder between synced and encrypted on the tree
   (`scripts/lib/Convert.ps1`, `Get-FolderConversionPlan`, `Invoke-MirrorFolderConversion`). New order: plan, PikPak's

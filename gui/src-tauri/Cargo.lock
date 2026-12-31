@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "pikpak-backup"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "native-tls",
