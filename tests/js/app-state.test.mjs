@@ -199,3 +199,34 @@ test('a stale targeted refusal leaves the newer pending launch in place', async 
   assert.equal(result.superseded, true);
   assert.equal(home.pendingRun, newer);
 });
+
+const ui = file => readFileSync(new URL('../../gui/ui/' + file, import.meta.url), 'utf8');
+
+test('index.html has the path bar and the filter above the folder list', () => {
+  const html = ui('index.html');
+  const nav = html.match(/<nav\b[^>]*\bid="homePath"[^>]*>/);
+  assert.ok(nav, 'no nav#homePath');
+  assert.match(nav[0], /aria-label="Folder path"/);
+  const filter = html.match(/<input\b[^>]*\bid="folderFilter"[^>]*>/);
+  assert.ok(filter, 'no input#folderFilter');
+  for (const attr of [/type="search"/, /aria-label="Filter folders here"/, /placeholder="Filter"/, /autocomplete="off"/, /\shidden[\s>]/]) {
+    assert.match(filter[0], attr);
+  }
+  const list = html.indexOf('id="homeFolders"');
+  assert.ok(list > 0, 'no #homeFolders');
+  assert.ok(nav.index < list && filter.index < list, 'the path bar is not above the list');
+});
+
+test('the Needs attention box and the triangle tree are gone', () => {
+  const app = ui('app.js');
+  assert.doesNotMatch(ui('index.html'), /homeAttention|attentionList/);
+  assert.doesNotMatch(app, /homeAttention|attentionList/);
+  assert.doesNotMatch(app, /twisty|attention-panel/);
+  assert.doesNotMatch(ui('app.css'), /twisty|attention-panel/);
+});
+
+test('app.js gives the folder boxes a reveal hook', () => {
+  const m = src.match(/initFolderBoxes\(\{([\s\S]*?)\}\);/);
+  assert.ok(m, 'the initFolderBoxes call was not found');
+  assert.match(m[1], /\breveal\s*:/);
+});

@@ -1,10 +1,11 @@
-// The Home tree view's words and open/loading state (gui/ui/tree.js), as app.js and folders.js draw them. Run: node --test
+// The Home folder list's words, row view and level store (gui/ui/tree.js), as app.js and folders.js draw them.
+// Run: node --test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  childView, canOpen, kindText, attentionText, subPill, subLines, stopInsideText, stopInsideCount,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
-  attentionRows, folderKey, revealSteps, revealChildren
+  childView, canOpen, kindText, stopInsideText, stopInsideCount, newTree, requestLevel, settleLevel, subKindChange,
+  encryptRoute, attentionRows, folderKey, normPath, levelChildren, problemText, problemsUnder, rowState, rowView,
+  filterShown, filterRows, jumpItems, dropLevels, rowKey
 } from '../../gui/ui/tree.js';
 
 const row = (Local, over = {}) => ({
@@ -15,65 +16,300 @@ const kid = (path, over = {}) => ({
   name: path.split('\\').pop(), path, missing: false, unreadable: false, link: false, hasChildren: false, synced: true,
   recordedKind: null, ...over
 });
-const DOT = String.fromCharCode(0x00B7);
+const stubKid = path => ({ name: path.split('\\').pop(), path, hasChildren: false, stub: true });
+const P = 'D:\\Parent';
+const C = 'D:\\Parent\\Docs';
+const state = (child, rows) => rowState(child, childView(child, rows));
 
-test('kindText names the kind, and says when it is inherited', () => {
-  assert.equal(kindText('encrypted', false), 'Encrypted');
-  assert.equal(kindText('plain', false), 'Plain');
-  assert.equal(kindText('encrypted', true), 'Encrypted ' + DOT + ' inherited');
-  assert.equal(kindText('plain', true), 'Plain ' + DOT + ' inherited');
+test('kindText names the kind only', () => {
+  assert.equal(kindText('encrypted'), 'Encrypted');
+  assert.equal(kindText('plain'), 'Plain');
+  assert.equal(kindText('encrypted', true), 'Encrypted');
+  assert.equal(kindText('plain', true), 'Plain');
 });
 
-test('attentionText is null for none, singular for one, plural for more', () => {
-  assert.equal(attentionText(0), null);
-  assert.equal(attentionText(undefined), null);
-  assert.equal(attentionText(1), '1 folder inside needs attention.');
-  assert.equal(attentionText(3), '3 folders inside need attention.');
+test('problemText is null for none, singular for one, plural for more', () => {
+  assert.equal(problemText(0), null);
+  assert.equal(problemText(-1), null);
+  assert.equal(problemText(1), '1 problem inside');
+  assert.equal(problemText(3), '3 problems inside');
 });
 
-test('an implicit folder shows inclusion at rest and activity only while its owner is current', () => {
-  const parent = row('D:\\Parent');
-  const child = kid('D:\\Parent\\Child');
-  assert.equal(subPill(childView(child, [parent])).text, 'Included in Parent');
-  assert.equal(subPill(childView(child, [{ ...parent, RunState: 'current' }])).text, 'Syncing with Parent');
-  assert.equal(subPill(childView(child, [{ ...parent, Paused: true }])).text, 'Paused');
-  assert.equal(subPill(childView(child, [{ ...parent, Stopped: true }])).text, 'Stopped');
-});
-
-test('each actionable nested folder has a direct reveal path even when folders were never listed', () => {
-  const parent = row('D:\\Parent');
+test('attentionRows leaves out paused folders, and two folders have different keys', () => {
   const target = row('D:\\Parent\\Unloaded\\Secret', { Id: 'abc', Private: true, TopLevel: false, Missing: 'drive', PillTone: 'warn' });
   const paused = row('D:\\Parent\\Paused', { TopLevel: false, Paused: true, PillTone: 'bad' });
-  const rows = [parent, target, paused];
-  assert.deepEqual(attentionRows(rows), [target]);
+  assert.deepEqual(attentionRows([row(P), target, paused]), [target]);
   assert.notEqual(folderKey(target), folderKey(paused));
-  assert.deepEqual(revealSteps(target, rows), [parent.Local, 'D:\\Parent\\Unloaded']);
-  const existing = kid('D:\\Parent\\Listed');
-  const [listed, bridge] = revealChildren(parent.Local, [existing], target);
-  assert.equal(listed, existing);
-  assert.equal(bridge.path, 'D:\\Parent\\Unloaded');
-  assert.deepEqual(revealChildren(bridge.path, [], target).map(c => c.path), [target.Local]);
 });
 
-test('subLines shows stopWhy only for missing, unreadable, link and mismatch; Not synced yet only while syncing', () => {
-  const plain = [row('D:\\Parent')];
-  const p = 'D:\\Parent\\Docs';
-  const lines = c => subLines(c, childView(c, plain));
-  assert.deepEqual(lines(kid(p)), { issue: null, notSynced: false });
-  assert.deepEqual(lines(kid(p, { synced: false })), { issue: null, notSynced: true });
-  assert.deepEqual(lines(kid(p, { missing: true, synced: false })), { issue: 'Not found on this PC.', notSynced: false });
-  assert.deepEqual(lines(kid(p, { link: true, synced: false })),
-    { issue: 'A link: PikPak Sync does not follow it.', notSynced: false });
-  assert.deepEqual(lines(kid(p, { unreadable: true, synced: false })),
-    { issue: "This folder couldn't be read.", notSynced: true });
-  assert.equal(lines(kid(p, { recordedKind: 'private' })).issue,
-    'Its ID file says it was set up as an encrypted folder. Use Add a folder on it to keep that kind.');
-  // stopped / paused: the pill says so, no issue line, no Not synced yet
-  const stopped = [row('D:\\Parent', { Stopped: true })];
-  const c = kid(p, { synced: false });
-  assert.deepEqual(subLines(c, childView(c, stopped)), { issue: null, notSynced: false });
-  const paused = [row('D:\\Parent', { Paused: true })];
-  assert.deepEqual(subLines(c, childView(c, paused)), { issue: null, notSynced: false });
+// rowState: the table of plan section 3.2, one test per line, first match wins.
+
+test('rowState: a set-up folder that is stopped or paused shows its pill as wait', () => {
+  for (const flag of ['Stopped', 'Paused']) {
+    const rows = [row(C, { [flag]: true, Pill: flag, PillTone: 'bad', RunState: 'current', CoverageActive: true })];
+    assert.deepEqual(state(kid(C), rows), { text: flag, pill: 'wait' });
+  }
+});
+
+test('rowState: a set-up folder that waits its turn in a running sync is plain text', () => {
+  for (const over of [{ RunState: 'current' }, { RunState: 'queued' }, { CoverageActive: true }]) {
+    const rows = [row(C, { Pill: 'Waiting', PillTone: 'wait', ...over })];
+    assert.deepEqual(state(kid(C), rows), { text: 'Waiting', pill: null }, JSON.stringify(over));
+  }
+});
+
+test('rowState: a set-up folder with tone wait, warn or bad is a pill of that tone', () => {
+  const cases = [
+    ['First sync incomplete', 'wait', undefined], ['Waiting', 'wait', 'run-wait'], ['Changes waiting', 'wait', undefined],
+    ['Sync incomplete', 'warn', undefined], ['Transfer limit reached', 'warn', 'current'], ['Failed', 'bad', 'queued']
+  ];
+  for (const [Pill, PillTone, RunState] of cases) {
+    assert.deepEqual(state(kid(C), [row(C, { Pill, PillTone, RunState })]), { text: Pill, pill: PillTone }, Pill);
+  }
+});
+
+test('rowState: a set-up folder with any other tone is plain text, whatever the listing says of it', () => {
+  for (const PillTone of ['ok', 'neutral']) {
+    const rows = [row(C, { Pill: 'Completed', PillTone })];
+    const child = kid(C, { missing: true, unreadable: true, link: true, synced: false });
+    assert.deepEqual(state(child, rows), { text: 'Completed', pill: null });
+  }
+});
+
+test('rowState: not found, unreadable and link, in that order, before anything about the owner', () => {
+  const stopped = [row(P, { Stopped: true })];
+  assert.deepEqual(state(kid(C, { missing: true, unreadable: true, link: true }), stopped), { text: 'Not found', pill: 'warn' });
+  assert.deepEqual(state(kid(C, { unreadable: true, link: true }), stopped), { text: "Can't be read", pill: 'warn' });
+  assert.deepEqual(state(kid(C, { link: true, recordedKind: 'private' }), stopped), { text: 'Link', pill: 'warn' });
+});
+
+test('rowState: another kind in the ID file comes before stopped, paused and not synced', () => {
+  const child = kid(C, { recordedKind: 'private', synced: false });
+  assert.deepEqual(state(child, [row(P, { Stopped: true })]), { text: 'Different kind', pill: 'warn' });
+  assert.deepEqual(state(child, [row(P)]), { text: 'Different kind', pill: 'warn' });
+});
+
+test('rowState: inside a stopped or paused folder', () => {
+  const child = kid(C, { synced: false });
+  assert.deepEqual(state(child, [row(P, { Stopped: true, RunState: 'current' })]), { text: 'Stopped', pill: 'wait' });
+  assert.deepEqual(state(child, [row(P, { Paused: true, RunState: 'current' })]), { text: 'Paused', pill: 'wait' });
+});
+
+test('rowState: not synced yet, only when synced is false', () => {
+  assert.deepEqual(state(kid(C, { synced: false }), [row(P, { RunState: 'current' })]), { text: 'Not synced yet', pill: 'wait' });
+  assert.deepEqual(state(kid(C, { synced: false }), []), { text: 'Not synced yet', pill: 'wait' });
+});
+
+test('rowState: no owner is Folder', () => {
+  assert.deepEqual(state(kid('E:\\Else\\Docs'), [row(P)]), { text: 'Folder', pill: null });
+});
+
+test('rowState: syncing with the owner while it is current or its coverage is active', () => {
+  assert.deepEqual(state(kid(C), [row(P, { RunState: 'current' })]), { text: 'Syncing with Parent', pill: null });
+  assert.deepEqual(state(kid(C), [row(P, { CoverageActive: true, CoverageName: 'Photos' })]),
+    { text: 'Syncing with Photos', pill: null });
+});
+
+test('rowState: otherwise included in the owner, by its coverage name or its name', () => {
+  assert.deepEqual(state(kid(C), [row(P)]), { text: 'Included in Parent', pill: null });
+  assert.deepEqual(state(kid(C), [row(P, { CoverageName: 'Photos', RunState: 'queued' })]), { text: 'Included in Photos', pill: null });
+  assert.deepEqual(state(kid(C), [row(P, { PillTone: 'bad', Pill: 'Failed' })]), { text: 'Included in Parent', pill: null });
+});
+
+// rowView: plan section 3.3
+
+const FIELDS = ['key', 'name', 'path', 'view', 'stub', 'openable', 'kind', 'pcPath', 'dim', 'state', 'details', 'issue', 'problems'];
+
+test('rowView of a top-level folder: every field', () => {
+  const top = row(P, { Name: 'Photos', Private: true, LastSynced: 'today at 12:45' });
+  const rows = [top];
+  const [child] = levelChildren(null, null, rows);
+  const v = rowView(child, null, rows);
+  assert.deepEqual(Object.keys(v).sort(), [...FIELDS].sort());
+  assert.equal(v.key, folderKey(top));
+  assert.equal(v.name, 'Photos');
+  assert.equal(v.path, P);
+  assert.deepEqual(v.view, childView(child, rows));
+  assert.equal(v.stub, false);
+  assert.equal(v.openable, true);
+  assert.equal(v.kind, 'encrypted');
+  assert.equal(v.pcPath, P);
+  assert.equal(v.dim, false);
+  assert.deepEqual(v.state, { text: 'Up to date', pill: null });
+  assert.deepEqual(v.details, ['Last synced today at 12:45']);
+  assert.equal(v.issue, null);
+  assert.deepEqual(v.problems, []);
+});
+
+test('rowView of a subfolder that is not set up: every field', () => {
+  const rows = [row(P, { LastSynced: 'yesterday at 12:00' })];
+  const child = kid(C);
+  const v = rowView(child, P, rows);
+  assert.deepEqual(Object.keys(v).sort(), [...FIELDS].sort());
+  assert.equal(v.key, 'child|d:\\parent\\docs');
+  assert.equal(v.name, 'Docs');
+  assert.equal(v.path, C);
+  assert.deepEqual(v.view, childView(child, rows));
+  assert.equal(v.stub, false);
+  assert.equal(v.openable, false);
+  assert.equal(v.kind, null);
+  assert.equal(v.pcPath, null);
+  assert.equal(v.dim, false);
+  assert.deepEqual(v.state, { text: 'Included in Parent', pill: null });
+  assert.deepEqual(v.details, ['Parent last synced yesterday at 12:00']);
+  assert.equal(v.issue, null);
+  assert.deepEqual(v.problems, []);
+  assert.equal(rowView(kid(C, { hasChildren: true }), P, rows).openable, true);
+});
+
+test('rowView: every top-level row has a tag and a PC path', () => {
+  const rows = [row(P), row('D:\\Lock', { Private: true })];
+  const views = levelChildren(null, null, rows).map(c => rowView(c, null, rows));
+  assert.deepEqual(views.map(v => v.kind), ['plain', 'encrypted']);
+  assert.deepEqual(views.map(v => v.pcPath), [P, 'D:\\Lock']);
+});
+
+test('rowView: a subfolder has a tag only when its kind differs from the open folder', () => {
+  const same = row(C, { Name: 'Set', TopLevel: false });
+  const other = row(P + '\\Vault', { TopLevel: false, Private: true });
+  const rows = [row(P), same, other];
+  const s = rowView(kid(C), P, rows);
+  assert.equal(s.kind, null);
+  assert.equal(s.name, 'Set');
+  assert.equal(s.key, folderKey(same));
+  assert.equal(s.pcPath, null);
+  assert.equal(rowView(kid(other.Local), P, rows).kind, 'encrypted');
+  const enc = [row(P, { Private: true }), row(C, { TopLevel: false, Private: true }), row(P + '\\Open', { TopLevel: false })];
+  assert.equal(rowView(kid(C), P, enc).kind, null);
+  assert.equal(rowView(kid(P + '\\Other'), P, enc).kind, null);
+  assert.equal(rowView(kid(P + '\\Open'), P, enc).kind, 'plain');
+});
+
+test('rowView is dim unless the folder is syncing', () => {
+  assert.equal(rowView(kid(C), P, [row(P, { Stopped: true })]).dim, true);
+  assert.equal(rowView(kid(C), P, [row(P, { Paused: true })]).dim, true);
+  assert.equal(rowView(kid(C), P, [row(P), row(C, { TopLevel: false, Paused: true })]).dim, true);
+  assert.equal(rowView(kid(C), P, [row(P)]).dim, false);
+});
+
+test('rowView of a stub: openable, with no state, details or issue', () => {
+  const rows = [row(P, { LastSynced: 'today at 12:45' }), row(C + '\\Lock', { TopLevel: false, PillTone: 'bad' })];
+  const [child] = levelChildren(P, null, rows);
+  const v = rowView(child, P, rows);
+  assert.equal(v.stub, true);
+  assert.equal(v.openable, true);
+  assert.equal(v.name, 'Docs');
+  assert.equal(v.state, null);
+  assert.deepEqual(v.details, []);
+  assert.equal(v.issue, null);
+  assert.equal(v.problems.length, 1);
+  assert.deepEqual(v.problems, problemsUnder(v.path, rows));
+});
+
+test('rowView of a stub that is set up itself is a normal row', () => {
+  const rows = [row(P), row(C, { Name: 'Set', TopLevel: false, LastSynced: 'today at 12:45', Issue: 'Drive is away.', PillTone: 'warn', Pill: 'Missing' })];
+  const v = rowView(stubKid(C), P, rows);
+  assert.equal(v.stub, false);
+  assert.equal(v.name, 'Set');
+  assert.deepEqual(v.state, { text: 'Missing', pill: 'warn' });
+  assert.deepEqual(v.details, ['Last synced today at 12:45']);
+  assert.deepEqual(v.issue, { text: 'Drive is away.', warn: true });
+});
+
+test('rowView details: progress, the old copy, then the last sync, each only when it applies', () => {
+  const OLD = 'Its old copy in PikPak is deleted once the new copy is complete and checked.';
+  const set = over => rowView(kid(C), P, [row(P), row(C, { TopLevel: false, ...over })]).details;
+  assert.deepEqual(set({ ProgressDetail: '2 of 5 files', OldCopyPending: true, LastSynced: 'today at 12:45' }),
+    ['2 of 5 files', OLD, 'Last synced today at 12:45']);
+  assert.deepEqual(set({ LastSynced: 'today at 12:45', CoverageName: 'Photos' }), ['Photos last synced today at 12:45']);
+  assert.deepEqual(set({ OldCopyPending: true }), [OLD]);
+  assert.deepEqual(set({}), []);
+});
+
+test('rowView details of a folder that is not set up: only its owner\'s last sync', () => {
+  const owner = over => rowView(kid(C), P, [row(P, over)]).details;
+  assert.deepEqual(owner({ LastSynced: 'today at 12:45', CoverageName: 'Photos', ProgressDetail: '2 of 5 files', OldCopyPending: true }),
+    ['Photos last synced today at 12:45']);
+  assert.deepEqual(owner({}), []);
+  assert.deepEqual(rowView(kid('E:\\Else'), P, [row(P, { LastSynced: 'today at 12:45' })]).details, []);
+});
+
+test('rowView issue of a set-up folder: inside a stopped folder first, else its Issue, warn unless the tone is bad', () => {
+  const set = over => rowView(kid(C), P, [row(P), row(C, { TopLevel: false, ...over })]).issue;
+  assert.deepEqual(set({ Stopped: true, StoppedBy: P, Issue: 'Other.', PillTone: 'bad' }),
+    { text: 'Inside D:\\Parent, which is stopped.', warn: true });
+  assert.deepEqual(set({ Issue: 'Two files failed.', PillTone: 'bad' }), { text: 'Two files failed.', warn: false });
+  assert.deepEqual(set({ Issue: 'Low space.', PillTone: 'warn' }), { text: 'Low space.', warn: true });
+  assert.deepEqual(set({ Issue: 'Note.', PillTone: 'wait' }), { text: 'Note.', warn: true });
+  assert.equal(set({}), null);
+  assert.equal(set({ Stopped: true }), null);
+});
+
+test('rowView issue of a folder that is not set up: why it is missing, unreadable, a link or of another kind', () => {
+  const rows = [row(P)];
+  for (const over of [{ missing: true }, { unreadable: true }, { link: true }, { recordedKind: 'private' }]) {
+    const child = kid(C, over);
+    assert.deepEqual(rowView(child, P, rows).issue, { text: childView(child, rows).stopWhy, warn: true }, JSON.stringify(over));
+  }
+  assert.equal(rowView(kid(C, { synced: false }), P, rows).issue, null);
+  assert.equal(rowView(kid(C), P, [row(P, { Stopped: true })]).issue, null);
+  assert.equal(rowView(kid(C), P, [row(P, { Paused: true })]).issue, null);
+});
+
+test('rowView carries the problem folders inside', () => {
+  const rows = [row(P, { PillTone: 'bad' }), row(C + '\\A', { TopLevel: false, PillTone: 'bad', Pill: 'Failed' })];
+  const [top] = levelChildren(null, null, rows);
+  const v = rowView(top, null, rows);
+  assert.deepEqual(v.problems, problemsUnder(P, rows));
+  assert.deepEqual(v.problems.map(x => x.row), [rows[1]]);
+});
+
+test('filterShown: more than 4 folders, or something typed', () => {
+  assert.equal(filterShown(4, ''), false);
+  assert.equal(filterShown(5, ''), true);
+  assert.equal(filterShown(4, '   '), false);
+  assert.equal(filterShown(1, 'a'), true);
+  assert.equal(filterShown(0, ' a '), true);
+});
+
+test('filterRows keeps the names holding the trimmed query, ignoring case', () => {
+  const items = [{ name: 'Photos' }, { name: 'photo backup' }, { name: 'Music' }, { name: 'Nh\u1EA1c' }];
+  assert.deepEqual(filterRows(items, ''), items);
+  assert.deepEqual(filterRows(items, '   '), items);
+  assert.deepEqual(filterRows(items, ' PHOTO '), [items[0], items[1]]);
+  assert.deepEqual(filterRows(items, 'NH\u1EA0'), [items[3]]);
+  assert.deepEqual(filterRows(items, 'video'), []);
+});
+
+test('jumpItems lists the folders of a level and marks the open branch', () => {
+  const rows = [row(P)];
+  const data = { children: [kid(P + '\\A', { hasChildren: true }), kid(P + '\\B')] };
+  assert.deepEqual(jumpItems(P, data, 'd:/parent/a/', rows), [
+    { path: P + '\\A', name: 'A', key: rowKey(P + '\\A', rows), openable: true, here: true },
+    { path: P + '\\B', name: 'B', key: rowKey(P + '\\B', rows), openable: false, here: false }
+  ]);
+});
+
+test('jumpItems adds the open branch at the end when the level does not list it', () => {
+  const rows = [row(P)];
+  const out = jumpItems(P, { children: [kid(P + '\\A')] }, P + '\\Zed', rows);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].here, false);
+  assert.equal(normPath(out[1].path), 'd:\\parent\\zed');
+  assert.equal(out[1].name, 'Zed');
+  assert.equal(out[1].key, rowKey(P + '\\Zed', rows));
+  assert.equal(out[1].openable, true);
+  assert.equal(out[1].here, true);
+});
+
+test('jumpItems at Home lists the top-level folders', () => {
+  const a = row('D:\\A', { Name: 'Aye' });
+  const b = row('D:\\B');
+  const out = jumpItems(null, null, 'D:\\B', [a, b]);
+  assert.deepEqual(out.map(x => [x.path, x.name, x.key, x.openable, x.here]), [
+    ['D:\\A', 'Aye', folderKey(a), true, false],
+    ['D:\\B', 'B', folderKey(b), true, true]
+  ]);
 });
 
 test('stopInsideText: the box words for a plain and an encrypted subfolder, with and without set-up folders inside', () => {
@@ -92,47 +328,60 @@ test('stopInsideText: the box words for a plain and an encrypted subfolder, with
   assert.equal(stopInsideText(c, childView(c, [row('D:\\Parent')]), 4).body[2], 'The 4 set-up folders inside it stop too.');
 });
 
-test('a level opens loading, settles with its answer, and keeps its last answer while it is listed again', () => {
+test('a new tree is at Home with no levels', () => {
+  assert.deepEqual(newTree(), { at: null, levels: new Map(), seq: 0 });
+});
+
+test('a level loads, settles with its answer, and keeps its last answer while it is listed again', () => {
   const t = newTree();
-  assert.equal(isOpen(t, 'D:\\Parent'), false);
+  t.at = 'D:\\Elsewhere';
   const r1 = requestLevel(t, 'D:\\Parent\\');
-  assert.equal(isOpen(t, 'd:/parent'), true);
+  assert.equal(t.at, 'D:\\Elsewhere');
   assert.deepEqual(t.levels.get('d:\\parent'), { path: 'D:\\Parent\\', loading: true, error: null, data: null, req: r1 });
-  assert.equal(settleLevel(t, 'D:\\Parent', r1, { data: { children: [] } }), true);
+  assert.equal(settleLevel(t, P, r1, { data: { children: [] } }), true);
   assert.deepEqual(t.levels.get('d:\\parent').data, { children: [] });
   assert.equal(t.levels.get('d:\\parent').loading, false);
-  const r2 = requestLevel(t, 'D:\\Parent');
+  assert.equal(t.at, 'D:\\Elsewhere');
+  const r2 = requestLevel(t, P);
+  assert.notEqual(r2, r1);
   assert.equal(t.levels.get('d:\\parent').loading, true);
   assert.deepEqual(t.levels.get('d:\\parent').data, { children: [] });
-  assert.equal(settleLevel(t, 'D:\\Parent', r2, { error: 'Nope.' }), true);
+  assert.equal(settleLevel(t, P, r2, { error: 'Nope.' }), true);
+  assert.equal(t.levels.get('d:\\parent').loading, false);
   assert.equal(t.levels.get('d:\\parent').error, 'Nope.');
   assert.equal(t.levels.get('d:\\parent').data, null);
+  requestLevel(t, P);
+  assert.equal(t.levels.get('d:\\parent').error, null);
 });
 
-test('an answer for a closed level, or an older request, is dropped', () => {
+test('an answer for an older request, or a dropped level, changes nothing', () => {
   const t = newTree();
-  const r1 = requestLevel(t, 'D:\\Parent');
-  closeLevel(t, 'D:\\Parent');
-  assert.equal(settleLevel(t, 'D:\\Parent', r1, { data: { children: [] } }), false);
-  assert.equal(t.levels.has('d:\\parent'), false);
-  // closed and opened again: the first answer is not the one asked for now
-  const r2 = requestLevel(t, 'D:\\Parent');
-  const r3 = requestLevel(t, 'D:\\Parent');
-  assert.equal(settleLevel(t, 'D:\\Parent', r2, { data: { children: ['old'] } }), false);
+  const r1 = requestLevel(t, P);
+  dropLevels(t, null);
+  assert.equal(settleLevel(t, P, r1, { data: { children: [] } }), false);
+  assert.equal(t.levels.size, 0);
+  const r2 = requestLevel(t, P);
+  const r3 = requestLevel(t, P);
+  assert.equal(settleLevel(t, P, r2, { data: { children: ['old'] } }), false);
   assert.equal(t.levels.get('d:\\parent').loading, true);
-  assert.equal(settleLevel(t, 'D:\\Parent', r3, { data: { children: ['new'] } }), true);
+  assert.equal(t.levels.get('d:\\parent').data, null);
+  assert.equal(settleLevel(t, P, r3, { data: { children: ['new'] } }), true);
+  assert.deepEqual(t.levels.get('d:\\parent').data, { children: ['new'] });
 });
 
-test('closing a level closes the levels open under it; openPaths lists what is open, in the spelling asked', () => {
+test('dropLevels keeps only the one level, or none for null, and leaves the open level as it is', () => {
   const t = newTree();
-  requestLevel(t, 'D:\\Parent');
-  requestLevel(t, 'D:\\Parent\\Docs');
-  requestLevel(t, 'D:\\ParentX');
-  assert.deepEqual(openPaths(t), ['D:\\Parent', 'D:\\Parent\\Docs', 'D:\\ParentX']);
-  closeLevel(t, 'd:/parent/');
-  assert.deepEqual(openPaths(t), ['D:\\ParentX']);
-  assert.equal(isOpen(t, 'D:\\Parent\\Docs'), false);
-  assert.equal(t.levels.has('d:\\parent\\docs'), false);
+  t.at = C;
+  requestLevel(t, P);
+  const r = requestLevel(t, C);
+  requestLevel(t, C + '\\Deep');
+  dropLevels(t, 'd:/parent/docs/');
+  assert.deepEqual([...t.levels.keys()], ['d:\\parent\\docs']);
+  assert.equal(t.at, C);
+  assert.equal(settleLevel(t, C, r, { data: { children: [] } }), true);
+  dropLevels(t, null);
+  assert.equal(t.levels.size, 0);
+  assert.equal(t.at, C);
 });
 
 test('canOpen: a folder with folders inside, or with a set-up folder under it even when it is gone or unreadable', () => {

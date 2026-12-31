@@ -28,16 +28,16 @@ const tipText = name => (known.has(name) ? 'In PikPak: ' + known.get(name) : fai
 
 /**
  * Gives el a hover (and keyboard focus) tooltip naming the encrypted folder's place in PikPak. Fills it in when
- * the lookup answers, so the rows never wait for it.
+ * the lookup answers, so the rows never wait for it. lines: what the tooltip says before that; name null: only those.
  */
-export function pikpakTip(el, name) {
+export function pikpakTip(el, name, lines = []) {
   el.classList.add('tip');
   el.tabIndex = 0;
   const fill = () => {
-    const t = tipText(name);
-    if (t) { el.dataset.tip = t; el.setAttribute('aria-label', t); }
+    const all = [...lines, name ? tipText(name) : ''].filter(Boolean);
+    if (all.length) { el.dataset.tip = all.join('\n'); el.setAttribute('aria-label', all.join('. ')); }
   };
   fill();
-  if (!known.has(name)) lookUp([name]).then(fill);
+  if (name && !known.has(name)) lookUp([name]).then(fill);
   return el;
 }

@@ -110,8 +110,9 @@ This produces:
 
 Home shows manual and scheduled syncs. After **Sync now**, it shows when the run is checking folders, which folder
 is syncing, and which ones completed or are waiting. The result shows what synced and why work stopped or was
-skipped. Folder rows show their last successful sync when that time is recorded. Use **Show** beside a folder under
-**Needs attention** to open its row, including folders nested inside others.
+skipped. Hover a folder's state, or move to it with Tab, to see its last successful sync when that time is recorded. A
+row with problem folders inside says so ("2 problems inside"): press that, then **Show** beside a folder to go to its
+row.
 
 What the app changes in your files:
 
@@ -273,16 +274,16 @@ warns, without refusing, when a path is so long that rclone's record file name w
 
 **Stop sync, Start sync.** On Home, the **...** button on a folder's row has **Stop sync**. A box asks you to confirm.
 Nothing is deleted on the PC or in PikPak. It is offered when no sync is running. The folder
-stays on Home, greyed, with a **Stopped** label and a **Start sync** button, and the sync leaves it alone on both
+stays on Home, greyed, with a **Stopped** label and a **Start sync** icon (a triangle), and the sync leaves it alone on both
 sides (new and changed files are not copied either way, and a file deleted on the PC while it is stopped is not
 deleted in PikPak). Stopping a folder stops the set-up folders inside it too. It is offered for every folder,
 also an encrypted folder inside a synced one (that one stays locked while stopped: it is never uploaded readable).
 While a folder is stopped, **Pause syncing**, **Make encrypted** / **Remove encryption** and **Repair** are not
 offered on it (start it first).
 
-**Start sync** (the row's button or menu) starts only that folder; the folders inside it stay stopped.
-**Start sync for all subfolders** starts it and every stopped folder inside it. A folder inside a stopped folder has
-no button of its own (its row says which folder it is inside); start the outer folder, or the one above it.
+**Start sync** (the row's icon or menu) starts only that folder; the folders inside it stay stopped.
+**Start sync for all subfolders** (in the menu) starts it and every stopped folder inside it. A folder inside a stopped folder has
+no icon of its own (its row says which folder it is inside); start the outer folder, or the one above it.
 Nothing needs a confirmation: the first sync after **Start sync** is a merge of both sides, so only what is missing
 on either side is copied, and a file that was deleted on the PC while the folder was stopped comes back from PikPak.
 If a sync is running when you press it, or the app cannot save its records, the folder stays stopped and nothing
@@ -333,8 +334,8 @@ in PikPak**, **Show**, a stopped folder is listed as stopped, with **Download a 
 
 Added a folder the wrong way? On **Home**, press the **...** button on the folder's row: a synced folder offers
 **Make encrypted**, an encrypted folder offers **Remove encryption**. This works for a folder you set up and for a
-subfolder inside one that is not set up on its own (open its parent with the triangle and use the **...** menu of the
-subfolder; see *Home: the folder tree*). (On Home, **Add an encrypted folder** on a folder that is synced, or inside a
+subfolder inside one that is not set up on its own (open the folder it is in and use the **...** menu of the
+subfolder; see *Home: the folder list*). (On Home, **Add an encrypted folder** on a folder that is synced, or inside a
 synced folder, does the same as **Make encrypted**.) It is not offered on a stopped or a paused folder (start or resume
 it first) or while a sync is running. A box asks you to confirm. It says whether PikPak can read the files afterwards,
 how big the folder is, how many days the upload takes at your daily limit, which folders you set up inside it are
@@ -452,19 +453,28 @@ In the app, **Home** shows it. The manual way:
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Get-Status.ps1 -Json` gives the same as JSON.
 
-### Home: the folder tree
+### Home: the folder list
 
-Home lists only your **top-level** folders: the ones that are not inside another folder you sync. A folder with
-folders inside it has a small triangle in front of its name. Press it to open one level: the subfolders appear under
-it, indented, and press it again to close. Open a subfolder with a triangle to go deeper. Only folders are shown, never
-files, and nothing is asked of PikPak to open a level: the list comes from this PC.
+Home lists one level of folders at a time. It starts with your **top-level** folders: the ones that are not inside another
+folder you sync. A folder with an arrow opens when you click it, and its subfolders take the place of the list. Only
+folders are shown, never files, and nothing is asked of PikPak to open a level: the list comes from this PC. A top-level
+folder that is on this PC has the arrow, even when it turns out to have no folders inside.
 
-- **The tag.** Every row has a tag, **Encrypted** or **Plain**. A subfolder that is not set up on its own takes the kind
-  of the folder it lies in, and its tag says so: **Encrypted** or **Plain**, followed by a dot and the word "inherited". A folder you added yourself shows its own kind with no "inherited". The **Encrypted** tag of an
-  encrypted folder you added shows its PikPak name when you hover it.
-- **The three states.** A subfolder that is not set up shows **Syncing**, **Paused** or **Stopped**, the same as the
-  folder it lies in. A new subfolder shows "Not synced yet." until the sync has seen it. A folder you set up
-  on its own (inside another one) is drawn in its place with its usual pill, buttons and **...** menu.
+- **The path.** The bar above the list says where you are, starting with **Home**. Click a name to go back to that level.
+  The arrow after a name lists the folders at that level, so you can go straight to another one.
+- **The filter.** A level with more than 4 folders has a **Filter** box. It looks at the names in that level only.
+- **The tag.** **Encrypted** or **Plain** is shown on your top-level folders, on the open folder in the path, and on a
+  subfolder only when it is not the same as the folder it lies in. Hover the **Encrypted** tag of a folder you added to see
+  its PikPak name; without a tag, the name is in the hover text of its state.
+- **The state.** Plain text means all is normal, such as **Up to date** or **Included in Photos**. A coloured or grey pill
+  means something is stopped, paused, missing, not synced yet or needs you. Hover the state, or move to it with Tab, for
+  the last sync and more detail. A paused or stopped folder has a triangle beside its state: **Resume** or
+  **Start sync**. A second line shows only when something is wrong, with a button such as **Locate...** if one helps.
+- **Problems inside.** A row says "1 problem inside" when a folder you set up inside it needs attention. Press it to see
+  which folder, where it is and what is wrong. **Show** goes to it.
+- **Opening a level** lists it again, so a folder you created in Explorer shows the next time you open its parent. The
+  status that refreshes by itself (every 10 to 60 seconds) updates the state of the rows, but does not list the folders
+  again. If the open folder is gone, Home shows the nearest level that is still there.
 - **Stop sync on a subfolder.** Press **...** on a subfolder that is not set up and choose **Stop sync**. Nothing is
   deleted. The subfolder is added to your folders, stopped, as a folder of the same kind as the one around it, so the
   sync leaves it alone on both sides. Folders you had set up inside it stop too. It now has its own row with
@@ -477,8 +487,6 @@ files, and nothing is asked of PikPak to open a level: the list comes from this 
   **Make encrypted** (for a plain subfolder) or **Remove encryption** (for an encrypted one). It is the change in
   *Changing a folder between synced and encrypted*: the subfolder becomes a folder of its own. It is off, with the
   reason on hover, inside a stopped folder and while a sync is running.
-- **Attention.** When a folder is closed and a set-up folder inside it needs attention, the row says so ("1 folder inside
-  needs attention."), so a problem is not hidden by a closed folder.
 - **Long lists.** A level shows at most 200 folders that are not set up, sorted by name; the line "N more folders are not
   shown." tells you the rest. Folders you set up on their own, and the folders on the way to one, are always shown.
   A very slow folder stops being listed after 10 seconds and the line "Not every folder inside could be listed in time."
@@ -486,9 +494,6 @@ files, and nothing is asked of PikPak to open a level: the list comes from this 
 - **Links and folders that can't be read.** A link (junction or symbolic link) is listed as a link and never opened,
   because the sync does not follow links either. A folder that can't be read says so, and a folder you set up that is
   gone from the PC is listed as missing, so you can still start it again or locate it.
-- **Opening a level again** lists it again; a folder you created in Explorer shows after you close and open its parent.
-  The status that refreshes by itself (every 10 to 60 seconds) updates the state of rows already shown, but does not
-  list the folders again.
 
 ## Logs
 
@@ -556,7 +561,7 @@ If the sync cannot start right away, the merge waits for the next eligible run.
 ## Pause syncing
 
 To let one folder rest, press **...** on its row on Home and choose **Pause syncing**. The folder stays on Home,
-greyed, with a **Resume** button. While it is paused the sync skips it and does not complain about it, and its
+greyed, with a **Resume** icon (a triangle). While it is paused the sync skips it and does not complain about it, and its
 files in PikPak are left as they are. **Resume** continues with a normal sync that only sends what changed.
 Pausing a folder pauses everything below it too, including folders inside it that are on Home on their own.
 An encrypted folder stays locked while it is paused: it is still never uploaded readable. The difference with
