@@ -177,9 +177,9 @@
     <div class="home-grid">
       <div>
         <h4 class="section" style="margin-top:0">Synced folders</h4>
-        <div class="attention-panel" id="homeAttention" hidden>
-          <h5 id="attentionTitle"></h5>
-          <ul id="attentionList"></ul>
+        <div class="pathbar">
+          <nav class="crumbs" id="homePath" aria-label="Folder path"></nav>
+          <input class="folder-filter" id="folderFilter" type="search" placeholder="Filter" aria-label="Filter folders here" autocomplete="off" hidden>
         </div>
         <div class="folders" id="homeFolders"></div>
         <p class="msg" id="foldersMsg" aria-live="polite" hidden></p>

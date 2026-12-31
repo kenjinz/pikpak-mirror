@@ -17,7 +17,8 @@ let fromSettings = false;
 const DASH = String.fromCharCode(0x2014); // em dash
 
 // From app.js: confirmBox(opts) -> bool, chooseBox(opts) -> key | null, rows() (status Folders),
-// isBusy(), setBusy(on), refresh() (status now), startTargetedSync(keys), refreshSoon() (a run just started).
+// isBusy(), setBusy(on), refresh() (status now), startTargetedSync(keys), refreshSoon() (a run just started),
+// reveal(path) (show the row of a folder just added or located).
 let hooks = null;
 
 export function initFolderBoxes(x) {
@@ -215,7 +216,7 @@ export function stopFolder(f) {
 }
 
 /**
- * Stop sync on a subfolder that is not set up (Home tree view; child: a folders.tree entry, view: its childView):
+ * Stop sync on a subfolder that is not set up (Home's folder view; child: a folders.tree entry, view: its childView):
  * a box first, then folders.stopInside adds it as a stopped folder of the kind it inherits. Nothing is deleted.
  */
 export function stopInsideFolder(child, view) {
@@ -373,6 +374,7 @@ async function locateTo(t, path) {
       alsoLocate: also.map(n => ({ name: n.configured.name, path: n.path }))
     });
     await syncAfter(res, t.name + ' now uses ' + path + '.', ' The first sync merges both sides and deletes nothing.');
+    hooks.reveal?.(path);
     return true;
   } catch (e) {
     say(MSG, messageOf(e, "The folder couldn't be switched. Nothing was changed."), 'problem');
@@ -530,6 +532,7 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
     } else if (keeper === 'a') {
       const r = await addCall({ path: b.path, encrypted, newId: true });
       await syncAfter(r, b.path + ' is added with a new ID.');
+      hooks.reveal?.(b.path);
       return;
     } else {
       // b takes over a's ID and place (a Locate that keeps the PikPak place), then a is added as a new folder.
@@ -543,6 +546,7 @@ async function keepBoth({ a, b, fromIssue, encrypted, sizes, canSwap }) {
         try {
           const r2 = await addCall({ path: a.path, encrypted, newId: true });
           await syncAfter(r2, a.name + ' now uses ' + b.path + ', and ' + a.path + ' is added with a new ID.');
+          hooks.reveal?.(a.path);
           return;
         } catch (e2) {
           let why = messageOf(e2, 'it could not be added.');
@@ -800,6 +804,7 @@ async function addWith(args, doneText) {
   try {
     const r = await addCall(args);
     await syncAfter(r, doneText || args.path + (args.encrypted ? ' is added as an encrypted folder.' : ' is added.'));
+    hooks.reveal?.(args.path);
   } catch (e) {
     say(MSG, messageOf(e, "That folder couldn't be added. Try again."), 'problem');
   }

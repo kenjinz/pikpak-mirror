@@ -7,9 +7,9 @@ import { call, callFull, invoke, openPath, openUrl, listen, pickFolder, setPrevi
 import { ELLIPSIS, GIB, $, $$, h, asList, say, messageOf, fmtSize, fmtDay, baseName } from './util.js';
 import { initFolderBoxes, addFolder, addEncryptedFolder, pauseFolder, stopFolder, stopInsideFolder, startFolder, forgetFolder, locateFolder, adoptFolder, chooseSameId, syncFolder } from './folders.js';
 import {
-  normPath, topRows, childView, canOpen, attentionUnder, levelLines, kindText, attentionText, subPill, subLines,
-  newTree, isOpen, requestLevel, settleLevel, closeLevel, openPaths, subKindChange, encryptRoute,
-  attentionRows, folderKey, revealSteps, revealChildren, isUnder
+  normPath, rowAt, canOpen, levelLines, kindText, problemText, subKindChange, encryptRoute, folderKey, rowKey,
+  trail, kindAt, parentLevel, nearestLevel, levelChildren, rowView, filterShown, filterRows, jumpItems,
+  newTree, requestLevel, settleLevel, dropLevels
 } from './tree.js';
 import { startPendingRun, resolvePendingRun } from './run-status.js';
 import { detectionText, pendingText } from './sync-folder.js';
@@ -161,10 +161,11 @@ const home = {
   timer: null,
   fastUntil: 0,    // poll every 10 s until then (right after Sync now / Repair)
   pendingRun: null,
-  revealKey: null,
+  revealKey: null, // the row marked by the last Show or reveal
+  focusKey: null,  // a row to focus once its level is listed
   configBusy: false,
   watchLoaded: false, // the folder watcher has been asked to load its list since this page loaded
-  tree: newTree()  // the folder tree (tree.js): which levels are open and their folders.tree answers
+  tree: newTree()  // the folder view (tree.js): the open level and the folders.tree answers
 };
 
 const isRunning = () => !!home.status && (home.status.SyncRunning || home.status.Situation === 'running');
@@ -280,7 +281,6 @@ function renderHome() {
   const cd = home.status?.ChangeDetection;
   detection.textContent = detectionText(cd) || pendingText(cd, home.status) || '';
   detection.hidden = !detection.textContent;
-  renderAttention();
   renderMigrationBanner();
   renderFolders();
   renderSpace();
@@ -410,22 +410,28 @@ function pillClass(tone) {
 const ID_ISSUES = ['folder-identity-mismatch', 'folder-marker-missing', 'folder-duplicate-id'];
 const canRepair = f => f.Pill === 'Needs attention' && !ID_ISSUES.includes(f.IssueKind);
 
-/** The buttons on a folder's row: Resume, Locate..., Use this folder anyway, Choose... */
+/** The icon that starts a paused or stopped folder again, on the row's own line; the menu has the same item in words. */
+function goButton(f) {
+  // A folder inside a stopped one starts with it: no icon (the row says which folder it is inside).
+  const stopped = f.Stopped && (f.StoppedBy === null || f.StoppedBy === undefined);
+  if (!stopped && (f.Stopped || !f.Paused)) return null;
+  const text = stopped ? 'Start sync' : 'Resume';
+  const off = isRunning();
+  return h('button', {
+    class: 'btn btn-quiet row-go', type: 'button', 'aria-label': text + ' ' + f.Name, 'data-focus-key': text, disabled: off,
+    title: off ? RUNNING_TIP : text, onclick: () => (stopped ? startFolder(f, false) : pauseFolder(f, false))
+  });
+}
+
+/** The buttons on a row's second line, for a problem with the folder: Locate..., Use this folder anyway, Choose... */
 function rowButtons(f) {
   const off = isRunning();
   const btn = (text, fn) => h('button', {
     class: 'btn', text, 'data-focus-key': text, disabled: off, title: off ? 'A sync is running. Try again when it has finished.' : null, onclick: fn
   });
   const out = [];
-  if (f.Stopped) {
-    // A folder inside a stopped one starts with it: no button (the row says which folder it is inside).
-    if (f.StoppedBy === null || f.StoppedBy === undefined) {
-      out.push(btn('Start sync', () => startFolder(f, false)));
-      if (f.StoppedInside > 0) out.push(btn('Start sync for all subfolders', () => startFolder(f, true)));
-    }
-  } else if (f.Paused) {
-    out.push(btn('Resume', () => pauseFolder(f, false)));
-  } else if (f.IssueKind === 'folder-duplicate-id') {
+  if (f.Stopped || f.Paused) return null;
+  if (f.IssueKind === 'folder-duplicate-id') {
     out.push(btn('Choose' + ELLIPSIS, () => chooseSameId(f)));
   } else if (f.IssueKind === 'folder-identity-mismatch' || f.IssueKind === 'folder-marker-missing') {
     out.push(btn('Locate' + ELLIPSIS, () => locateFolder(f)));
@@ -438,27 +444,16 @@ function rowButtons(f) {
 }
 
 const RUNNING_TIP = 'A sync is running. Try again when it has finished.';
-const OPEN_MARK = String.fromCharCode(0x25BE);    // a small triangle pointing down: the level is shown
-const CLOSED_MARK = String.fromCharCode(0x25B8);  // a small triangle pointing right: the level is hidden
+const GO_MARK = String.fromCharCode(0x203A);      // the arrow of a folder that opens, and between the names of the path
 const MORE_MARK = String.fromCharCode(0x22EF);    // the midline ellipsis on the menu button
+// What opens a menu: a row's menu, the path's dropdowns and the problems pill.
+const OPENERS = '.more, .jump, .prob';
 // True when renderFolders was skipped because a menu was open: closing the menu draws the rows then.
 let foldersSkipped = false;
 
 const statusRows = () => asList(home.status && home.status.Folders);
-const treeRowClass = (depth, dim) => 'hrow' + (depth > 0 ? ' tchild' : '') + (dim ? ' paused' : '');
-const kindTag = (kind, inherited) => h('span', { class: kind === 'encrypted' ? 'kind enc' : 'kind', text: kindText(kind, inherited) });
-const attentionLine = (n, path) => {
-  const text = attentionText(n);
-  return text ? h('button', {
-    class: 'btn btn-quiet attention-link', text, 'data-focus-key': 'attention',
-    onclick: () => {
-      const first = attentionRows(statusRows()).find(r => isUnder(r.Local, path));
-      if (!first) return;
-      const button = $$('#attentionList button').find(b => b.dataset.focusKey === folderKey(first));
-      if (button) { button.scrollIntoView({ block: 'nearest' }); button.focus(); }
-    }
-  }) : null;
-};
+const kindTag = kind => h('span', { class: kind === 'encrypted' ? 'kind enc' : 'kind', text: kindText(kind) });
+const levelAt = path => (path === null ? null : home.tree.levels.get(normPath(path)));
 
 function replaceKeepingFocus(container, children, fallback) {
   const previous = document.activeElement;
@@ -473,185 +468,185 @@ function replaceKeepingFocus(container, children, fallback) {
   (nextControl || nextRow || fallback)?.focus({ preventScroll: true });
 }
 
-function renderAttention() {
-  const rows = attentionRows(statusRows());
-  const panel = $('#homeAttention');
-  const title = $('#attentionTitle');
-  title.textContent = 'Needs attention (' + rows.length + ')';
-  replaceKeepingFocus($('#attentionList'), rows.map(row => h('li', {},
-    h('button', {
-      class: 'btn btn-quiet', text: 'Show ' + row.Name, title: row.Local,
-      'aria-label': 'Show ' + row.Name + ' in the folder list', 'data-focus-key': folderKey(row),
-      onclick: () => revealFolder(row)
-    }),
-    h('span', { class: 'small', text: row.Pill })
-  )), $('#statusTitle'));
-  panel.hidden = rows.length === 0;
-}
-
-function revealFolder(folder) {
+/** Shows a level (path null: Home) and lists it again. key: the row to focus there; mark: also highlight it. */
+function openLevel(path, key = null, mark = false) {
   closeMenus();
-  home.revealKey = folderKey(folder);
-  for (const path of revealSteps(folder, statusRows())) {
-    if (!isOpen(home.tree, path)) listLevel(path);
+  home.tree.at = path;
+  home.revealKey = mark ? key : null;
+  home.focusKey = null;
+  $('#folderFilter').value = '';
+  if (path === null) renderFolders(); else listLevel(path);
+  if (key && focusRow(key)) {
+    if (levelAt(path)?.loading) home.focusKey = key;
+    return;
   }
-  renderFolders();
-  const row = $$('#homeFolders [data-folder-key]').find(el => el.dataset.folderKey === home.revealKey);
-  if (row) {
-    row.scrollIntoView({ block: 'nearest' });
-    row.focus({ preventScroll: true });
-  }
+  home.focusKey = key;
+  $('#homePath [aria-current]').focus();
 }
 
-/** The expand toggle first in a row's name line, or a gap of its width when the row has nothing to show inside. */
-function twisty(path, name, openable) {
-  if (!openable) return h('span', { class: 'twisty none', 'aria-hidden': 'true' });
-  const open = isOpen(home.tree, path);
-  return h('button', {
-    class: 'btn btn-quiet twisty', type: 'button', text: open ? OPEN_MARK : CLOSED_MARK, 'data-path': normPath(path), 'data-focus-key': 'expand',
-    'aria-expanded': open ? 'true' : 'false', 'aria-label': (open ? 'Hide folders inside ' : 'Show folders inside ') + name,
-    onclick: () => toggleLevel(path)
-  });
+function focusRow(key) {
+  const row = $$('#homeFolders [data-folder-key]').find(el => el.dataset.folderKey === key);
+  if (!row) return false;
+  row.scrollIntoView({ block: 'nearest' });
+  row.focus({ preventScroll: true });
+  return true;
 }
 
-function moreButton(name) {
-  return h('button', {
-    class: 'btn btn-quiet more', text: MORE_MARK, title: 'More', 'aria-label': 'Options for ' + name, 'data-focus-key': 'options',
-    'aria-haspopup': 'menu', 'aria-expanded': 'false'
+/** Opens the level that shows a set-up folder's row, marks the row and focuses it. */
+function revealFolder(folder) {
+  openLevel(parentLevel(folder.Local, statusRows()), folderKey(folder), true);
+}
+
+/** A folder just added or located: show its row, unless the user is already doing something else on the page. */
+function revealPath(path) {
+  const row = rowAt(path, statusRows());
+  if (!row || app.current !== 'home' || $('.menu') || $('dialog[open]') || document.activeElement === $('#folderFilter')) return;
+  revealFolder(row);
+}
+
+/** A button that opens and closes a menu (OPENERS): a second click closes it. */
+function opener(props, open) {
+  const button = h('button', { type: 'button', 'aria-expanded': 'false', ...props });
+  button.addEventListener('click', () => {
+    const wasOpen = button.getAttribute('aria-expanded') === 'true';
+    closeMenus();
+    if (wasOpen) return;
+    button.setAttribute('aria-expanded', 'true');
+    open(button);
   });
+  return button;
+}
+
+/** The path above the list: Home and the folders down to the open level, a dropdown after each but the last. */
+function renderPath(rows) {
+  const steps = trail(home.tree.at, rows);
+  const out = [];
+  steps.forEach((step, i) => {
+    const key = normPath(step.path);
+    const next = steps[i + 1];
+    if (!next) {
+      out.push(h('span', { class: 'crumb', text: step.name, title: step.path, 'aria-current': 'page', tabindex: '-1', 'data-focus-key': 'crumb|' + key }));
+      return;
+    }
+    out.push(h('button', {
+      class: 'crumb', type: 'button', text: step.name, title: step.path, 'data-focus-key': 'crumb|' + key,
+      onclick: () => openLevel(step.path, rowKey(next.path, rows))
+    }));
+    out.push(opener({
+      class: 'jump', text: GO_MARK, title: 'Folders in ' + step.name, 'aria-label': 'Folders in ' + step.name,
+      'aria-haspopup': 'menu', 'data-focus-key': 'jump|' + key
+    }, button => openJump(button, step, next.path)));
+  });
+  const here = out[out.length - 1];
+  if (home.tree.at !== null) out.push(kindTag(kindAt(home.tree.at, rows)));
+  replaceKeepingFocus($('#homePath'), out, here);
+  return here;
 }
 
 function renderFolders() {
-  // Don't pull the rows away while a folder menu is open; closing it (or the next poll) catches up.
-  if ($('#homeFolders .menu')) { foldersSkipped = true; return; }
+  // Don't pull the rows away while a menu is open; closing it (or the next poll) catches up.
+  if ($('#homePath .menu, #homeFolders .menu')) { foldersSkipped = true; return; }
   foldersSkipped = false;
-  const list = $('#homeFolders');
-  const s = home.status;
-  if (!s) {
-    list.replaceChildren(h('div', { class: 'hrow' },
-      h('span', { class: 'small', text: home.error ? "Your folders couldn't be listed." : 'Checking' + ELLIPSIS })));
-    return;
-  }
-  const folders = asList(s.Folders);
-  if (!folders.length) {
-    list.replaceChildren(h('div', { class: 'hrow' }, h('span', { class: 'small', text: 'No folders are synced yet.' })));
-    return;
-  }
-  // Only the folders nothing encloses; a nested set-up folder shows in its place when the folders above it are open.
-  const out = [];
-  for (const f of topRows(folders)) {
-    // A folder that is not there lists nothing, but a set-up folder under it must stay reachable (to start it).
-    const openable = canOpen(f.Local, !f.Missing, folders);
-    out.push(folderRow(f, 0, openable));
-    if (openable && isOpen(home.tree, f.Local)) out.push(...levelRows(f.Local, 1));
-  }
-  replaceKeepingFocus(list, out, $('#statusTitle'));
-}
-
-/** A set-up folder's row (its status row): pill, its own buttons and the menu. depth 0 is the top level. */
-function folderRow(f, depth, openable) {
-  const more = moreButton(f.Name);
-  const insideStopped = f.Stopped && f.StoppedBy !== null && f.StoppedBy !== undefined;
-  const open = openable && isOpen(home.tree, f.Local);
-  const tag = kindTag(f.Private ? 'encrypted' : 'plain', false);
-  if (f.Private) tag.dataset.focusKey = 'pikpak-name';
-  const key = folderKey(f);
-  const row = h('div', {
-    class: treeRowClass(depth, f.Paused || f.Stopped) + (home.revealKey === key ? ' revealed' : ''),
-    style: depth > 0 ? '--depth:' + depth : null, 'data-folder-key': key, tabindex: '-1'
-  },
-    h('div', {},
-      h('div', { class: 'fname' }, twisty(f.Local, f.Name, openable), f.Name, f.Private ? pikpakTip(tag, f.Name) : tag),
-      h('div', { class: 'fpath', text: f.Local || '', title: f.Local || '' }),
-      insideStopped ? h('div', { class: 'fissue warn', text: 'Inside ' + f.StoppedBy + ', which is stopped.' }) : null,
-      !insideStopped && f.Issue ? h('div', { class: f.PillTone === 'bad' ? 'fissue' : 'fissue warn', text: f.Issue }) : null,
-      f.ProgressDetail ? h('div', { class: 'small', text: f.ProgressDetail }) : null,
-      f.LastSynced ? h('div', { class: 'small', text: (f.CoverageName ? f.CoverageName + ' last synced ' : 'Last synced ') + f.LastSynced }) : null,
-      f.OldCopyPending ? h('div', { class: 'small', text: 'Its old copy in PikPak is deleted once the new copy is complete and checked.' }) : null,
-      open ? null : attentionLine(attentionUnder(f.Local, statusRows()), f.Local),
-      rowButtons(f)),
-    h('span', { class: pillClass(f.PillTone), text: f.Pill }),
-    more);
-  more.addEventListener('click', () => {
-    const wasOpen = more.getAttribute('aria-expanded') === 'true';
-    closeMenus();
-    if (!wasOpen) openFolderMenu(row, more, f);
-  });
-  return row;
-}
-
-/**
- * A listed subfolder that is not set up: kind and state come from the set-up folder it lies in (view: childView).
- * openable: it gets the expand toggle (tree.js canOpen).
- */
-function subRow(child, view, depth, openable) {
-  const more = moreButton(child.name);
-  const open = openable && isOpen(home.tree, child.path);
-  const pill = subPill(view);
-  const lines = subLines(child, view);
-  const row = h('div', { class: treeRowClass(depth, view.state !== 'syncing'), style: '--depth:' + depth, 'data-folder-key': 'child|' + normPath(child.path), tabindex: '-1' },
-    h('div', {},
-      h('div', { class: 'fname' }, twisty(child.path, child.name, openable), child.name, kindTag(view.kind, view.inherited)),
-      lines.issue ? h('div', { class: 'fissue warn', text: lines.issue }) : null,
-      lines.notSynced ? h('div', { class: 'small', text: 'Not synced yet.' }) : null,
-      view.owner?.LastSynced ? h('div', { class: 'small', text: (view.owner.CoverageName || view.owner.Name) + ' last synced ' + view.owner.LastSynced }) : null,
-      open ? null : attentionLine(view.attention, child.path)),
-    h('span', { class: pill.cls, text: pill.text }),
-    more);
-  more.addEventListener('click', () => {
-    const wasOpen = more.getAttribute('aria-expanded') === 'true';
-    closeMenus();
-    if (!wasOpen) openSubMenu(row, more, child, view);
-  });
-  return row;
-}
-
-/** The rows of an open level at depth: its children (and their open levels), then its footer lines. */
-function levelRows(path, depth) {
-  const lv = home.tree.levels.get(normPath(path));
-  if (!lv) return [];
-  const note = (text, extra) => h('div', {
-    class: 'hrow tchild tnote', style: '--depth:' + depth,
-    'data-folder-key': extra ? 'level-note|' + normPath(path) : null, tabindex: extra ? '-1' : null
-  },
-    h('span', { class: 'small', text }), extra || null);
   const rows = statusRows();
-  const target = home.revealKey ? rows.find(r => folderKey(r) === home.revealKey) : null;
-  const out = [];
-  for (const c of revealChildren(path, asList(lv.data?.children), target)) {
-    const view = childView(c, rows);
-    // A gone or unreadable child lists nothing, but a set-up folder under it must stay reachable (to start it).
-    const openable = canOpen(c.path, c.hasChildren, rows);
-    if (view.row) out.push(folderRow(view.row, depth, openable));
-    else if (c.revealOnly) {
-      out.push(h('div', {
-        class: treeRowClass(depth, false), style: '--depth:' + depth, 'data-folder-key': 'child|' + normPath(c.path), tabindex: '-1'
-      }, h('div', { class: 'fname' }, twisty(c.path, c.name, openable), c.name)));
-    } else out.push(subRow(c, view, depth, openable));
-    if (openable && isOpen(home.tree, c.path)) out.push(...levelRows(c.path, depth + 1));
+  const list = $('#homeFolders');
+  const filter = $('#folderFilter');
+  const filterHadFocus = document.activeElement === filter;
+  // The open folder left the list: back to Home.
+  if (nearestLevel(home.tree.at, rows) !== home.tree.at) { home.tree.at = null; filter.value = ''; }
+  const at = home.tree.at;
+  const here = renderPath(rows);
+  if (!rows.length) {
+    if (filterHadFocus) here.focus();
+    filter.hidden = true;
+    replaceKeepingFocus(list, [levelNote(home.status ? 'No folders are synced yet.'
+      : home.error ? "Your folders couldn't be listed." : 'Checking' + ELLIPSIS)], here);
+    return;
   }
-  if (lv.error) out.push(note(lv.error, h('button', { class: 'btn btn-quiet', text: 'Try again', 'data-focus-key': 'retry-level', onclick: () => listLevel(lv.path) })));
-  else if (!lv.data) out.push(note('Loading' + ELLIPSIS));
-  else for (const text of levelLines(lv.data)) out.push(note(text));
-  return out;
+  const lv = levelAt(at);
+  const views = levelChildren(at, lv && lv.data, rows).map(c => ({ ...rowView(c, at, rows), child: c }));
+  const hideFilter = !filterShown(views.length, filter.value);
+  if (hideFilter && filterHadFocus) here.focus();
+  filter.hidden = hideFilter;
+  const hits = filterRows(views, filter.value);
+  const out = hits.map(folderRow);
+  if (views.length && !hits.length) out.push(levelNote('No folders here match that name.'));
+  if (at !== null) out.push(...levelNotes(at, lv));
+  replaceKeepingFocus(list, out, here);
+  if (!home.focusKey) return;
+  // The row openLevel was asked to focus may only be here now, and it may move as the level answers.
+  const active = document.activeElement;
+  const focusedKey = active && active.matches?.('[data-folder-key]') ? active.dataset.folderKey : null;
+  const waiting = focusedKey === home.focusKey || active === here;
+  if (!waiting) { home.focusKey = null; return; }
+  focusRow(home.focusKey);
+  if (!lv || !lv.loading) home.focusKey = null;
 }
 
-/** The expand toggle: an open level closes (its answer is dropped), a closed one is listed. */
-function toggleLevel(path) {
-  closeMenus();
-  if (isOpen(home.tree, path)) {
-    closeLevel(home.tree, path);
-    renderFolders();
-  } else {
-    listLevel(path);
+const levelNote = (text, extra) => h('div', { class: 'hrow tnote' }, h('span', { class: 'small', text }), extra || null);
+
+/** The lines under a level's rows: loading, what went wrong, what is not shown. */
+function levelNotes(path, lv) {
+  if (lv && lv.error) {
+    return [levelNote(lv.error, h('button', { class: 'btn btn-quiet', text: 'Try again', 'data-focus-key': 'retry-level', onclick: () => listLevel(path) }))];
   }
-  // The rows were drawn again: keep the focus on the toggle.
-  const k = normPath(path);
-  const b = $$('#homeFolders .twisty').find(x => x.dataset.path === k);
-  if (b) b.focus();
+  if (!lv || !lv.data) return [levelNote('Loading' + ELLIPSIS)];
+  return levelLines(lv.data).map(text => levelNote(text));
 }
 
-/** Lists one level (folders.tree) and draws it; an answer for a level closed or asked again meanwhile is dropped. */
+/** One folder's row (v: rowView, and the child it is for). */
+function folderRow(v) {
+  const f = v.view.row;
+  const main = [v.openable
+    ? h('button', { class: 'fname hname', type: 'button', text: v.name, title: v.path, 'aria-label': 'Open ' + v.name, 'data-focus-key': 'open' })
+    : h('span', { class: 'fname hname', text: v.name, title: v.path })];
+  if (v.kind && !v.stub) {
+    const tag = kindTag(v.kind);
+    if (f && f.Private) { tag.dataset.focusKey = 'pikpak-name'; pikpakTip(tag, f.Name); }
+    main.push(tag);
+  }
+  if (v.pcPath) main.push(h('span', { class: 'fpath', text: v.pcPath, title: v.pcPath }));
+  const row = h('div', {
+    class: 'hrow' + (v.dim ? ' paused' : '') + (home.revealKey === v.key ? ' revealed' : ''), 'data-folder-key': v.key, tabindex: '-1'
+  });
+  const problems = problemText(v.problems.length);
+  const line = h('div', { class: v.openable ? 'hline can-open' : 'hline' }, main,
+    h('span', { class: 'hright' },
+      problems ? opener({ class: 'pill warn prob', text: problems, 'data-focus-key': 'problems' }, () => openProblems(row, v)) : null,
+      f ? goButton(f) : null,
+      v.state ? stateText(v) : null,
+      h('span', { class: 'hgo', 'aria-hidden': 'true', text: v.openable ? GO_MARK : '' }),
+      v.stub ? null : opener({
+        class: 'btn btn-quiet more', text: MORE_MARK, title: 'More', 'aria-label': 'Options for ' + v.name,
+        'aria-haspopup': 'menu', 'data-focus-key': 'options'
+      }, () => (f ? openFolderMenu(row, f) : openSubMenu(row, v.child, v.view)))));
+  if (v.openable) {
+    line.addEventListener('click', e => {
+      const button = e.target.closest('button');
+      if (!button || button.classList.contains('hname')) openLevel(v.path);
+    });
+  }
+  row.append(line);
+  const buttons = f ? rowButtons(f) : null;
+  if (v.issue || buttons) {
+    row.append(h('div', { class: 'hnote' },
+      v.issue ? h('div', { class: v.issue.warn ? 'fissue warn' : 'fissue', text: v.issue.text }) : null, buttons));
+  }
+  return row;
+}
+
+/** A row's state: muted text or a pill, with its details (and a PikPak name no tag shows) on hover and focus. */
+function stateText(v) {
+  const el = h('span', { class: 'hstate' + (v.state.pill ? ' ' + pillClass(v.state.pill) : '') }, h('span', { text: v.state.text }));
+  const f = v.view.row;
+  const named = f && f.Private && !v.kind;
+  const lines = v.details.length || named ? [v.state.text, ...v.details] : [];
+  if (!lines.length && !named) { el.title = v.state.text; return el; }
+  el.dataset.focusKey = 'state';
+  el.setAttribute('role', 'note');
+  return pikpakTip(el, named ? f.Name : null, lines);
+}
+
+/** Lists one level (folders.tree) and draws it; an answer for a level dropped or asked again meanwhile is ignored. */
 async function listLevel(path) {
   const req = requestLevel(home.tree, path);
   if (app.current === 'home') renderFolders();
@@ -661,16 +656,27 @@ async function listLevel(path) {
   } catch (e) {
     result = { error: messageOf(e, "The folders inside couldn't be listed. Try again.") };
   }
-  if (settleLevel(home.tree, path, req, result) && app.current === 'home') renderFolders();
+  if (!settleLevel(home.tree, path, req, result)) return;
+  if (normPath(home.tree.at) === normPath(path) && result.data?.missing && !canOpen(path, false, statusRows())) {
+    // The open folder is gone from this PC, with no set-up folder inside to reach: one level up, and look again there.
+    home.tree.at = parentLevel(path, statusRows());
+    $('#folderFilter').value = '';
+    if (home.tree.at !== null) { listLevel(home.tree.at); return; }
+  }
+  if (app.current !== 'home') return;
+  renderFolders();
+  if (jump && !jump.filled) fillJump();
 }
 
-/** Lists every open level again (after a change made from Home; never on the status poll). */
+/** After a change made from Home (never on the status poll): the other kept answers go, the open level is listed again. */
 function reloadOpenLevels() {
-  for (const path of openPaths(home.tree)) listLevel(path);
+  dropLevels(home.tree, home.tree.at);
+  if (home.tree.at !== null) listLevel(home.tree.at);
+  if (jump && !jump.filled && jump.step.path !== null) listLevel(jump.step.path);
 }
 
 /**
- * After a change made from Home: a fresh status, then the open levels listed against it. A poll already in flight may
+ * After a change made from Home: a fresh status, then the open level listed against it. A poll already in flight may
  * have read the status before the change, so wait for it and poll again.
  */
 async function refreshAfterChange() {
@@ -679,20 +685,66 @@ async function refreshAfterChange() {
   reloadOpenLevels();
 }
 
+// The open path dropdown: { step, next, menu, button, filled }.
+let jump = null;
+
+/** The dropdown after a name in the path: the folders at that level. next: the open branch, marked. */
+function openJump(button, step, next) {
+  const menu = h('div', { class: 'menu jump-menu', role: 'menu', 'aria-label': 'Folders in ' + step.name });
+  $('#homePath').append(menu);
+  jump = { step, next, menu, button, filled: false };
+  const lv = levelAt(step.path);
+  if (step.path !== null && !(lv && (lv.data || lv.loading))) listLevel(step.path);
+  fillJump();
+}
+
+function fillJump() {
+  const { step, next, menu, button } = jump;
+  const lv = levelAt(step.path);
+  if (step.path !== null && !(lv && lv.data)) {
+    menu.replaceChildren(h('p', { class: 'small', text: lv && lv.error ? lv.error : 'Loading' + ELLIPSIS }),
+      ...(lv && lv.error ? [h('button', { type: 'button', role: 'menuitem', text: 'Try again', onclick: () => { listLevel(step.path); fillJump(); button.focus(); } })] : []));
+  } else {
+    jump.filled = true;
+    const items = jumpItems(step.path, lv && lv.data, next, statusRows()).map(i => h('button', {
+      type: 'button', role: 'menuitem', class: i.here ? 'here' : null, 'aria-current': i.here ? 'true' : null, text: i.name, title: i.path,
+      onclick: () => (i.openable ? openLevel(i.path) : openLevel(step.path, i.key))
+    }));
+    menu.replaceChildren(...items, ...(lv ? levelLines(lv.data).map(text => h('p', { class: 'small', text })) : []));
+  }
+  // Under its arrow, but never past the end of the path bar.
+  menu.style.top = button.offsetTop + button.offsetHeight + 4 + 'px';
+  menu.style.left = Math.max(0, Math.min(button.offsetLeft, $('#homePath').clientWidth - menu.offsetWidth)) + 'px';
+  const first = menu.querySelector('.here') || menu.querySelector('button');
+  if (first && [button, document.body].includes(document.activeElement)) first.focus();
+}
+
+/** The popup of a row's problems pill: each problem folder inside it, where it is, what is wrong, and Show. */
+function openProblems(row, v) {
+  const pop = h('div', { class: 'menu pop', role: 'group', 'aria-label': 'Problems inside ' + v.name }, v.problems.map(p =>
+    h('div', { class: 'prob-item' },
+      h('div', {},
+        h('b', { text: p.name }),
+        h('span', { class: 'small', text: p.where, title: p.row.Local }),
+        h('span', { class: 'fissue warn', text: p.why })),
+      h('button', { class: 'btn btn-quiet', type: 'button', text: 'Show', 'aria-label': 'Show ' + p.name, onclick: () => revealFolder(p.row) }))));
+  row.append(pop);
+  pop.querySelector('button').focus();
+}
+
 /** The menu under a row. items: [text, fn, class, off, why]; an item that is off says why in its title. */
-function showMenu(row, button, items) {
+function showMenu(row, items) {
   const menu = h('div', { class: 'menu', role: 'menu' }, items.map(([text, fn, cls, off, why]) =>
     h('button', {
       role: 'menuitem', class: cls || null, text, disabled: !!off, title: off ? (why || RUNNING_TIP) : null,
       onclick: () => { closeMenus(); fn(); }
     })));
   row.append(menu);
-  button.setAttribute('aria-expanded', 'true');
   const first = menu.querySelector('button:not([disabled])');
   if (first) first.focus();
 }
 
-function openFolderMenu(row, button, f) {
+function openFolderMenu(row, f) {
   // While a sync or a change runs, a second change or Repair would be refused anyway: show them off.
   const running = isRunning();
   const items = [['Open folder', () => openFolder(f.Local)]];
@@ -720,14 +772,14 @@ function openFolderMenu(row, button, f) {
     if (f.StoppedInside > 0) items.push(['Start sync for all subfolders', () => startFolder(f, true), null, running]);
     items.push(['Stop sync', () => stopFolder(f), 'danger', running]);
   }
-  showMenu(row, button, items);
+  showMenu(row, items);
 }
 
 /**
  * A not-set-up subfolder's menu: Open folder (unless it is gone), Make encrypted / Remove encryption and Stop sync (off,
  * with the reason, when they can't).
  */
-function openSubMenu(row, button, child, view) {
+function openSubMenu(row, child, view) {
   const running = isRunning();
   const items = [];
   if (!child.missing) {
@@ -743,21 +795,41 @@ function openSubMenu(row, button, child, view) {
   items.push([change.text, () => changeKind(child.path, change.to), null, change.off, change.why]);
   const why = !view.stopOk ? view.stopWhy : null;
   items.push(['Stop sync', () => stopInsideFolder(child, view), 'danger', !view.stopOk || running, why || (running ? RUNNING_TIP : null)]);
-  showMenu(row, button, items);
+  showMenu(row, items);
 }
+
+/** The button whose menu is open. */
+const openerNow = () => $$(OPENERS).find(b => b.getAttribute('aria-expanded') === 'true');
 
 function closeMenus() {
   const had = $$('.menu').length > 0;
   $$('.menu').forEach(m => m.remove());
-  $$('.more[aria-expanded="true"]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+  jump = null;
+  openerNow()?.setAttribute('aria-expanded', 'false');
   // A redraw was held back while the menu was open. Later, so a click that opens another menu keeps its row.
   if (had && foldersSkipped) setTimeout(() => { if (foldersSkipped && app.current === 'home') renderFolders(); }, 0);
 }
 
 document.addEventListener('click', e => {
-  if (!e.target.closest('.menu') && !e.target.closest('.more')) closeMenus();
+  // A click inside a menu or an opener is handled there; a redrawn button still leaves its path behind.
+  const inside = e.composedPath().some(n => n.matches && (n.matches('.menu') || n.matches(OPENERS)));
+  if (!inside) closeMenus();
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeMenus(); });
+document.addEventListener('keydown', e => {
+  const menu = $('.menu');
+  if (!menu) return;
+  if (e.key === 'Escape') {
+    const button = openerNow();
+    closeMenus();
+    if (button) button.focus();
+  } else if (menu.getAttribute('role') === 'menu' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    const items = $$('button:not([disabled])', menu);
+    if (!items.length) return;
+    e.preventDefault();
+    const i = items.indexOf(document.activeElement);
+    items[e.key === 'ArrowDown' ? (i + 1) % items.length : (i <= 0 ? items.length : i) - 1].focus();
+  }
+});
 
 async function openFolder(path) {
   try {
@@ -1281,6 +1353,7 @@ function wire() {
     setBusy: on => { home.configBusy = !!on; },
     // The status first, so a folder just stopped draws as its own row when its level is listed again.
     refresh: refreshAfterChange,
+    reveal: revealPath,
     startTargetedSync: requestTargetedSync,
     refreshSoon: () => pollSoon()
   });
@@ -1288,6 +1361,7 @@ function wire() {
   wireRestore();
   wireSettings();
   $('#addFolder').addEventListener('click', ev => chooseFolderSync(ev.currentTarget));
+  $('#folderFilter').addEventListener('input', () => { closeMenus(); renderFolders(); });
   $('#openPikpak').addEventListener('click', ev => openPikpak(ev.currentTarget));
   $('#restoreSearch').addEventListener('input', renderRestore);
   // The tray's Sync now / Pause run outside the page: look at the status again afterwards.
