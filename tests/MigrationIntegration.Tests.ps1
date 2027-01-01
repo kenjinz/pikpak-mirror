@@ -165,7 +165,7 @@ Describe 'MigrationIntegration: old layout to mirror tree with real rclone' -Ski
                 Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
                 LocalHolding = (Join-Path $t.Dir 'holding'); StateDir = $t.StateDir; GlobalFiltersFile = $global
                 HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
+                StaleRunDays = 3; LogKeepDays = 60
                 Pairs = @(@{ Name = 'Docs'; Local = $t.Docs; Remote = 'C-Users/Docs'; Priority = 1; Id = $t.DocsId })
                 PrivatePaths = @(
                     @{ Name = 'Enc1'; Path = $t.Enc1; Id = $t.Enc1Id },

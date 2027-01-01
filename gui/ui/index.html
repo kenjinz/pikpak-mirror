@@ -239,7 +239,6 @@
           <option value="180">Every 3 hours</option><option value="360">Every 6 hours</option><option value="0">Once a day</option></select></div>
         <div class="srow" id="setTimeRow" hidden><label for="setTime"><span>What time of day</span></label><select id="setTime"></select></div>
         <div class="srow"><label for="setLogon"><span>Also sync soon after I turn on my PC<span class="small">15 minutes after you sign in to Windows.</span></span></label><input type="checkbox" class="switch" id="setLogon"></div>
-        <div class="srow"><label for="setBw"><span>Go easy on my internet in the evening<span class="small" id="setBwNote">Uploads slowly in the evening so videos and calls don't stutter.</span></span></label><input type="checkbox" class="switch" id="setBw"></div>
       </div>
       <p class="msg" id="setMsg" aria-live="polite" hidden></p>
 
@@ -308,8 +307,6 @@
           <div class="srow"><label for="advMonth"><span>Transfer limit per month (GB)<span class="small">0 or blank: no limit. PikPak's own limit still applies.</span></span></label><input class="num" id="advMonth" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDays"><span>Keep deleted files for (days)</span></label><input class="num" id="advDays" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDelete"><span>Stop and ask me if a sync would delete more than (% of a folder)</span></label><input class="num" id="advDelete" inputmode="numeric" autocomplete="off"></div>
-          <div class="srow"><label for="advBwFrom"><span>Go easy on my internet from<span class="small" id="advBwNote"></span></span></label><input class="num" id="advBwFrom" placeholder="18:00" autocomplete="off"></div>
-          <div class="srow"><label for="advBwTo"><span>until</span></label><input class="num" id="advBwTo" placeholder="23:00" autocomplete="off"></div>
           <div class="srow"><label for="advHolding"><span>Folder for deleted files on this PC</span></label><span class="pathfield"><input id="advHolding" autocomplete="off" spellcheck="false"><button class="btn" id="advHoldingBrowse">Browse&hellip;</button></span></div>
         </div>
         <div class="row-actions" style="margin-top:.6rem"><button class="btn btn-primary" id="advSave">Save changes</button></div>

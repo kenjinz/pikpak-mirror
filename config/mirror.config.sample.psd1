@@ -31,7 +31,6 @@
     QuotaWarnPercent  = 90
     StaleRunDays      = 3
     LogKeepDays       = 60
-    BwLimit           = '18:00,2M:off 23:00,off'
 
     # Scheduled sync: every SyncIntervalMinutes (15, 30, 60, 180 or 360; 0 = once a day at SyncTime, a
     # 24-hour HH:mm time). SyncAtLogon also runs it 15 min after logon.

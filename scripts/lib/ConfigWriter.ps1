@@ -45,7 +45,7 @@ function ConvertTo-MirrorConfigText {
 
     $order = @('Remote', 'PrivateRemote', 'MirrorRoot', 'HoldingRoot', 'LocalHolding', 'StateDir',
         'GlobalFiltersFile', 'HoldingDays', 'MaxDeletePercent', 'DailyBudgetGB', 'MonthlyBudgetGB', 'QuotaWarnPercent',
-        'StaleRunDays', 'LogKeepDays', 'BwLimit', 'SyncTime', 'SyncIntervalMinutes', 'SyncAtLogon', 'PrivatePaths', 'Pairs')
+        'StaleRunDays', 'LogKeepDays', 'SyncTime', 'SyncIntervalMinutes', 'SyncAtLogon', 'PrivatePaths', 'Pairs')
     # The per-run limit became a per-day limit: RunBudgetGB is written as DailyBudgetGB (same number), never as itself.
     if (-not $Config.ContainsKey('DailyBudgetGB') -and $Config.ContainsKey('RunBudgetGB')) {
         $Config = $Config.Clone()
@@ -54,7 +54,7 @@ function ConvertTo-MirrorConfigText {
     $keys = New-Object System.Collections.Generic.List[string]
     foreach ($k in $order) { if ($Config.ContainsKey($k)) { $keys.Add($k) } }
     # Keys of features that no longer exist are dropped, not written back.
-    $removed = @('ArchiveRoot', 'CacheDir', 'WatchRoots', 'IgnoredFolders', 'RunBudgetGB')
+    $removed = @('ArchiveRoot', 'CacheDir', 'WatchRoots', 'IgnoredFolders', 'RunBudgetGB', 'BwLimit')
     foreach ($k in @($Config.Keys | Where-Object { $order -cnotcontains $_ -and $removed -cnotcontains $_ } | Sort-Object)) { $keys.Add([string]$k) }
 
     $nl = "`r`n"

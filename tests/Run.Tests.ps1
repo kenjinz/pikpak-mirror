@@ -44,7 +44,7 @@ BeforeAll {
             LocalHolding = (Join-Path $Root 'holding'); StateDir = (Join-Path $Root 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
+            StaleRunDays = 3; LogKeepDays = 60
             PrivatePaths = @($PrivatePaths); Pairs = $pairList; Layout = 'tree'
         }
     }

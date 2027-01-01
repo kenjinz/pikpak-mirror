@@ -57,8 +57,41 @@ Describe 'ConfigWriter' {
     It 'drops the removed keys when the config is written' {
         $raw = Get-RawMirrorConfig -Path $script:Shipped
         $raw['ArchiveRoot'] = 'Archive'; $raw['CacheDir'] = 'D:\.pikpak-cache'; $raw['WatchRoots'] = @('D:\'); $raw['IgnoredFolders'] = @('Game')
+        $raw['BwLimit'] = '18:00,2M:off 23:00,off'
         $text = ConvertTo-MirrorConfigText -Config $raw
-        $text | Should -Not -Match 'ArchiveRoot|CacheDir|WatchRoots|IgnoredFolders'
+        $text | Should -Not -Match 'ArchiveRoot|CacheDir|WatchRoots|IgnoredFolders|BwLimit'
+    }
+
+    It 'loads a config with an old BwLimit (<Desc>) without errors and drops only that key on save' -TestCases @(
+        @{ Desc = 'empty'; Line = "BwLimit = ''" }
+        @{ Desc = 'off'; Line = "BwLimit = 'off'" }
+        @{ Desc = 'evening hours'; Line = "BwLimit = '18:00,2M:off 23:00,off'" }
+        @{ Desc = 'custom'; Line = "BwLimit = '1M'" }
+        @{ Desc = 'absent'; Line = $null }
+    ) {
+        $shippedRaw = Get-RawMirrorConfig -Path $script:Shipped
+        $text = (ConvertTo-MirrorConfigText -Config $shippedRaw) -replace '(?m)^\s*BwLimit\s*=.*\r?\n', ''
+        # the writer drops the key, so an old file is written by hand
+        if ($Line) { $text = [regex]::Replace($text, '(?m)^@\{', ('@{' + "`r`n    " + $Line), 1) }
+        $path = Join-Path $TestDrive ('bw-' + [guid]::NewGuid().ToString('N') + '.psd1')
+        [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $true))
+
+        $before = Get-RawMirrorConfig -Path $path
+        $before.ContainsKey('BwLimit') | Should -Be ($null -ne $Line)
+        @(Test-MirrorConfig -Config (Get-MirrorConfig -Path $path)) | Should -BeNullOrEmpty
+        @(Save-MirrorConfig -Path $path -Config $before) | Should -BeNullOrEmpty
+
+        $after = Get-RawMirrorConfig -Path $path
+        $after.ContainsKey('BwLimit') | Should -BeFalse
+        [IO.File]::ReadAllText($path) | Should -Not -Match 'BwLimit'
+        $kept = @($before.Keys | Where-Object { $_ -ne 'BwLimit' })
+        $after.Keys.Count | Should -Be $kept.Count
+        foreach ($k in $kept) { (Compare-Value $before[$k] $after[$k]) | Should -BeTrue -Because "key $k" }
+    }
+
+    It 'the shipped sample config has no BwLimit' {
+        (Get-RawMirrorConfig -Path $script:Shipped).ContainsKey('BwLimit') | Should -BeFalse
+        [IO.File]::ReadAllText($script:Shipped) | Should -Not -Match 'BwLimit'
     }
 
     It 'keeps apostrophes, spaces and non-ASCII names' {
@@ -154,5 +187,14 @@ Describe 'ConfigWriter' {
         $out = Join-Path $TestDrive 'conv2.psd1'
         [IO.File]::WriteAllText($out, $text, (New-Object Text.UTF8Encoding $true))
         (Get-RawMirrorConfig -Path $out).DailyBudgetGB | Should -Be 6
+    }
+}
+
+Describe 'the speed limit is gone' {
+    It 'names bwlimit in the code and the docs only where the old key is dropped' -Skip:(-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).ProviderPath
+        $found = @(& git -C $repo grep -in --untracked bwlimit -- . ':!docs/superpowers' ':!tests')
+        $found.Count | Should -Be 1 -Because ($found -join [Environment]::NewLine)
+        $found[0] | Should -Match '^scripts/lib/ConfigWriter\.ps1:\d+:\s*\$removed\s*=.*''BwLimit'''
     }
 }

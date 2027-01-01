@@ -5,7 +5,7 @@ function New-ChangeFixture {
         StateDir = (Join-Path $Root 'state'); LocalHolding = (Join-Path $Root 'holding')
         GlobalFiltersFile = (Join-Path $Root 'filters.txt'); PrivatePaths = @(); Pairs = @()
         HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250
-        QuotaWarnPercent = 90; StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; SyncIntervalMinutes = 60
+        QuotaWarnPercent = 90; StaleRunDays = 3; LogKeepDays = 60; SyncIntervalMinutes = 60
     }
     $i = 0
     foreach ($key in $Keys) {

@@ -70,6 +70,21 @@ Describe 'Inventory local rclone' -Skip:$script:InventoryNoRclone {
         }
     }
 
+    It 'ignores check files in subfolders and lists the one at the top' {
+        $sub = Join-Path $regions[0].Local 'Sub'
+        $null = New-Item -ItemType Directory -Path $sub
+        $old = Get-TestInventory $cfg $regions[0]
+        [IO.File]::WriteAllBytes((Join-Path $sub 'RCLONE_TEST'), [byte[]]@())
+        $nested = Get-TestInventory $cfg $regions[0]
+        $nested.Complete | Should -BeTrue
+        $nested.Files | Should -Be $old.Files
+        (Compare-RegionInventory -Old $old -New $nested).Changed | Should -BeFalse
+        [IO.File]::WriteAllBytes((Join-Path $regions[0].Local 'RCLONE_TEST'), [byte[]]@())
+        $top = Get-TestInventory $cfg $regions[0]
+        $top.Files | Should -Be ($old.Files + 1)
+        (Compare-RegionInventory -Old $nested -New $top).Changed | Should -BeTrue
+    }
+
     It 'does not walk junction targets, marker folders, or paused configured subtrees' {
         $outside = Join-Path $TestDrive ('outside-' + [guid]::NewGuid().ToString('N'))
         $excluded = Join-Path $regions[0].Local 'Excluded'

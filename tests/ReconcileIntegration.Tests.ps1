@@ -117,7 +117,7 @@ Describe 'ReconcileIntegration: moves, copies and case renames with real rclone'
             LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = (Join-Path $TestDrive 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+            StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
             Pairs = @(
                 @{ Name = 'Parent'; Local = $script:Parent; Remote = (Get-PlainPlace -Path $script:Parent); Priority = 1 }
             )
@@ -392,7 +392,7 @@ Describe 'ReconcileIntegration: a nested encrypted folder, its moves and case re
             LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = (Join-Path $TestDrive 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+            StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
             Pairs = @(
                 @{ Name = 'Parent'; Local = $script:Parent; Remote = (Get-PlainPlace -Path $script:Parent); Priority = 1 },
                 @{ Name = 'B'; Local = $script:B; Remote = (Get-PlainPlace -Path $script:B); Priority = 1 }

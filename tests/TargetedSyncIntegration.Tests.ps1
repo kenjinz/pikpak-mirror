@@ -17,7 +17,7 @@ Describe 'TargetedSync: first-run scope and recovery' {
                 Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
                 LocalHolding = (Join-Path $Root 'holding'); StateDir = (Join-Path $Root 'state'); GlobalFiltersFile = $rules
                 HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'; PrivatePaths = @(); Pairs = $Pairs
+                StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'; PrivatePaths = @(); Pairs = $Pairs
             }
         }
     }
@@ -408,7 +408,7 @@ Describe 'TargetedSync: local rclone sibling isolation' -Skip:$script:TargetedNo
             Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
             LocalHolding = (Join-Path $script:shortRoot 'holding'); StateDir = (Join-Path $script:shortRoot 'state'); GlobalFiltersFile = $rules
             HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'; PrivatePaths = @(); Pairs = $pairs
+            StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'; PrivatePaths = @(); Pairs = $pairs
         }
         $now = Get-Date
         Save-PrivateConfirmation -Config $cfg | Should -BeTrue

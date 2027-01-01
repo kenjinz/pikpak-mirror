@@ -39,9 +39,11 @@ function Join-RemoteChild {
     Join-RemotePath $s.Remote (@($s.Path) + @($Parts))
 }
 
-function Get-RegionExcludeIfPresentArgs {
-    # The --exclude-if-present pairs a sync folder (a Get-SyncFolders / Get-SyncRegions item) is synced with, emitted
+function Get-RegionFilterArgs {
+    # The rclone filter flags a sync folder (a Get-SyncFolders / Get-SyncRegions item) is synced with, emitted
     # unrolled: New-BisyncArgs adds them, and the old-copy check (Test-RegionCopyComplete) measures with the same ones.
+    # Only the top check file counts: ones in subfolders are left over from folders that were synced on their own.
+    # These are flags because a changed filters file forces a --resync.
     # A synced folder never uploads an encrypted folder moved into it (one carries .pikpak-encrypted.json);
     # the path excludes in its filters file only cover the encrypted folders where the config says they are.
     # On PikPak that file is stored under its encrypted name (EncryptedMarker, Set-RegionEncryptedMarker): a stale
@@ -49,6 +51,7 @@ function Get-RegionExcludeIfPresentArgs {
     # The mirror image: an encrypted folder never uploads (encrypted) a set-up synced folder moved into it (one
     # carries .pikpak-sync.json). Through the crypt remote the PikPak side sees the plain name as well.
     param([Parameter(Mandatory)][hashtable]$Folder)
+    '--filter'; '+ /RCLONE_TEST'; '--filter'; '- RCLONE_TEST'
     if ($Folder.Kind -eq 'pair') {
         '--exclude-if-present'; '.pikpak-encrypted.json'
         if (-not [string]::IsNullOrEmpty([string]$Folder['EncryptedMarker'])) { '--exclude-if-present'; [string]$Folder['EncryptedMarker'] }
@@ -80,6 +83,27 @@ function New-MaxTransferArgs {
     '--max-transfer', ($BudgetBytes.ToString([Globalization.CultureInfo]::InvariantCulture) + 'B'), '--cutoff-mode', $CutoffMode
 }
 
+function Get-BisyncMaxDelete {
+    # The --max-delete value of a sync folder (text): MaxDeletePercent, plus the share of files in its last bisync
+    # listing that are check files in subfolders. The sync no longer sees those (Get-RegionFilterArgs), and rclone
+    # counts a file that left its listing as deleted: without this, a small folder would stop over deletions nobody
+    # made. The next listing holds none, so this is for one run.
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][hashtable]$Folder)
+    $max = [string]$Config.MaxDeletePercent
+    $session = Get-FolderSessionName -Config $Config -Folder $Folder
+    if ($null -eq $session) { return $max }
+    $base = Join-Path (Join-Path $Config.StateDir 'bisync') $session
+    # --recover falls back to the -old listing when the current one is missing.
+    $file = @('.path1.lst', '.path1.lst-old' | ForEach-Object { $base + $_ } | Where-Object { [IO.File]::Exists($_) }) | Select-Object -First 1
+    if (-not $file) { return $max }
+    $text = [IO.File]::ReadAllText($file)
+    if ($text.IndexOf('/RCLONE_TEST"', [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $max }
+    $nested = [regex]::Matches($text, '(?im)^- .*/RCLONE_TEST"\r?$').Count
+    $all = [regex]::Matches($text, '(?m)^- ').Count
+    if ($nested -eq 0) { return $max }
+    [string][Math]::Min(100, [int]$max + [Math]::Floor(100 * $nested / $all))
+}
+
 function New-BisyncArgs {
     # One sync folder (a Get-SyncFolders item): a synced folder or an encrypted folder, same flags for both.
     [CmdletBinding()]
@@ -109,13 +133,12 @@ function New-BisyncArgs {
         '--compare', 'size,modtime',
         '--conflict-resolve', 'path1',
         '--conflict-loser', 'num',
-        '--max-delete', [string]$Config.MaxDeletePercent,
+        '--max-delete', (Get-BisyncMaxDelete -Config $Config -Folder $Folder),
         '--backup-dir1', $holdLocal
     ))
     if ($null -ne $holdRemote) { $a.AddRange([string[]]@('--backup-dir2', $holdRemote)) }
     $a.AddRange([string[]]@(New-MaxTransferArgs -BudgetBytes $BudgetBytes -CutoffMode 'cautious'))
     $a.AddRange([string[]]@(
-        '--bwlimit', [string]$Config.BwLimit,
         '--filters-file', $FiltersFile,
         '--ignore-case',
         '--workdir', (Join-Path $Config.StateDir 'bisync'),
@@ -129,8 +152,8 @@ function New-BisyncArgs {
         '--log-level', 'INFO',
         '--log-file', $LogFile
     ))
-    # Moved-in folders of the other kind are never uploaded (Get-RegionExcludeIfPresentArgs says how).
-    $a.AddRange([string[]]@(Get-RegionExcludeIfPresentArgs -Folder $Folder))
+    # Moved-in folders of the other kind are never uploaded (Get-RegionFilterArgs says how).
+    $a.AddRange([string[]]@(Get-RegionFilterArgs -Folder $Folder))
     if ($Resync) { $a.Add('--resync') }
     if ($Force) { $a.Add('--force') }
     $a.ToArray()
