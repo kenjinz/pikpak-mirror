@@ -622,6 +622,11 @@ Describe 'Invoke-EncryptedFolderCopy' {
         $script:calls.Count | Should -Be 0
         (Enter-MirrorLock -StateDir $script:cfg.StateDir) | ForEach-Object { $_ | Should -Not -BeNullOrEmpty; Exit-MirrorLock -Handle $_ }
     }
+    It 'passes no --max-transfer when both limits are off' {
+        $script:cfg.DailyBudgetGB = 0; $script:cfg.MonthlyBudgetGB = 0
+        (Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now).Status | Should -Be 'done'
+        @($script:calls[0]) | Should -Not -Contain '--max-transfer'
+    }
     It 'copies through a crypt rooted at the folder itself, without the marker, RCLONE_TEST or ID files' {
         $r = Invoke-EncryptedFolderCopy -Config $script:cfg -RawPath $script:raw -Target 'D:\Back' -Now $script:now
         $r.Ok | Should -BeTrue

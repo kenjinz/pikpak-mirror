@@ -256,6 +256,7 @@ function Add-TransferredBytes {
 
 function Get-BudgetLeft {
     # Bytes still allowed today and this month (never below 0). Pure: no state mutation.
+    # A limit that is off (0) leaves [long]::MaxValue, which New-MaxTransferArgs turns into no rclone limit.
     param(
         [Parameter(Mandatory)]$State,
         [Parameter(Mandatory)]$Config,
@@ -267,6 +268,8 @@ function Get-BudgetLeft {
     if ($State.Day -eq (Get-DayKey -Now $Now)) { $dayUsed = [long]$State.DayBytes }
     $dayLeft = [long]([double](Get-DailyBudgetGB -Config $Config) * 1GB) - $dayUsed
     $monthLeft = [long]$Config.MonthlyBudgetGB * 1GB - $monthUsed
+    if (Test-LimitOff (Get-DailyBudgetGB -Config $Config)) { $dayLeft = [long]::MaxValue }
+    if (Test-LimitOff $Config.MonthlyBudgetGB) { $monthLeft = [long]::MaxValue }
     @{
         Day   = [long][Math]::Max([long]0, $dayLeft)
         Month = [long][Math]::Max([long]0, $monthLeft)
@@ -286,15 +289,15 @@ function Get-RunBudget {
 
 function Get-BudgetPause {
     # Why syncing is paused now: 'month' (monthly limit used up, or a run was stopped by it this month), 'day'
-    # (same for the daily limit and today), or $null. Pure.
+    # (same for the daily limit and today), or $null. A limit that is off never pauses, also not by an earlier stop. Pure.
     param(
         [Parameter(Mandatory)]$State,
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][datetime]$Now
     )
     $left = Get-BudgetLeft -State $State -Config $Config -Now $Now
-    if ($left.Month -le 0 -or [string]$State.MonthStopped -eq (Get-MonthKey -Now $Now)) { return 'month' }
-    if ($left.Day -le 0 -or [string]$State.DayStopped -eq (Get-DayKey -Now $Now)) { return 'day' }
+    if ($left.Month -le 0 -or ($left.Month -ne [long]::MaxValue -and [string]$State.MonthStopped -eq (Get-MonthKey -Now $Now))) { return 'month' }
+    if ($left.Day -le 0 -or ($left.Day -ne [long]::MaxValue -and [string]$State.DayStopped -eq (Get-DayKey -Now $Now))) { return 'day' }
     $null
 }
 

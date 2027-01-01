@@ -248,10 +248,10 @@ function Get-GuiStatus {
     $runWait = $null
     if ($null -ne $run -and $activity.Kind -eq 'finished') {
         $started = ConvertTo-GuiDate $run.Started
-        if ($null -ne $started -and $run.Result -eq 'day-paused' -and $started.Date -eq $Now.Date) {
+        if ($null -ne $started -and $run.Result -eq 'day-paused' -and $null -ne $mstat.DayBudgetGB -and $started.Date -eq $Now.Date) {
             $runWait = 'Waiting for the daily transfer limit to reset.'
         }
-        elseif ($null -ne $started -and $run.Result -eq 'month-paused' -and (Get-MonthKey -Now $started) -eq (Get-MonthKey -Now $Now)) {
+        elseif ($null -ne $started -and $run.Result -eq 'month-paused' -and $null -ne $mstat.BudgetGB -and (Get-MonthKey -Now $started) -eq (Get-MonthKey -Now $Now)) {
             $runWait = 'Waiting for the monthly transfer limit to reset.'
         }
         elseif ($run.Result -eq 'migration-needed' -and $mstat.LayoutMigrationNeeded) {
@@ -599,6 +599,7 @@ function Get-GuiStatus {
     $isPausedResult = ($result -eq 'month-paused' -or $result -eq 'day-paused')
     # A month-paused result only counts while it is from the current month.
     $resultPaused = ($result -eq 'month-paused')
+    if ($null -eq $mstat.BudgetGB) { $resultPaused = $false }   # the limit was removed since
     if ($resultPaused) {
         $fin = ConvertTo-GuiDate $info['Finished']
         if ($null -ne $fin -and (Get-MonthKey -Now $fin) -ne (Get-MonthKey -Now $Now)) { $resultPaused = $false }
@@ -606,6 +607,7 @@ function Get-GuiStatus {
     $overBudget = ($null -ne $mstat.BudgetGB -and [double]$mstat.UsedGB -ge [double]$mstat.BudgetGB)
     # A day-paused record only counts on the day it was written.
     $dayPausedNow = ($result -eq 'day-paused')
+    if ($null -eq $mstat.DayBudgetGB) { $dayPausedNow = $false }   # the limit was removed since
     if ($dayPausedNow) {
         $fin = ConvertTo-GuiDate $info['Finished']
         if ($null -eq $fin -or $fin.Date -ne $Now.Date) { $dayPausedNow = $false }

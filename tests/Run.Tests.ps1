@@ -449,6 +449,21 @@ Describe 'Invoke-MirrorRun' {
         Get-ArgValue $bis '--max-transfer' | Should -Be ([string](8 * $script:GB - 1000) + 'B')
     }
 
+    It 'limits of 0 sync everything with no --max-transfer, also after a stop earlier today' {
+        $root = New-TestRoot
+        $secret = Join-Path $root 'secret'
+        New-Item -ItemType Directory -Path $secret -Force | Out-Null
+        $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
+        $cfg.DailyBudgetGB = 0; $cfg.MonthlyBudgetGB = 0
+        Set-Confirmed $cfg { param($s) $s.DayStopped = Get-DayKey -Now $script:Now; $s.MonthStopped = Get-MonthKey -Now $script:Now }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 0; Bytes = 500 * 1073741824 } } }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        @($r.Skipped) | Should -Not -Contain 'budget'
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        $b.Count | Should -BeGreaterThan 1
+        foreach ($c in $b) { $c | Should -Not -Contain '--max-transfer' }
+    }
+
     It 'filter change forces resync and warns' {
         $root = New-TestRoot
         $cfg = New-TestConfig -Root $root
