@@ -25,6 +25,7 @@
     # FREE ACCOUNT (6 GiB storage, ~5 GB/day for apps like rclone): the values below are safe for it.
     # With Premium use DailyBudgetGB = 8 and MonthlyBudgetGB = 230 (PikPak's app limit is ~250 GB/month; 20 GB
     # margin because up to 3 files already uploading may finish past the budget).
+    # 0 = no limit.
     DailyBudgetGB     = 1
     MonthlyBudgetGB   = 30
     QuotaWarnPercent  = 90

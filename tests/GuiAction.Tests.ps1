@@ -280,15 +280,24 @@ Describe 'Invoke-GuiRequest' {
         It 'config.save returns config-invalid with the validator messages' {
             $s = New-TestSetup
             $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.DailyBudgetGB = 0
+            $raw.DailyBudgetGB = -1
             $raw.SyncTime = '25:99'
             $before = [IO.File]::ReadAllText($s.Path)
             $r = Invoke-Req (New-Req 'config.save' @{ config = $raw }) $s.Path
             $r.ok | Should -BeFalse
             $r.error.code | Should -Be 'config-invalid'
-            $r.error.message | Should -Match 'DailyBudgetGB must be a positive whole number'
+            $r.error.message | Should -Match 'DailyBudgetGB must be a whole number'
             $r.error.message | Should -Match 'SyncTime must be'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        }
+        It 'config.save keeps 0 as no transfer limit' {
+            $s = New-TestSetup
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.DailyBudgetGB = [double]0; $raw.MonthlyBudgetGB = [double]0
+            (Invoke-Req (New-Req 'config.save' @{ config = $raw }) $s.Path).ok | Should -BeTrue
+            $loaded = Get-MirrorConfig -Path $s.Path
+            $loaded.DailyBudgetGB | Should -Be 0
+            $loaded.MonthlyBudgetGB | Should -Be 0
         }
         It 'config.save writes JSON numbers as whole numbers and keeps every pair' {
             $s = New-TestSetup

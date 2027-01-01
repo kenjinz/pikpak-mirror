@@ -6,7 +6,7 @@
 // tags, and is cleared as soon as Settings is left, the window is hidden or the key is hidden again.
 
 import { call, invoke, pickFolder, pickSaveFile, writeTextFile, copyText, autostartEnabled, setAutostart } from './bridge.js';
-import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
+import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, limitNumber, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
 import { keyBox, encRow, tickRow, tickDefaults, foundRow } from './restore.js';
 import { showUpdateSection, wireUpdates } from './update.js';
 
@@ -775,12 +775,18 @@ function numberField(id, label) {
   return n;
 }
 
+function limitField(id, label) {
+  const n = limitNumber($(id).value);
+  if (n === null) throw { message: label + ': use a whole number, or 0 for no limit.' };
+  return n;
+}
+
 async function saveAdvanced(ev) {
   const btn = ev.currentTarget;
   say('advMsg', '');
   try {
-    const run = numberField('#advRun', 'Transfer limit per day');
-    const month = numberField('#advMonth', 'Transfer limit per month');
+    const run = limitField('#advRun', 'Transfer limit per day');
+    const month = limitField('#advMonth', 'Transfer limit per month');
     const days = numberField('#advDays', 'Keep deleted files for');
     const del = numberField('#advDelete', 'Stop and ask me');
     if (del > 100) throw { message: 'Stop and ask me: enter a percentage up to 100.' };

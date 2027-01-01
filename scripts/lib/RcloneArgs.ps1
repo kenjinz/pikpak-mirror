@@ -73,6 +73,13 @@ function Test-RemoteOverrideSpec {
     ($null -ne $remote) -and $remote.IndexOfAny([char[]]@(',', "'")) -ge 0
 }
 
+function New-MaxTransferArgs {
+    # The rclone transfer limit for a Get-RunBudget number; nothing when no limit is set ([long]::MaxValue).
+    param([Parameter(Mandatory)][long]$BudgetBytes, [Parameter(Mandatory)][string]$CutoffMode)
+    if ($BudgetBytes -eq [long]::MaxValue) { return }
+    '--max-transfer', ($BudgetBytes.ToString([Globalization.CultureInfo]::InvariantCulture) + 'B'), '--cutoff-mode', $CutoffMode
+}
+
 function New-BisyncArgs {
     # One sync folder (a Get-SyncFolders item): a synced folder or an encrypted folder, same flags for both.
     [CmdletBinding()]
@@ -106,9 +113,8 @@ function New-BisyncArgs {
         '--backup-dir1', $holdLocal
     ))
     if ($null -ne $holdRemote) { $a.AddRange([string[]]@('--backup-dir2', $holdRemote)) }
+    $a.AddRange([string[]]@(New-MaxTransferArgs -BudgetBytes $BudgetBytes -CutoffMode 'cautious'))
     $a.AddRange([string[]]@(
-        '--max-transfer', ($BudgetBytes.ToString([Globalization.CultureInfo]::InvariantCulture) + 'B'),
-        '--cutoff-mode', 'cautious',
         '--bwlimit', [string]$Config.BwLimit,
         '--filters-file', $FiltersFile,
         '--ignore-case',

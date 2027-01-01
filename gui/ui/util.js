@@ -142,3 +142,9 @@ export function fillKeySheet(s) {
 export function clearKeySheet() {
   $('#keySheet').replaceChildren();
 }
+
+/** A transfer limit as typed: a whole number, 0 for "no limit" (also when left blank), null when it is neither. */
+export function limitNumber(text) {
+  const n = Number(String(text).trim().replace(',', '.'));
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}

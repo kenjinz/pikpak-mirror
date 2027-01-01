@@ -103,6 +103,12 @@ function Test-PositiveWholeNumber {
     return ($isWhole -and ([decimal]$Value -gt 0))
 }
 
+function Test-LimitOff {
+    # $true for a transfer limit of 0: no limit. A missing or unreadable value is not "off".
+    param($Value)
+    ($Value -is [ValueType]) -and ($Value -isnot [bool]) -and ([double]$Value -eq 0)
+}
+
 function Test-MirrorConfig {
     # Returns one message per problem; an empty result means the config is safe to run.
     [CmdletBinding()]
@@ -133,10 +139,14 @@ function Test-MirrorConfig {
     # The daily limit is DailyBudgetGB; a config that still has only the old RunBudgetGB keeps working with it.
     $dailyKey = 'DailyBudgetGB'
     if (-not $Config.ContainsKey('DailyBudgetGB') -and $Config.ContainsKey('RunBudgetGB')) { $dailyKey = 'RunBudgetGB' }
-    foreach ($k in @($dailyKey, 'MonthlyBudgetGB', 'HoldingDays')) {
-        if (-not (Test-PositiveWholeNumber $Config[$k])) {
-            $errors.Add("$k must be a positive whole number (got '$($Config[$k])').")
+    # A limit of 0 means no limit.
+    foreach ($k in @($dailyKey, 'MonthlyBudgetGB')) {
+        if (-not (Test-PositiveWholeNumber $Config[$k]) -and -not (Test-LimitOff $Config[$k])) {
+            $errors.Add("$k must be a whole number, or 0 for no limit (got '$($Config[$k])').")
         }
+    }
+    if (-not (Test-PositiveWholeNumber $Config['HoldingDays'])) {
+        $errors.Add("HoldingDays must be a positive whole number (got '$($Config['HoldingDays'])').")
     }
 
     # Optional schedule settings.

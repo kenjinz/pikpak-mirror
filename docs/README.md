@@ -523,6 +523,8 @@ everything to about 100 KB/s for weeks. So there are two limits. Uploads and dow
   because files already uploading may finish past the limit). **This PC uses 30 GB.** At **90%** of the month you
   get a warning. When the month is used up, syncing pauses (one notification) and resumes automatically on the 1st;
   Repair and Sync now are refused until then too.
+- **No limit:** set either one to **0**, or leave it blank in Settings. Syncing that this limit had paused can go on
+  at once. PikPak's own limit still applies, so with no monthly limit a big upload can get the account slowed down.
 - In the evening (18:00-23:00) uploads are limited to 2 MB/s, so gaming and browsing stay smooth
   (`BwLimit`; Settings: **Go easy on my internet in the evening**).
 - If nothing has synced successfully for **3 days**, you get a notification.

@@ -195,13 +195,13 @@
           <h5>Uploaded today</h5>
           <div class="bar" id="dayBar"><i id="dayFill" style="width:0%"></i></div>
           <div class="space-text"><span id="dayText">Checking&hellip;</span></div>
-          <p class="small" style="margin:.35rem 0 0">This is the daily limit you set, not PikPak's own. Syncing waits for tomorrow if you reach it. Change it in Settings, under Advanced.</p>
+          <p class="small" id="dayNote" style="margin:.35rem 0 0">This is the daily limit you set, not PikPak's own. Syncing waits for tomorrow if you reach it. Change it in Settings, under Advanced.</p>
         </div>
         <div class="panel">
           <h5>Uploaded this month</h5>
           <div class="bar" id="monthBar"><i id="monthFill" style="width:0%"></i></div>
           <div class="space-text"><span id="monthText">Checking&hellip;</span></div>
-          <p class="small" style="margin:.35rem 0 0">This is the monthly limit you set, kept under what PikPak allows apps. Syncing waits for the 1st if you reach it.</p>
+          <p class="small" id="monthNote" style="margin:.35rem 0 0">This is the monthly limit you set, kept under what PikPak allows apps. Syncing waits for the 1st if you reach it.</p>
         </div>
         <div class="panel">
           <h5>Shortcuts</h5>
@@ -304,8 +304,8 @@
       <details class="adv" id="setAdv">
         <summary>Advanced</summary>
         <div class="set" style="margin-top:.6rem">
-          <div class="srow"><label for="advRun"><span>Transfer limit per day (GB)</span></label><input class="num" id="advRun" inputmode="numeric" autocomplete="off"></div>
-          <div class="srow"><label for="advMonth"><span>Transfer limit per month (GB)</span></label><input class="num" id="advMonth" inputmode="numeric" autocomplete="off"></div>
+          <div class="srow"><label for="advRun"><span>Transfer limit per day (GB)<span class="small">0 or blank: no limit</span></span></label><input class="num" id="advRun" inputmode="numeric" autocomplete="off"></div>
+          <div class="srow"><label for="advMonth"><span>Transfer limit per month (GB)<span class="small">0 or blank: no limit. PikPak's own limit still applies.</span></span></label><input class="num" id="advMonth" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDays"><span>Keep deleted files for (days)</span></label><input class="num" id="advDays" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDelete"><span>Stop and ask me if a sync would delete more than (% of a folder)</span></label><input class="num" id="advDelete" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advBwFrom"><span>Go easy on my internet from<span class="small" id="advBwNote"></span></span></label><input class="num" id="advBwFrom" placeholder="18:00" autocomplete="off"></div>
