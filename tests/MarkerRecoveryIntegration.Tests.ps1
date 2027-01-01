@@ -86,7 +86,7 @@ Describe 'MarkerRecoveryIntegration: recovery with real rclone' -Skip:$script:No
                 LocalHolding = (Join-Path $base 'holding'); StateDir = (Join-Path $base 'state')
                 GlobalFiltersFile = $filters
                 HoldingDays = 30; MaxDeletePercent = 80; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+                StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
                 Pairs = @(); PrivatePaths = @()
             }
             if ($Kind -eq 'private') {

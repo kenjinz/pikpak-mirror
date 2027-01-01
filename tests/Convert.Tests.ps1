@@ -50,7 +50,7 @@ BeforeAll {
             LocalHolding = (Join-Path $Root 'holding'); StateDir = (Join-Path $Root 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
+            StaleRunDays = 3; LogKeepDays = 60
             PrivatePaths = $privList; Pairs = $pairList; Layout = 'tree'
         }
     }
@@ -705,6 +705,8 @@ Describe 'Old copies' {
             # the filters match as the sync matches them (bisync runs with --ignore-case: THUMBS.DB is left out too)
             $x | Should -Contain '--ignore-case'
             $x | Should -Not -Contain '--checksum'
+            # only the check file at the top counts, on both sides, as in the sync
+            ($x -join ' ').Contains('--filter + /RCLONE_TEST --filter - RCLONE_TEST') | Should -BeTrue -Because ($x -join ' ')
         }
         $script:sizes[$pk] = @{ Code = 0; Count = 1; Bytes = 10 }
         (Test-RegionCopyComplete -Region $rg -FilterFile $f).Ok | Should -BeFalse
@@ -1602,13 +1604,13 @@ Describe 'Invoke-MirrorFolderConversion' {
         $script:onRun = {
             param($keys, $c)
             $x = Get-RawMirrorConfig -Path $script:jobPath
-            $x['BwLimit'] = '1M'
+            $x['HoldingDays'] = 31
             $null = Save-MirrorConfig -Path $script:jobPath -Config $x
         }
         $r = Invoke-MirrorFolderConversion -ConfigPath $j.Path -Path $script:docs -To 'encrypted' -DeleteOldCopy -Now $script:Now
         $r.Changed | Should -BeFalse
         $r.Message | Should -BeExactly 'Docs was not changed: the settings were changed in the meantime. Try again.'
-        (Get-RawMirrorConfig -Path $j.Path).BwLimit | Should -Be '1M'
+        (Get-RawMirrorConfig -Path $j.Path).HoldingDays | Should -Be 31
         @((Get-MirrorConfig -Path $j.Path).PrivatePaths | Where-Object { $_ }).Count | Should -Be 0
     }
 

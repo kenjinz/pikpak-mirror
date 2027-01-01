@@ -41,7 +41,7 @@ Describe 'CollisionGuardIntegration: guarded full resync with local rclone remot
                 Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
                 LocalHolding = (Join-Path $root 'holding'); StateDir = (Join-Path $root 'state'); GlobalFiltersFile = $global
                 HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+                StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
                 Pairs = @(); PrivatePaths = @()
             }
             if ($Kind -eq 'pair') {

@@ -17,7 +17,6 @@ BeforeAll {
         LocalHolding     = 'D:\.pikpak-holding'
         StateDir         = 'C:\State\PikPakMirror'
         MaxDeletePercent = 10
-        BwLimit          = '18:00,2M:off 23:00,off'
     }
     $script:pair = @{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Priority = 2 }
     $script:cfg.Pairs = @($script:pair)
@@ -49,7 +48,6 @@ Describe 'New-BisyncArgs' {
             @('--backup-dir1', 'D:\.pikpak-holding\2026-10-24\Music'),
             @('--backup-dir2', 'pikpak:PC-Holding/2026-10-24/Music'),
             @('--max-transfer', '8589934592B'), @('--cutoff-mode', 'cautious'),
-            @('--bwlimit', '18:00,2M:off 23:00,off'),
             @('--filters-file', 'C:\State\filters\Music.txt'),
             @('--workdir', 'C:\State\PikPakMirror\bisync'),
             @('--max-lock', '2h'),
@@ -103,17 +101,43 @@ Describe 'New-BisyncArgs' {
         $e | Should -Not -Contain 'encmarker123'
     }
 
-    It 'New-BisyncArgs still adds the same --exclude-if-present flags' {
-        # Get-RegionExcludeIfPresentArgs is what New-BisyncArgs adds (the old-copy check measures with the same flags).
-        $pick = { param([string[]]$A) $o = @(); for ($i = 0; $i -lt $A.Count - 1; $i++) { if ($A[$i] -ceq '--exclude-if-present') { $o += @($A[$i], $A[$i + 1]) } }; ,$o }
+    It 'Get-RegionFilterArgs returns the check file rules and the --exclude-if-present pairs, and New-BisyncArgs adds them' {
+        $top = @('--filter', '+ /RCLONE_TEST', '--filter', '- RCLONE_TEST')
         $g = @{} + $script:folder; $g.EncryptedMarker = 'encmarker123'
         $f = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq 'private' })[0]
-        @(Get-RegionExcludeIfPresentArgs -Folder $script:folder) | Should -Be @('--exclude-if-present', '.pikpak-encrypted.json')
-        @(Get-RegionExcludeIfPresentArgs -Folder $g) | Should -Be @('--exclude-if-present', '.pikpak-encrypted.json', '--exclude-if-present', 'encmarker123')
-        @(Get-RegionExcludeIfPresentArgs -Folder $f) | Should -Be @('--exclude-if-present', '.pikpak-sync.json')
-        foreach ($x in @($script:folder, $g, $f)) {
-            $a = @(New-BisyncArgs -Config $script:cfg -Folder $x -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
-            (& $pick $a) | Should -Be @(Get-RegionExcludeIfPresentArgs -Folder $x)
+        $cases = @(
+            @{ Folder = $script:folder; Expected = $top + @('--exclude-if-present', '.pikpak-encrypted.json') }
+            @{ Folder = $g; Expected = $top + @('--exclude-if-present', '.pikpak-encrypted.json', '--exclude-if-present', 'encmarker123') }
+            @{ Folder = $f; Expected = $top + @('--exclude-if-present', '.pikpak-sync.json') }
+        )
+        foreach ($c in $cases) {
+            $got = @(Get-RegionFilterArgs -Folder $c.Folder)
+            $got.Count | Should -Be $c.Expected.Count
+            for ($i = 0; $i -lt $got.Count; $i++) { $got[$i] | Should -BeExactly $c.Expected[$i] -Because "argument $i" }
+            $a = @(New-BisyncArgs -Config $script:cfg -Folder $c.Folder -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+            # one contiguous run, in this order (the first matching rule wins in rclone)
+            ($a -join [char]10).Contains($c.Expected -join [char]10) | Should -BeTrue -Because ($a -join ' ')
+            @($a | Where-Object { $_ -ceq '--filter' }).Count | Should -Be 2
+        }
+    }
+
+    It 'never passes --bwlimit, whatever an old BwLimit says (<Kind>)' -TestCases @(
+        @{ Kind = 'pair' }
+        @{ Kind = 'private' }
+    ) {
+        $folder = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq $Kind })[0]
+        $build = {
+            param($Config)
+            @(New-BisyncArgs -Config $Config -Folder $folder -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+        }
+        $absent = @(& $build (@{} + $script:cfg))
+        $absent | Should -Not -Contain '--bwlimit'
+        foreach ($value in '', 'off', '18:00,2M:off 23:00,off', '1M') {
+            $config = @{} + $script:cfg
+            $config.BwLimit = $value
+            $a = @(& $build $config)
+            $a | Should -Not -Contain '--bwlimit' -Because "BwLimit '$value'"
+            ($a -join [char]10) | Should -BeExactly ($absent -join [char]10) -Because "BwLimit '$value'"
         }
     }
 }
@@ -165,20 +189,127 @@ Describe 'New-BisyncArgs holding by region kind' {
 
 Describe 'New-BisyncArgs keeps a pair unchanged' {
     It 'keeps a pair''s arguments exactly as before' {
-        # The literal list the old -Pair builder produced; any change would force a resync of the live pairs.
+        # The literal list of a pair's arguments. A changed filters FILE would force a resync of the live pairs; these
+        # flags (--filter included) are not part of that file, so rclone takes them on a normal run.
         $a = @(New-BisyncArgs -Config $script:cfg -Folder $script:folder -FiltersFile 'C:\State\filters\Music.txt' -Date $script:date -BudgetBytes 8589934592 -LogFile $script:log -Resync)
         $expected = @(
             'bisync', 'D:\Music', 'pikpak:PC-Mirror/D/Music',
             '--compare', 'size,modtime', '--conflict-resolve', 'path1', '--conflict-loser', 'num', '--max-delete', '10',
             '--backup-dir1', 'D:\.pikpak-holding\2026-10-24\Music', '--backup-dir2', 'pikpak:PC-Holding/2026-10-24/Music',
-            '--max-transfer', '8589934592B', '--cutoff-mode', 'cautious', '--bwlimit', '18:00,2M:off 23:00,off',
+            '--max-transfer', '8589934592B', '--cutoff-mode', 'cautious',
             '--filters-file', 'C:\State\filters\Music.txt', '--ignore-case', '--workdir', 'C:\State\PikPakMirror\bisync',
             '--max-lock', '2h', '--check-access', '--resilient', '--recover', '--use-json-log', '--stats', '2s',
             '--stats-log-level', 'NOTICE', '--log-level', 'INFO', '--log-file', 'C:\logs\run.log',
+            # Only the check file at the top of the folder counts; ones left in subfolders are ignored.
+            '--filter', '+ /RCLONE_TEST', '--filter', '- RCLONE_TEST',
             # Added on purpose for every synced folder (a pair's identity now hashes its RemotePath, see Get-FolderIdentity).
             '--exclude-if-present', '.pikpak-encrypted.json', '--resync')
         $a.Count | Should -Be $expected.Count
         for ($i = 0; $i -lt $expected.Count; $i++) { $a[$i] | Should -BeExactly $expected[$i] -Because "argument $i" }
+    }
+}
+
+Describe 'the listings of a region use the same filter flags as its sync' {
+    BeforeEach {
+        $script:calls = New-Object System.Collections.Generic.List[object]
+        Mock Invoke-RcloneOutput {
+            $script:calls.Add([string[]]$Arguments)
+            $out = @()
+            if ($Arguments[0] -eq 'lsjson') { $out = @('[]') }
+            [pscustomobject]@{ ExitCode = 0; Output = [string[]]$out; TimedOut = $false }
+        }
+    }
+
+    It 'the guarded resync listing and the inventory pass Get-RegionFilterArgs (<Kind>)' -TestCases @(
+        @{ Kind = 'pair'; Marker = '.pikpak-encrypted.json' }
+        @{ Kind = 'private'; Marker = '.pikpak-sync.json' }
+    ) {
+        $folder = @(Get-SyncFolders -Config $script:cfg | Where-Object { $_.Kind -eq $Kind })[0]
+        $wanted = @('--filter', '+ /RCLONE_TEST', '--filter', '- RCLONE_TEST', '--exclude-if-present', $Marker) -join [char]10
+        $null = Get-GuardedResyncListing -Path $folder.Local -Folder $folder -FilterFile 'f.txt'
+        $null = Get-RegionInventory -Config $script:cfg -Region $folder -FilterPath 'f.txt' -TimeoutSeconds 10
+        $script:calls.Count | Should -Be 2
+        @($script:calls | ForEach-Object { $_[0] }) | Should -Be @('lsjson', 'lsf')
+        foreach ($c in $script:calls) {
+            ($c -join [char]10).Contains($wanted) | Should -BeTrue -Because ($c -join ' ')
+        }
+    }
+}
+
+Describe 'Get-BisyncMaxDelete' {
+    BeforeAll {
+        function script:New-ListingCase {
+            # A config with its own StateDir and a folder of it; -Names writes that folder's bisync listing of path1
+            # as rclone writes it (a '#' header line, then one '-' line per file).
+            param([string]$Kind = 'pair', [int]$Percent = 10, [AllowNull()][string[]]$Names, [string]$Suffix = '.path1.lst')
+            $config = @{} + $script:cfg
+            $config.StateDir = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            $config.MaxDeletePercent = $Percent
+            $folder = @(Get-SyncFolders -Config $config | Where-Object { $_.Kind -eq $Kind })[0]
+            $work = Join-Path $config.StateDir 'bisync'
+            New-Item -ItemType Directory -Path $work -Force | Out-Null
+            if ($Names) {
+                $lines = @('# bisync listing v1 from 2026-01-01T03:00:00.000000000+0000')
+                $lines += @($Names | ForEach-Object { '-        4 - - 2026-01-01T03:00:00.000000000+0000 "' + $_ + '"' })
+                $file = Join-Path $work ((Get-FolderSessionName -Config $config -Folder $folder) + $Suffix)
+                [IO.File]::WriteAllText($file, (($lines -join "`n") + "`n"))
+            }
+            @{ Config = $config; Folder = $folder }
+        }
+
+        function script:New-Names {
+            # RCLONE_TEST at the top, -Nested check files in subfolders, ordinary files up to -Total.
+            param([int]$Nested, [int]$Total)
+            'RCLONE_TEST'
+            for ($i = 1; $i -le $Nested; $i++) { "Sub$i/RCLONE_TEST" }
+            for ($i = 1; $i -le ($Total - $Nested - 1); $i++) { "file$i.txt" }
+        }
+    }
+
+    It 'is the setting, as text, when the folder has no listing' {
+        $c = New-ListingCase
+        $got = Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder
+        $got | Should -BeOfType [string]
+        $got | Should -BeExactly '10'
+    }
+
+    It 'is the setting when the listing has no check file in a subfolder' {
+        $c = New-ListingCase -Names @(New-Names -Nested 0 -Total 10)
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly '10'
+    }
+
+    It 'adds the share of nested check files, rounded down (<Nested> of <Total> at <Percent>% gives <Expected>)' -TestCases @(
+        @{ Nested = 3; Total = 10; Percent = 10; Expected = '40' }
+        @{ Nested = 3; Total = 17; Percent = 10; Expected = '27' }
+        @{ Nested = 3; Total = 10; Percent = 95; Expected = '100' }
+    ) {
+        $c = New-ListingCase -Percent $Percent -Names @(New-Names -Nested $Nested -Total $Total)
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly $Expected
+    }
+
+    It 'reads the .path1.lst-old listing when the current one is missing' {
+        $c = New-ListingCase -Names @(New-Names -Nested 3 -Total 10) -Suffix '.path1.lst-old'
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly '40'
+    }
+
+    It 'finds the listing of an encrypted folder' {
+        $c = New-ListingCase -Kind 'private' -Names @(New-Names -Nested 3 -Total 10)
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly '40'
+    }
+
+    It 'counts only files named RCLONE_TEST below the top, in any casing' {
+        $other = @('RCLONE_TEST', 'a/MY_RCLONE_TEST', 'a/RCLONE_TEST/inner', 'RCLONE_TEST.bak', 'a/RCLONE_TEST.txt')
+        $c = New-ListingCase -Names ($other + @('f1', 'f2', 'f3', 'f4', 'f5'))
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly '10'
+        # one of ten is a nested check file
+        $c = New-ListingCase -Names ($other + @('C/rclone_test', 'f1', 'f2', 'f3', 'f4'))
+        Get-BisyncMaxDelete -Config $c.Config -Folder $c.Folder | Should -BeExactly '20'
+    }
+
+    It 'is what New-BisyncArgs passes as --max-delete' {
+        $c = New-ListingCase -Names @(New-Names -Nested 3 -Total 10)
+        $a = @(New-BisyncArgs -Config $c.Config -Folder $c.Folder -FiltersFile 'f.txt' -Date $script:date -BudgetBytes 1 -LogFile 'l.log')
+        (Get-ArgValue $a '--max-delete') | Should -BeExactly '40'
     }
 }
 
