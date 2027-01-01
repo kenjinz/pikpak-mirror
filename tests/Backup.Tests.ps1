@@ -300,6 +300,18 @@ Describe 'Backup: New-RestoreConfig' {
         ($cfg.Pairs -is [array]) | Should -BeTrue
     }
 
+    It 'writes no BwLimit from a backup <Desc>, with the setup defaults' -TestCases @(
+        @{ Desc = 'with BwLimit'; Value = '18:00,2M:off 23:00,off' }
+        @{ Desc = 'without BwLimit'; Value = $null }
+    ) {
+        $settings = @{ Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'; LocalHolding = 'D:\H'; StateDir = 'D:\S' }
+        if ($null -ne $Value) { $settings.BwLimit = $Value }
+        $defaults = New-GuiSetupConfig -Folders @() -Preset (Get-BudgetPreset -TotalBytes ([long]6GB)) -DriveRoot 'D:\'
+        $pairs = @(@{ Name = 'Docs'; Local = 'D:\Docs'; Remote = 'D/Docs'; Priority = 3 })
+        $cfg = New-RestoreConfig -Settings $settings -Pairs $pairs -PrivatePaths @() -Defaults $defaults -PathExists { param($p) $true }
+        ConvertTo-MirrorConfigText -Config $cfg | Should -Not -Match 'BwLimit'
+    }
+
     It 'produces a config the writer can save' {
         $settings = @{ Remote = 'pikpak'; MirrorRoot = 'PC-Mirror'; LocalHolding = 'D:\H'; StateDir = 'D:\S' }
         $pairs = @(@{ Name = 'Docs'; Local = 'D:\Docs'; Remote = 'D/Docs'; Priority = 3 })
@@ -463,7 +475,7 @@ Describe 'Publish-ConfigBackup' {
                 Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
                 LocalHolding = (Join-Path $root 'holding'); StateDir = (Join-Path $root 'state')
                 HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 1; MonthlyBudgetGB = 30; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = ''; SyncTime = '20:00'; SyncAtLogon = $true
+                StaleRunDays = 3; LogKeepDays = 60; SyncTime = '20:00'; SyncAtLogon = $true
                 PrivatePaths = @()
                 Pairs = @(@{ Name = 'Docs'; Local = $docs; Remote = 'T/Docs'; Priority = 1 })
             }
@@ -670,7 +682,7 @@ Describe 'Backup: Test-MirrorConfig PausedForKey' {
             Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
             LocalHolding = 'D:\.pikpak-holding'; StateDir = 'C:\State\PikPakMirror'
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; PrivatePaths = @()
+            StaleRunDays = 3; LogKeepDays = 60; PrivatePaths = @()
         }
         $bad = $base.Clone()
         $bad.Pairs = @(@{ Name = 'Music'; Local = 'D:\Music'; Remote = 'D/Music'; Paused = $true; PausedForKey = 'yes' })

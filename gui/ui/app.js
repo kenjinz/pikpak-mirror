@@ -1032,6 +1032,9 @@ function renderSpace() {
   $('#spaceText').textContent = fmtSize(sp.used) + ' of ' + fmtSize(sp.total) + ' used';
 }
 
+const DAY_NOTE = "This is the daily limit you set, not PikPak's own. Syncing waits for tomorrow if you reach it. Change it in Settings, under Advanced.";
+const MONTH_NOTE = 'This is the monthly limit you set, kept under what PikPak allows apps. Syncing waits for the 1st if you reach it.';
+
 function renderDay() {
   const d = home.status && home.status.Day;
   if (!d) {
@@ -1044,6 +1047,7 @@ function renderDay() {
   const pct = budget ? used / budget * 100 : 0;
   setBar('dayBar', 'dayFill', pct, budget && pct >= 100);
   $('#dayText').textContent = fmtSize(used * GIB) + (budget ? ' of ' + fmtSize(budget * GIB) : '');
+  $('#dayNote').textContent = budget ? DAY_NOTE : 'No daily limit is set. You can set one in Settings, under Advanced.';
 }
 
 function renderMonth() {
@@ -1058,6 +1062,7 @@ function renderMonth() {
   const pct = budget ? used / budget * 100 : 0;
   setBar('monthBar', 'monthFill', pct, budget && pct >= 100);
   $('#monthText').textContent = fmtSize(used * GIB) + (budget ? ' of ' + fmtSize(budget * GIB) : '');
+  $('#monthNote').textContent = budget ? MONTH_NOTE : "No monthly limit is set. PikPak's own limit for apps still applies.";
 }
 
 /** PikPak's own web page, in the default browser. */

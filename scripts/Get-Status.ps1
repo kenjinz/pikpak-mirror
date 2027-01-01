@@ -31,7 +31,9 @@ $month = $status.Month
 if ([string]::IsNullOrEmpty($month)) { $month = '(none)' }
 Write-Host ('LastSuccess      : {0}' -f $last)
 Write-Host ('Month            : {0}' -f $month)
-Write-Host ('Used / Budget GB : {0} / {1}' -f $status.UsedGB, $status.BudgetGB)
+$budget = $status.BudgetGB
+if ($null -eq $budget) { $budget = '(no limit)' }
+Write-Host ('Used / Budget GB : {0} / {1}' -f $status.UsedGB, $budget)
 Write-Host ('PrivateConfirmed : {0}' -f $status.PrivateConfirmed)
 Write-Host ''
 # Synced folders and encrypted folders (Private = True), each with its last result.

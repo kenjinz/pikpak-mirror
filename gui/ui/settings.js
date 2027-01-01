@@ -1,4 +1,4 @@
-// Settings: syncing (pause, how often, logon run, go easy on my internet), encrypted folders, recovery key,
+// Settings: syncing (pause, how often, logon run), encrypted folders, recovery key,
 // start with Windows, the PikPak account and the Advanced limits.
 //
 // Every switch applies at once and goes back to its old position when the change fails. The recovery key
@@ -6,19 +6,15 @@
 // tags, and is cleared as soon as Settings is left, the window is hidden or the key is hidden again.
 
 import { call, invoke, pickFolder, pickSaveFile, writeTextFile, copyText, autostartEnabled, setAutostart } from './bridge.js';
-import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
+import { ELLIPSIS, GIB, $, h, asList, say, messageOf, fmtSize, limitNumber, keyGroups, keySheetLines, keySheetText, fillKeySheet, clearKeySheet } from './util.js';
 import { keyBox, encRow, tickRow, tickDefaults, foundRow } from './restore.js';
 import { showUpdateSection, wireUpdates } from './update.js';
 
 const KEY_FILE_NAME = 'PikPak recovery key.txt';
-const DEFAULT_BW = { from: '18:00', speed: '2M', to: '23:00' };   // BwLimit '18:00,2M:off 23:00,off'
-const BW_PATTERN = /^(\d{2}:\d{2}),(\S+):off (\d{2}:\d{2}),off$/;
-const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const settings = {
   hooks: null,     // from app.js: confirmBox(opts), changeKind(path, to, msgId), addEncrypted(path, msgId), preview(), pcName()
   config: null,    // last config.get answer (raw hashtable)
-  bw: { custom: false, speed: DEFAULT_BW.speed, from: DEFAULT_BW.from, to: DEFAULT_BW.to },   // last-known evening hours
   keyToken: 0,     // bumped whenever the key is hidden, so a late key.show answer is dropped
   secret: null,    // {kind:'single', key} | {kind:'pair', password, salt}; only while shown
   remote: null,    // last private.remoteList answer's folders (null = not loaded)
@@ -83,10 +79,6 @@ async function saveConfigWith(change) {
   return cfg;
 }
 
-function bwString(from, speed, to) {
-  return from + ',' + speed + ':off ' + to + ',off';
-}
-
 function privatePaths(cfg) {
   return asList(cfg && cfg.PrivatePaths).filter(p => p && p.Path);
 }
@@ -135,7 +127,6 @@ async function loadConfig() {
     settings.config = cfg;
     renderPrivate();
     renderAdvanced(cfg);
-    renderBandwidth(cfg);
   } catch (e) { failed('setLoadMsg', e, "Your settings couldn't be read."); }
 }
 
@@ -213,39 +204,6 @@ function changeLogon(ev) {
   changeSchedule(box, { syncAtLogon: want },
     want ? "Syncing will also start soon after you turn on your PC." : "Syncing will no longer also start when you turn on your PC.",
     () => { box.checked = !want; });
-}
-
-function renderBandwidth(cfg) {
-  const raw = String(cfg.BwLimit || '').trim();
-  const m = BW_PATTERN.exec(raw);
-  $('#setBw').checked = raw !== '';
-  settings.bw.custom = raw !== '' && !m;
-  if (m) { settings.bw.speed = m[2]; settings.bw.from = m[1]; settings.bw.to = m[3]; }
-  const from = $('#advBwFrom'), to = $('#advBwTo');
-  from.value = settings.bw.from;
-  to.value = settings.bw.to;
-  from.disabled = to.disabled = settings.bw.custom || raw === '';
-  $('#advBwNote').textContent = settings.bw.custom ? 'A custom limit is set in the settings file, so the hours are left alone.' : '';
-  $('#setBwNote').textContent = 'Uploads slowly between ' + from.value + ' and ' + to.value + " so videos and calls don't stutter.";
-}
-
-async function toggleBandwidth(ev) {
-  const box = ev.currentTarget;
-  const want = box.checked;
-  say('setMsg', '');
-  try {
-    const from = $('#advBwFrom').value.trim(), to = $('#advBwTo').value.trim();
-    const hours = TIME_PATTERN.test(from) && TIME_PATTERN.test(to) ? { from, to } : settings.bw;
-    const cfg = await whileBusy(box, () => saveConfigWith(c => {
-      if (!want) c.BwLimit = '';
-      else if (!settings.bw.custom || String(c.BwLimit || '').trim() === '') c.BwLimit = bwString(hours.from, settings.bw.speed, hours.to);
-    }));
-    renderBandwidth(cfg);
-    say('setMsg', want ? 'Uploads will go easy on your internet in the evening.' : 'Uploads will use all your internet at any hour.', 'done');
-  } catch (e) {
-    box.checked = !want;
-    failed('setMsg', e, "That setting couldn't be saved.");
-  }
 }
 
 // ===== encrypted folders ==============================================================================
@@ -775,30 +733,29 @@ function numberField(id, label) {
   return n;
 }
 
+function limitField(id, label) {
+  const n = limitNumber($(id).value);
+  if (n === null) throw { message: label + ': use a whole number, or 0 for no limit.' };
+  return n;
+}
+
 async function saveAdvanced(ev) {
   const btn = ev.currentTarget;
   say('advMsg', '');
   try {
-    const run = numberField('#advRun', 'Transfer limit per day');
-    const month = numberField('#advMonth', 'Transfer limit per month');
+    const run = limitField('#advRun', 'Transfer limit per day');
+    const month = limitField('#advMonth', 'Transfer limit per month');
     const days = numberField('#advDays', 'Keep deleted files for');
     const del = numberField('#advDelete', 'Stop and ask me');
     if (del > 100) throw { message: 'Stop and ask me: enter a percentage up to 100.' };
     const holding = $('#advHolding').value.trim();
     if (!holding) throw { message: 'Folder for deleted files: choose a folder.' };
-    const from = $('#advBwFrom').value.trim(), to = $('#advBwTo').value.trim();
-    const hoursEditable = !settings.bw.custom && $('#setBw').checked;   // fields are disabled while the switch is off
-    if (hoursEditable && (!TIME_PATTERN.test(from) || !TIME_PATTERN.test(to))) {
-      throw { message: 'Go easy on my internet: write the hours like 18:00 and 23:00.' };
-    }
     say('advMsg', 'Saving' + ELLIPSIS, 'quiet');
     const cfg = await whileBusy(btn, () => saveConfigWith(c => {
       c.DailyBudgetGB = run; c.MonthlyBudgetGB = month; c.HoldingDays = days; c.MaxDeletePercent = del;
       c.LocalHolding = holding;
-      if (hoursEditable) c.BwLimit = bwString(from, settings.bw.speed, to);
     }));
     renderAdvanced(cfg);
-    renderBandwidth(cfg);
     say('advMsg', 'Saved.', 'done');
   } catch (e) {
     say('advMsg', messageOf(e, "The settings couldn't be saved."), 'problem');
@@ -824,7 +781,6 @@ export function wireSettings() {
   $('#setEvery').addEventListener('change', changeEvery);
   $('#setTime').addEventListener('change', changeTime);
   $('#setLogon').addEventListener('change', changeLogon);
-  $('#setBw').addEventListener('change', toggleBandwidth);
   $('#setNoKeyEnter').addEventListener('click', openUseKey);
   $('#setUseKeyForm').addEventListener('submit', e => { e.preventDefault(); checkUseKey(); });
   $('#setUseKeyPairLink').addEventListener('click', () => { useKeyBox.setPairMode(!useKeyBox.pairMode); say('setUseKeyMsg', ''); useKeyBox.focus(); });

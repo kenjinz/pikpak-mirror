@@ -46,7 +46,7 @@ BeforeAll {
             Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
             LocalHolding = (Join-Path $root 'holding'); StateDir = (Join-Path $root 'state')
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 1; MonthlyBudgetGB = 30; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = ''; SyncTime = '20:00'; SyncAtLogon = $true
+            StaleRunDays = 3; LogKeepDays = 60; SyncTime = '20:00'; SyncAtLogon = $true
             PrivatePaths = @()
             Pairs = @(@{ Name = 'Docs'; Local = $docs; Remote = 'T/Docs'; Priority = 1 })
         }
@@ -277,18 +277,48 @@ Describe 'Invoke-GuiRequest' {
             $raw.DailyBudgetGB | Should -Be 1
             $raw.ContainsKey('RunBudgetGB') | Should -BeFalse
         }
+        It 'config.get then config.save of a config with an old BwLimit (<Desc>) succeeds and drops the key' -TestCases @(
+            @{ Desc = 'empty'; Value = '' }
+            @{ Desc = 'off'; Value = 'off' }
+            @{ Desc = 'evening hours'; Value = '18:00,2M:off 23:00,off' }
+            @{ Desc = 'custom'; Value = '1M' }
+        ) {
+            $s = New-TestSetup
+            # the app's writer drops the key, so the old file is written by hand
+            $text = [regex]::Replace([IO.File]::ReadAllText($s.Path), '(?m)^@\{', ('@{' + "`r`n    BwLimit = '$Value'"), 1)
+            [IO.File]::WriteAllText($s.Path, $text, (New-Object Text.UTF8Encoding $true))
+            (Get-RawMirrorConfig -Path $s.Path)['BwLimit'] | Should -BeExactly $Value
+            $got = Invoke-Req (New-Req 'config.get') $s.Path
+            $got.ok | Should -BeTrue
+            $r = Invoke-Req (New-Req 'config.save' @{ config = $got.data }) $s.Path
+            $r.ok | Should -BeTrue -Because ([string]$r.error.message)
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.ContainsKey('BwLimit') | Should -BeFalse
+            $raw.HoldingDays | Should -Be 30
+            $raw.SyncTime | Should -Be '20:00'
+            @($raw.Pairs)[0].Name | Should -Be 'Docs'
+        }
         It 'config.save returns config-invalid with the validator messages' {
             $s = New-TestSetup
             $raw = Get-RawMirrorConfig -Path $s.Path
-            $raw.DailyBudgetGB = 0
+            $raw.DailyBudgetGB = -1
             $raw.SyncTime = '25:99'
             $before = [IO.File]::ReadAllText($s.Path)
             $r = Invoke-Req (New-Req 'config.save' @{ config = $raw }) $s.Path
             $r.ok | Should -BeFalse
             $r.error.code | Should -Be 'config-invalid'
-            $r.error.message | Should -Match 'DailyBudgetGB must be a positive whole number'
+            $r.error.message | Should -Match 'DailyBudgetGB must be a whole number'
             $r.error.message | Should -Match 'SyncTime must be'
             [IO.File]::ReadAllText($s.Path) | Should -Be $before
+        }
+        It 'config.save keeps 0 as no transfer limit' {
+            $s = New-TestSetup
+            $raw = Get-RawMirrorConfig -Path $s.Path
+            $raw.DailyBudgetGB = [double]0; $raw.MonthlyBudgetGB = [double]0
+            (Invoke-Req (New-Req 'config.save' @{ config = $raw }) $s.Path).ok | Should -BeTrue
+            $loaded = Get-MirrorConfig -Path $s.Path
+            $loaded.DailyBudgetGB | Should -Be 0
+            $loaded.MonthlyBudgetGB | Should -Be 0
         }
         It 'config.save writes JSON numbers as whole numbers and keeps every pair' {
             $s = New-TestSetup
@@ -1193,6 +1223,10 @@ Describe 'Invoke-GuiRequest' {
             $cfg = New-GuiSetupConfig -Folders @([pscustomobject]@{ Path = 'D:\Music'; Private = $false }) -Preset (Get-BudgetPreset -TotalBytes ([long]6GB)) -DriveRoot 'D:\'
             $cfg['Layout'] | Should -BeExactly 'tree'
             @($cfg['Pairs'])[0].Remote | Should -BeExactly 'D/Music'
+        }
+        It 'New-GuiSetupConfig has no BwLimit' {
+            $cfg = New-GuiSetupConfig -Folders @([pscustomobject]@{ Path = 'D:\Music'; Private = $false }) -Preset (Get-BudgetPreset -TotalBytes ([long]6GB)) -DriveRoot 'D:\'
+            $cfg.ContainsKey('BwLimit') | Should -BeFalse
         }
         It 'setup.finish refuses an existing config without resume, with a plain message about trying again' {
             $s = New-TestSetup
@@ -5163,7 +5197,7 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
                 Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
                 LocalHolding = (Join-Path $root 'holding'); StateDir = (Join-Path $root 'state'); GlobalFiltersFile = 'filters.txt'
                 HoldingDays = 45; MaxDeletePercent = 10; DailyBudgetGB = 2; MonthlyBudgetGB = 40; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = ''; SyncTime = '21:00'; SyncIntervalMinutes = 180; SyncAtLogon = $false
+                StaleRunDays = 3; LogKeepDays = 60; SyncTime = '21:00'; SyncIntervalMinutes = 180; SyncAtLogon = $false
                 Pairs = @(@{ Name = 'ignored'; Local = 'D:\ignored'; Remote = 'D/ignored' })
             }
             $pairs = @(
@@ -5498,6 +5532,23 @@ Describe 'Invoke-GuiRequest: restore from the backup' {
             ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -BeFalse
             [IO.File]::ReadAllText($filters) | Should -BeExactly "- *.tmp`n- Thumbs.db`n"
             Should -Invoke Publish-ConfigBackup -Times 1 -Exactly -ParameterFilter { $Force -and $ConfigPath -eq ([IO.Path]::GetFullPath($c.ConfigPath)) }
+        }
+
+        It 'finish with restore from a backup <Desc> writes a config without BwLimit' -TestCases @(
+            @{ Desc = 'with the evening BwLimit'; Value = '18:00,2M:off 23:00,off' }
+            @{ Desc = 'with an empty BwLimit'; Value = '' }
+            @{ Desc = 'without BwLimit'; Value = $null }
+        ) {
+            $c = New-RestoreCase -WithKey
+            if ($null -ne $Value) { $c.Restore.settings['BwLimit'] = $Value }
+            $c.Restore.settings.ContainsKey('BwLimit') | Should -Be ($null -ne $Value)
+            $script:Remotes = @('pikpak:', 'private:')
+            $r = Invoke-Req (New-Req 'setup.finish' @{ restore = $c.Restore }) $c.ConfigPath
+            $r.ok | Should -BeTrue
+            $r.data.complete | Should -BeTrue
+            $raw = Get-RawMirrorConfig -Path $c.ConfigPath
+            $raw.ContainsKey('BwLimit') | Should -BeFalse
+            $raw.HoldingDays | Should -Be 45
         }
 
         It 'finish with restore: a failing Filters step leaves no config written' {

@@ -160,7 +160,7 @@ folders the same on the PC and in PikPak, in both directions, by itself. Design:
   same key, reach the PC.
 - **Every hour by default** (`SyncIntervalMinutes`, Settings: **How often to sync**), plus 15 minutes after logon.
 - **Limit per day** (`DailyBudgetGB`) and per month (`MonthlyBudgetGB`). An old `RunBudgetGB` is still read as the
-  daily limit. When today's limit is reached, syncing pauses quietly until tomorrow.
+  daily limit. When today's limit is reached, syncing pauses quietly until tomorrow. 0 means no limit, for either one.
 - **A lasting problem notifies once a day at most.** Home always shows the current problems.
 - **Deleted files kept 30 days**, for both kinds of folder, restored in the app (**Get back a deleted file**).
   Synced folders: deleted on the PC, kept in `PC-Holding/<date>/<Name>`. Encrypted folders (since `mirror-tree`):

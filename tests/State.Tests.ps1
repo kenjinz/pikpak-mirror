@@ -332,6 +332,22 @@ Describe 'Per-day budget' {
         $left = Get-BudgetLeft -State $s -Config $cfg -Now ([datetime]'2026-11-15T10:00:00')
         $left.Day | Should -Be 0; $left.Month | Should -Be 0
     }
+    It 'a limit of 0 is no limit, and lifts a stop that limit caused' {
+        $now = [datetime]'2026-11-15T10:00:00'
+        $s = New-MirrorState
+        Add-TransferredBytes -State $s -Bytes (5 * $script:GB) -Now $now
+        $s.DayStopped = '2026-11-15'; $s.MonthStopped = '2026-11'
+        $none = @{ DailyBudgetGB = 0; MonthlyBudgetGB = 0 }
+        Get-RunBudget -State $s -Config $none -Now $now | Should -Be ([long]::MaxValue)
+        Get-BudgetPause -State $s -Config $none -Now $now | Should -BeNullOrEmpty
+        # each limit on its own: the other one still counts
+        $noDay = @{ DailyBudgetGB = 0; MonthlyBudgetGB = 30 }
+        Get-RunBudget -State $s -Config $noDay -Now $now | Should -Be (25 * $script:GB)
+        Get-BudgetPause -State $s -Config $noDay -Now $now | Should -Be 'month'
+        $noMonth = @{ DailyBudgetGB = 8; MonthlyBudgetGB = 0 }
+        Get-RunBudget -State $s -Config $noMonth -Now $now | Should -Be (3 * $script:GB)
+        Get-BudgetPause -State $s -Config $noMonth -Now $now | Should -Be 'day'
+    }
     It 'uses RunBudgetGB when DailyBudgetGB is missing' {
         Get-DailyBudgetGB -Config @{ RunBudgetGB = 3 } | Should -Be 3
         Get-DailyBudgetGB -Config @{ RunBudgetGB = 3; DailyBudgetGB = 5 } | Should -Be 5

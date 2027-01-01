@@ -76,7 +76,7 @@ Describe 'TargetedIntegration with local rclone' -Skip:$script:NoRclone {
             LocalHolding = (Join-Path $longRoot 'holding'); StateDir = (Join-Path $longRoot 'state')
             GlobalFiltersFile = (Join-Path $longRoot 'filters.txt')
             HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'; Pairs = @()
+            StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'; Pairs = @()
             PrivatePaths = @(@{ Name = 'Safe'; Path = (Join-Path $pc 'Safe') })
         }
         [IO.File]::WriteAllText($cfg.GlobalFiltersFile, '')

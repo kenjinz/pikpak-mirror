@@ -43,7 +43,8 @@ is your job: this app does not manage the other app.
 
 Leave the file `RCLONE_TEST` alone. It appears in every synced and encrypted folder, and
 the sync uses it to check that the right folder is on both sides. If it is deleted on the PikPak side, that folder
-stops syncing until you press **Repair**.
+stops syncing until you press **Repair**. Only the one at the top of the folder counts. One left in a subfolder
+that you used to sync on its own is ignored: it is not copied or deleted.
 
 ## The app (PikPak Sync)
 
@@ -523,15 +524,15 @@ everything to about 100 KB/s for weeks. So there are two limits. Uploads and dow
   because files already uploading may finish past the limit). **This PC uses 30 GB.** At **90%** of the month you
   get a warning. When the month is used up, syncing pauses (one notification) and resumes automatically on the 1st;
   Repair and Sync now are refused until then too.
-- In the evening (18:00-23:00) uploads are limited to 2 MB/s, so gaming and browsing stay smooth
-  (`BwLimit`; Settings: **Go easy on my internet in the evening**).
+- **No limit:** set either one to **0**, or leave it blank in Settings. Syncing that this limit had paused can go on
+  at once. PikPak's own limit still applies, so with no monthly limit a big upload can get the account slowed down.
 - If nothing has synced successfully for **3 days**, you get a notification.
 - **A lasting problem notifies once a day at most.** If the same problem is still there at the next sync, you
   are not told again until the next day. It notifies again if it comes back after being solved. **Home always
   shows the current problems.**
 
 The numbers live in `config\mirror.config.psd1`; the app shows them under **Settings**, **Advanced** (**Transfer
-limit per day (GB)**, **Transfer limit per month (GB)**, `BwLimit`, ...).
+limit per day (GB)**, **Transfer limit per month (GB)**, ...).
 
 ## Moving a folder (Locate)
 
