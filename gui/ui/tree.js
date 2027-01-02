@@ -1,7 +1,9 @@
 // Home's folder view, the pure part: which status rows are top level, which set-up folder owns a path, the path to an
 // open level and the folders in it, and what each row says (kind, state, details, issue, problems inside). Also the
-// words folders.js puts on the Stop box, and the answers kept per level. No imports and no DOM, so Node can test it
+// words folders.js puts on the Stop box, and the answers kept per level. No DOM, so Node can test it
 // (tests/js/tree.test.mjs, tests/js/tree-view.test.mjs). Nothing here asks the PC or PikPak anything.
+
+import { LIST_BUSY } from './action-queue.js';
 
 const HOP = ' ' + String.fromCharCode(0x203A) + ' ';  // between the names of a path
 
@@ -326,14 +328,16 @@ const RUNNING_WHY = 'A sync is running. Try again when it has finished.';
 
 /**
  * The change-of-kind item on a not-set-up subfolder's menu: Make encrypted (in a plain folder) or Remove encryption
- * (in an encrypted one). Off when Stop sync is (view.stopWhy says why) or while a sync runs.
+ * (in an encrypted one). Off when Stop sync is (view.stopWhy says why), while the list is busy (LIST_BUSY), or while
+ * a sync runs.
  */
-export function subKindChange(view, running) {
+export function subKindChange(view, running, listBusy = false) {
   const v = view || {};
   const toEnc = v.kind !== 'encrypted';
   return {
     text: toEnc ? 'Make encrypted' : 'Remove encryption', to: toEnc ? 'encrypted' : 'plain',
-    off: !v.stopOk || !!running, why: !v.stopOk && v.stopWhy ? v.stopWhy : running ? RUNNING_WHY : null
+    off: !v.stopOk || !!listBusy || !!running,
+    why: !v.stopOk && v.stopWhy ? v.stopWhy : listBusy ? LIST_BUSY : running ? RUNNING_WHY : null
   };
 }
 

@@ -40,7 +40,7 @@ async function looks({ ev, sleep, size, shot, hover, ok, row, show, click, home,
   let t = await ev(tip(state));
   ok('the state tip has its lines in order, on hover', t.tip === want.join('\n') && t.shown.includes('2 of 5 files') && t.shown.includes('old copy') && t.shown.includes('Last synced'), t);
   await shot('state-tip.png');
-  await hover(`document.querySelector('#s-home h4.section')`);
+  await hover(`document.querySelector('#s-home h4.section:not(#queueTitle)')`);
   await ev(`(${row(priv)}).querySelector('[data-focus-key=pikpak-name]').focus()`);
   await key('Tab', 'Tab', 9); await sleep(80);
   t = await ev(tip(state));
@@ -72,7 +72,7 @@ async function looks({ ev, sleep, size, shot, hover, ok, row, show, click, home,
     await hover(el); await sleep(300);
     let t = await ev(tip(el));
     ok(`the PikPak name shows on hover: ${label}`, /In PikPak: PC-Mirror\//.test(t.shown), t);
-    await hover(`document.querySelector('#s-home h4.section')`);
+    await hover(`document.querySelector('#s-home h4.section:not(#queueTitle)')`);
     await ev(`(${row(p)}).focus()`);
     let n = 0;
     while (n++ < 8 && !(await ev(`document.activeElement===${el}`))) await key('Tab', 'Tab', 9);

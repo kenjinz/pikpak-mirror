@@ -439,6 +439,18 @@ test('subKindChange: Make encrypted on a plain subfolder, Remove encryption on a
     { text: 'Remove encryption', to: 'plain', off: true, why: 'Not found on this PC.' });
 });
 
+test('subKindChange: off while folder changes wait or run, before the word about a sync', () => {
+  const BUSY = 'Waiting for your folder changes to finish.';
+  const p = 'D:\\Parent\\Docs';
+  const plain = [row('D:\\Parent')];
+  assert.deepEqual(subKindChange(childView(kid(p), plain), false, true), { text: 'Make encrypted', to: 'encrypted', off: true, why: BUSY });
+  assert.deepEqual(subKindChange(childView(kid(p), plain), true, true), { text: 'Make encrypted', to: 'encrypted', off: true, why: BUSY });
+  assert.deepEqual(subKindChange(childView(kid(p), plain), false, false), { text: 'Make encrypted', to: 'encrypted', off: false, why: null });
+  // the folder's own reason still comes first
+  assert.deepEqual(subKindChange(childView(kid(p), [row('D:\\Parent', { Paused: true })]), true, true),
+    { text: 'Make encrypted', to: 'encrypted', off: true, why: 'Resume Parent first.' });
+});
+
 test('encryptRoute: a synced folder, or a folder inside a plain syncing one, is changed; anything else is added', () => {
   const rows = [
     row('D:\\Parent'), row('D:\\Parent\\Lock', { Private: true, TopLevel: false }),

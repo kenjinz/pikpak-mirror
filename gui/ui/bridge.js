@@ -62,14 +62,16 @@ export function invoke(cmd, args = {}) {
  * Runs one bridge action. Resolves {data, warning} on ok; rejects with {code, message} otherwise.
  * `warning` is the envelope's optional quiet note (null when there is none).
  */
-export async function callFull(action, args = {}, { preview } = {}) {
+export async function callFull(action, args = {}, { preview, epoch } = {}) {
   let envelope;
   const asPreview = preview === true || previewAll;
   const purge = !asPreview && (action === 'folders.deleteRemote' || action === 'private.deleteRemote' ||
     (action === 'folders.stop' && args?.deleteRemote === true));
   if (purge) requestPurgeRefresh(1);
   try {
-    envelope = await invoke('gui_action', { action, args: args || {}, preview: asPreview });
+    const request = { action, args: args || {}, preview: asPreview };
+    if (typeof epoch === 'number') request.epoch = epoch;
+    envelope = await invoke('gui_action', request);
   } catch (e) {
     // The rejection is the Rust side's own text ("internal: ..."), never the request or its secrets.
     console.error('gui_action ' + action + ' failed:', e);
@@ -89,8 +91,8 @@ export async function callFull(action, args = {}, { preview } = {}) {
 }
 
 /** Runs one bridge action: resolves `data` on ok, rejects with {code, message} otherwise. */
-export async function call(action, args = {}, { preview } = {}) {
-  return (await callFull(action, args, { preview })).data;
+export async function call(action, args = {}, { preview, epoch } = {}) {
+  return (await callFull(action, args, { preview, epoch })).data;
 }
 
 // ----- plugins (global API when injected, plain plugin commands otherwise) -----

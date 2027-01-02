@@ -176,6 +176,16 @@
     </div>
     <div class="home-grid">
       <div>
+        <section id="queue" aria-labelledby="queueTitle" hidden>
+          <div class="qhead">
+            <h4 class="section" id="queueTitle" tabindex="-1"></h4>
+            <button class="btn btn-quiet" id="queueCancel" type="button">Cancel waiting</button>
+          </div>
+          <p class="small" id="queueNote" hidden>They start when the sync has finished.</p>
+          <div class="folders" id="queueList"></div>
+        </section>
+        <p class="msg" id="queueMsg" aria-live="polite" hidden></p>
+        <p class="visually-hidden" id="queueLive" aria-live="polite"></p>
         <h4 class="section" style="margin-top:0">Synced folders</h4>
         <div class="pathbar">
           <nav class="crumbs" id="homePath" aria-label="Folder path"></nav>

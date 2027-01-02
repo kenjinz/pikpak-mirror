@@ -413,7 +413,8 @@ fn a_write_action_waits_while_an_install_holds_the_write_lock() {
     let dir = Temp::new();
     // A stand-in bridge, so nothing runs the real engine or logs to the real gui.log.
     put(&dir.0.join("scripts").join("Invoke-GuiAction.ps1"), b"'{\"ok\":true}'");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Only a guard against a hang: other tests can keep writes queued for this lock for minutes on a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(300);
     let held = loop {
         if let Some(lock) = crate::bridge::try_write_lock() {
             break lock;

@@ -108,7 +108,7 @@ async function menusAndPopup(t) {
   polled = await poll(); ok('the problems popup survives a poll', polled && await ev(`!!${q('.pop')}`));
   await click(pill); ok('a second click on the pill closes the popup', !(await ev(`!!${q('.pop')}`)));
   await click(pill); await esc(); a = await act(); ok('Esc on a popup opened by click goes back to the pill', a[3] === 'problems', a);
-  await click(pill); await click(q('#s-home h4.section')); ok('a click outside closes the popup', !(await ev(`!!${q('.pop')}`)));
+  await click(pill); await click(q('#s-home h4.section:not(#queueTitle)')); ok('a click outside closes the popup', !(await ev(`!!${q('.pop')}`)));
   ok('the pill and its popup do not open the row', await where() === 'Home', await where());
   await hover(`${row('Work')}.querySelector('.hstate')`); await sleep(300); await shot('tip.png');
   await size(860, 600); await enter('Work'); await enter('Clients'); await enter('Acme');

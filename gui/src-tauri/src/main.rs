@@ -4,6 +4,7 @@
 mod autostart_migrate;
 mod bridge;
 mod engine;
+mod quit;
 mod tray;
 mod updater;
 mod watcher;
@@ -29,6 +30,7 @@ struct AppInfo {
     version: String,
     pc_name: String,
     app_name: String,
+    quit_epoch: u64,
 }
 
 fn has_flag(flag: &str) -> bool {
@@ -44,10 +46,11 @@ async fn gui_action(
     action: String,
     args: Value,
     preview: bool,
+    epoch: Option<u64>,
 ) -> Result<Value, String> {
     let root = state.repo_root.clone();
     let preview = preview || state.preview_setup;
-    bridge::run_async(root, action, args, preview).await
+    bridge::run_async(&quit::GATE, root, action, args, preview, epoch).await
 }
 
 /// Loads the watched folder list again (the window calls it once Home has a working status, e.g. after setup).
@@ -68,6 +71,7 @@ fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
         version: app.package_info().version.to_string(),
         pc_name: std::env::var("COMPUTERNAME").unwrap_or_default(),
         app_name: state.app_name.clone(),
+        quit_epoch: quit::GATE.epoch(),
     }
 }
 
@@ -134,6 +138,10 @@ fn main() {
             watch_reload
         ])
         .setup(move |app| {
+            let quit_handle = app.handle().clone();
+            quit::GATE.on_exit(move || {
+                quit_handle.exit(0);
+            });
             tray::create(app.handle(), &app_name)?;
             if !preview_setup {
                 let state = app.state::<AppState>();
