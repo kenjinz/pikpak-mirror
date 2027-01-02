@@ -3,36 +3,36 @@
 // One row per folder: [path, menu items, row buttons]. The Resume / Start sync icon counts as a button, by its label
 // without the folder's name. After an item or button:
 //   !       drawn as dangerous
-//   +       off while a sync runs
-//   ~       off while a sync runs that cannot queue another folder
+//   +       a change outside the list of folder changes: off while a sync runs, and while a folder change waits or runs
 //   =word   always off, for the reason OFF[word]
 const ROWS = [
-  ['D:\\Photos', 'Open folder, Sync this folder~, Make encrypted+, Pause syncing+, Start sync for all subfolders+, Stop sync!+', ''],
-  ['D:\\Work', 'Open folder, Sync this folder~, Remove encryption+, Pause syncing+, Stop sync!+', ''],
-  ['E:\\Music', 'Open folder, Sync this folder=paused, Resume+, Stop sync!+', 'Resume+'],
-  ['E:\\Empty', 'Open folder, Sync this folder~, Make encrypted+, Pause syncing+, Stop sync!+', 'Choose…+'],
-  ['E:\\Stopped', 'Open folder, Start sync+, Start sync for all subfolders+, Remove from list+', 'Start sync+'],
-  ['F:\\Away', 'Open folder, Sync this folder~, Make encrypted+, Pause syncing+, Stop sync!+', ''],
-  ['D:\\Photos\\Raw files', 'Open folder, Start sync+', 'Start sync+'],
-  ['D:\\Photos\\Private', 'Open folder, Sync this folder~, Remove encryption+, Pause syncing+, Stop sync!+', ''],
-  ['D:\\Photos\\Private\\Scans', 'Open folder, Sync this folder~, Remove encryption+, Pause syncing+, Stop sync!+', ''],
-  ['D:\\Photos\\Mism', 'Open folder, Sync this folder~, Make encrypted+, Pause syncing+, Stop sync!+', 'Locate…+, Use this folder anyway+'],
-  ['D:\\Photos\\Nomark', 'Open folder, Sync this folder~, Make encrypted+, Pause syncing+, Stop sync!+', 'Locate…+, Use this folder anyway+'],
-  ['D:\\Work\\Clients\\Acme\\Invoices', 'Open folder, Sync this folder~, Remove encryption+, Pause syncing+, Stop sync!+', 'Locate…+'],
-  ['D:\\Work\\Clients\\Globex\\Reports', 'Open folder, Sync this folder~, Repair+, Remove encryption+, Pause syncing+, Stop sync!+', ''],
+  ['D:\\Photos', 'Open folder, Sync this folder, Make encrypted+, Pause syncing, Start sync for all subfolders, Stop sync!', ''],
+  ['D:\\Work', 'Open folder, Sync this folder, Remove encryption+, Pause syncing, Start sync for all subfolders, Stop sync!', ''],
+  ['E:\\Music', 'Open folder, Sync this folder=paused, Resume, Stop sync!', 'Resume'],
+  ['E:\\Empty', 'Open folder, Sync this folder, Make encrypted+, Pause syncing, Stop sync!', 'Choose…+'],
+  ['E:\\Stopped', 'Open folder, Start sync, Start sync for all subfolders, Remove from list', 'Start sync'],
+  ['F:\\Away', 'Open folder, Sync this folder, Make encrypted+, Pause syncing, Stop sync!', ''],
+  ['D:\\Photos\\Raw files', 'Open folder, Start sync', 'Start sync'],
+  ['D:\\Photos\\Private', 'Open folder, Sync this folder, Remove encryption+, Pause syncing, Stop sync!', ''],
+  ['D:\\Photos\\Private\\Scans', 'Open folder, Sync this folder, Remove encryption+, Pause syncing, Stop sync!', ''],
+  ['D:\\Photos\\Mism', 'Open folder, Sync this folder, Make encrypted+, Pause syncing, Stop sync!', 'Locate…+, Use this folder anyway+'],
+  ['D:\\Photos\\Nomark', 'Open folder, Sync this folder, Make encrypted+, Pause syncing, Stop sync!', 'Locate…+, Use this folder anyway+'],
+  ['D:\\Work\\Clients\\Acme\\Invoices', 'Open folder, Sync this folder, Remove encryption+, Pause syncing, Stop sync!', 'Locate…+'],
+  ['D:\\Work\\Clients\\Globex\\Reports', 'Open folder, Sync this folder, Repair+, Remove encryption+, Pause syncing, Stop sync!', ''],
   ['E:\\Stopped\\In', 'Open folder', ''],
-  ['D:\\Photos\\Family', 'Open folder, Sync this folder~, Make encrypted+, Stop sync!+', ''],
-  ['D:\\Photos\\Wallpapers', 'Open folder, Sync this folder~, Make encrypted+, Stop sync!+', ''],
+  ['D:\\Photos\\Family', 'Open folder, Sync this folder, Make encrypted+, Stop sync!', ''],
+  ['D:\\Photos\\Wallpapers', 'Open folder, Sync this folder, Make encrypted+, Stop sync!', ''],
   ['D:\\Photos\\Shortcut', 'Open folder, Make encrypted=link, Stop sync!=link', ''],
   ['D:\\Photos\\Locked', 'Open folder, Make encrypted=unreadable, Stop sync!=unreadable', ''],
-  ['D:\\Photos\\Was encrypted', 'Open folder, Sync this folder~, Make encrypted=wasEncrypted, Stop sync!=wasEncrypted', ''],
-  ['D:\\Photos\\Private\\Documents', 'Open folder, Sync this folder~, Remove encryption+, Stop sync!+', ''],
-  ['D:\\Work\\Notes', 'Open folder, Sync this folder~, Remove encryption+, Stop sync!+', ''],
+  ['D:\\Photos\\Was encrypted', 'Open folder, Sync this folder, Make encrypted=wasEncrypted, Stop sync!=wasEncrypted', ''],
+  ['D:\\Photos\\Private\\Documents', 'Open folder, Sync this folder, Remove encryption+, Stop sync!', ''],
+  ['D:\\Work\\Notes', 'Open folder, Sync this folder, Remove encryption+, Stop sync!', ''],
   ['D:\\Work\\Gone', 'Remove encryption=missing, Stop sync!=missing', ''],
   ['E:\\Music\\Albums', 'Open folder, Sync this folder=paused, Make encrypted=inPaused, Stop sync!=inPaused', ''],
   ['E:\\Stopped\\Free', 'Open folder, Make encrypted=inStopped, Stop sync!=inStopped', '']
 ];
 const RUNNING = 'A sync is running. Try again when it has finished.';
+const LIST_BUSY = 'Waiting for your folder changes to finish.';
 const OFF = {
   paused: 'Paused. Resume it first.',
   link: 'A link: PikPak Sync does not follow it.',
@@ -47,12 +47,13 @@ const MODES = {
   'sync running, can queue': 'fake.status.SyncRunning=true;fake.status.ChangeDetection={CanQueue:true}',
   'sync running, cannot queue': 'fake.status.SyncRunning=true;fake.status.ChangeDetection={CanQueue:false}'
 };
+// A fourth mode, 'list busy', is set up by its own check: a folder change runs.
 
 // [[text, off, reason, dangerous]] of a list in ROWS, as it must show in mode.
 const expected = (list, mode) => (list ? list.split(', ') : []).map(spec => {
-  const [, text, danger, mark] = spec.match(/^(.*?)(!?)(\+|~|=\w+)?$/);
-  const running = (mark === '+' && mode !== 'idle') || (mark === '~' && mode === 'sync running, cannot queue');
-  const reason = mark?.startsWith('=') ? OFF[mark.slice(1)] : running ? RUNNING : '';
+  const [, text, danger, mark] = spec.match(/^(.*?)(!?)(\+|=\w+)?$/);
+  const outside = mark === '+' && mode !== 'idle';
+  const reason = mark?.startsWith('=') ? OFF[mark.slice(1)] : outside ? (mode === 'list busy' ? LIST_BUSY : RUNNING) : '';
   return [text, !!reason, reason, !!danger];
 });
 
@@ -161,10 +162,14 @@ async function pick({ ev, sleep, press, row, until, frame }, p, item) {
 
 // With nothing running: each menu and its row buttons, then what every item that is on does.
 const PARTS = 4;
+// The fake's status stays as it is: a change would otherwise alter the folders still to be picked. A queued answer lets
+// the list go on at once after "Sync this folder".
+const KEEP = "for(const a of ['pause','resume','stop','stopInside','start','forget','deleteRemote'])window.ovr['folders.'+a]=()=>({});" +
+  "window.ovr['sync.folder']=()=>({queued:true})";
 const actions = part => ({
   name: `menus and their actions, ${part + 1} of ${PARTS}`,
   async run(t) {
-    await t.ev(MODES.idle); await t.poll();
+    await t.ev(MODES.idle); await t.ev(KEEP); await t.poll();
     for (const [p, items, buttons] of ROWS.filter((_, i) => i % PARTS === part)) {
       const shown = (await compare(t, p, 'idle', items, buttons)).items;
       for (const [text, off] of expected(items, 'idle')) {
@@ -193,4 +198,23 @@ const whileSyncing = {
   }
 };
 
-export default [...Array.from({ length: PARTS }, (_, part) => actions(part)), whileSyncing];
+// While a folder change runs, the changes outside the list are off. The one that runs is on a folder of its own, so
+// that it concerns none of ROWS.
+const whileBusy = {
+  name: 'menus while the list is busy',
+  async run(t) {
+    await t.ev(MODES.idle);
+    await t.ev(`(()=>{const f=fake;f.pc['G:\\\\Busy']={kids:{}};f.status.Folders.push({...f.status.Folders[0],Name:'Busy',Local:'G:\\\\Busy',Id:'id-busy',RunToken:'G:\\\\Busy',StoppedInside:0});hold('folders.pause')})()`);
+    await t.poll();
+    await t.home();
+    await t.press(`(${t.row('G:\\Busy')}).querySelector('.more')`);
+    await t.press(`[...document.querySelectorAll('.menu button')].find(b=>b.textContent==='Pause syncing')`);
+    t.ok('a folder change runs', await t.until("fake.calls.some(c=>c[0]==='folders.pause')", 5000));
+    await t.idle();
+    for (const [p, items, buttons] of ROWS) await compare(t, p, 'list busy', items, buttons);
+    await t.ev(`release('folders.pause')`);
+    await t.idle();
+  }
+};
+
+export default [...Array.from({ length: PARTS }, (_, part) => actions(part)), whileSyncing, whileBusy];

@@ -2,7 +2,7 @@
 //! Menu actions go through the same bridge as the page and are reported to the
 //! page as a `tray-action` event ({action, result: <envelope>}).
 
-use crate::{bridge, AppState};
+use crate::{bridge, quit, AppState};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
@@ -59,6 +59,9 @@ struct TrayMenu {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    if quit::GATE.cancel() {
+        let _ = app.emit("quit-state", json!({ "quitting": false, "epoch": quit::GATE.epoch() }));
+    }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -84,7 +87,7 @@ pub fn create(app: &AppHandle, app_name: &str) -> tauri::Result<()> {
             "open" => show_main_window(app),
             "backup" => run_tray_action(app.clone(), back_up_now),
             "pause" => run_tray_action(app.clone(), toggle_pause),
-            "quit" => app.exit(0),
+            "quit" => request_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -192,6 +195,18 @@ fn toggle_pause(app: &AppHandle) {
     report(app, "schedule.set", result);
 }
 
+fn request_quit(app: &AppHandle) {
+    if quit::GATE.request() == quit::Quit::Finishing {
+        if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+            let _ = window.hide();
+        }
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            let _ = tray.set_tooltip(Some("Finishing a folder change, then closing"));
+        }
+        let _ = app.emit("quit-state", json!({ "quitting": true, "epoch": quit::GATE.epoch() }));
+    }
+}
+
 /// Tells the page what happened; a failure also gets a small Windows message,
 /// because the window may be hidden.
 fn report(app: &AppHandle, action: &str, result: Result<Value, String>) {
@@ -199,6 +214,9 @@ fn report(app: &AppHandle, action: &str, result: Result<Value, String>) {
         Ok(envelope) => envelope,
         Err(message) => json!({ "ok": false, "error": { "code": "internal", "message": message } }),
     };
+    if envelope["error"]["code"] == "quitting" {
+        return;
+    }
     let _ = app.emit("tray-action", json!({ "action": action, "result": envelope }));
     if let Err(message) = ok_data(&envelope) {
         let message = if envelope["error"]["code"] == "internal" {
@@ -217,6 +235,9 @@ fn report(app: &AppHandle, action: &str, result: Result<Value, String>) {
 /// Page -> tray: icon colour (`ok` | `working` | `attention`) and tooltip.
 #[tauri::command]
 pub fn set_tray_status(app: AppHandle, tone: String, tooltip: String) -> Result<(), String> {
+    if quit::GATE.is_quitting() {
+        return Ok(());
+    }
     let tone = tone_from_str(&tone).ok_or_else(|| format!("bad-request: unknown tray tone '{tone}'"))?;
     let tray = app
         .tray_by_id(TRAY_ID)

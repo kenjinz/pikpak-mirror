@@ -59,7 +59,7 @@ function appLauncher(call) {
     launchers + '\nreturn { requestSync, backUpNow, requestTargetedSync: typeof requestTargetedSync === "function" ? requestTargetedSync : undefined };');
   return {
     home, feedback,
-    ...build(home, { current: 'home' }, call, startPendingRun, canStartSync, asList, messageOf,
+    ...build(home, { current: 'home', info: { quit_epoch: 4 } }, call, startPendingRun, canStartSync, asList, messageOf,
       (...message) => feedback.push(message), { refresh: noop }, noop, noop)
   };
 }
@@ -198,6 +198,27 @@ test('a stale targeted refusal leaves the newer pending launch in place', async 
   assert.equal(result.started, false);
   assert.equal(result.superseded, true);
   assert.equal(home.pendingRun, newer);
+});
+
+test('a launch carries the epoch the app started with', async () => {
+  const sent = [];
+  const { backUpNow, requestTargetedSync, home } = appLauncher(async (action, args, options) => {
+    sent.push([action, options?.epoch]);
+    return { started: true };
+  });
+  await backUpNow();
+  home.pendingRun = null;
+  await requestTargetedSync(['Docs']);
+  assert.deepEqual(sent, [['sync.start', 4], ['sync.startTargets', 4]]);
+});
+
+test('only Sync now clears the line under the status: a launch from the list leaves it', async () => {
+  const { backUpNow, requestTargetedSync, home, feedback } = appLauncher(async () => ({ started: true }));
+  await requestTargetedSync(['Docs']);
+  assert.deepEqual(feedback, []);
+  home.pendingRun = null;
+  await backUpNow();
+  assert.deepEqual(feedback, [['homeMsg', '']]);
 });
 
 const ui = file => readFileSync(new URL('../../gui/ui/' + file, import.meta.url), 'utf8');

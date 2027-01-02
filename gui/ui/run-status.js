@@ -12,3 +12,12 @@ export function resolvePendingRun(pending, status, now) {
   }
   return now >= pending.expires ? 'timeout' : 'starting';
 }
+
+export function startPendingConversion(status, now) {
+  return { stamp: status?.ConversionStamp, expires: now + START_TIMEOUT_MS };
+}
+
+export function resolvePendingConversion(pending, status, now) {
+  if (status && (status.ConversionActive || status.ConversionStamp !== pending.stamp)) return 'observed';
+  return now >= pending.expires ? 'timeout' : 'starting';
+}

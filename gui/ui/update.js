@@ -19,6 +19,7 @@ export const checkDue = (lastAt, now) => lastAt === undefined || lastAt === null
 
 function waitingText(version, why) {
   if (why === 'unknown') return 'PikPak Sync can’t tell whether a sync is running, so the update to ' + version + ' waits.';
+  if (why === 'folders') return 'Update to ' + version + ' will start when your folder changes are finished.';
   return 'Update to ' + version + ' will start when ' + (why === 'sync' ? 'the sync finishes.' : 'PikPak Sync finishes what it is doing.');
 }
 
@@ -28,7 +29,7 @@ const hasPage = () => typeof document !== 'undefined';
 /** The instance the Settings hooks below talk to. */
 let current = null;
 
-export function createUpdates({ invoke, say, confirmBox, now = Date.now }) {
+export function createUpdates({ invoke, say, confirmBox, now = Date.now, listBusy = () => false }) {
   let state = null;       // update_state()
   let lastCheck;          // when this run last asked GitHub
   let job = null;         // {version, notesUrl, phase: 'downloading' | 'waiting' | 'installing', why, done, total}
@@ -53,6 +54,7 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now }) {
 
   function onStatus(status, error) {
     why = idleFrom(status, error);
+    if (why === 'idle' && listBusy()) why = 'folders';
     if (checkDue(lastCheck, now())) check().catch(() => {}); // a quiet check that fails shows nothing
     if (job?.phase === 'waiting') {
       if (why === 'idle') install();
@@ -109,6 +111,7 @@ export function createUpdates({ invoke, say, confirmBox, now = Date.now }) {
     const mine = { version, notesUrl, phase: 'downloading' };
     if (!await download(mine)) return;
     mine.phase = 'waiting';
+    if (why === 'idle' && listBusy()) why = 'folders';
     mine.why = why === 'idle' ? 'app' : why;
     render();
     if (why === 'idle') install();

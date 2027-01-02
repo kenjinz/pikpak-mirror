@@ -288,3 +288,27 @@ button.hname { cursor:pointer; }
 .prob-item .small, .prob-item .fissue { display:block; margin:0; }
 .prob-item .btn { color:var(--teal); }
 @media (max-width:560px) { .hline { flex-wrap:wrap; } .folder-filter { width:100%; } }
+
+/* Home: the folder change list */
+.visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
+#queue { margin:0 0 .25rem; }
+.qhead { display:flex; align-items:baseline; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
+.qhead .section { margin:1.1rem 0 .4rem; min-width:0; }
+#queueNote { margin:0 0 .4rem; }
+.qrow { display:flex; flex-wrap:wrap; align-items:center; gap:.2rem .6rem; min-width:0; padding:.4rem .75rem; border-top:1px solid var(--line); }
+.qrow:first-child { border-top:0; }
+.qmark { flex:none; width:1em; color:var(--muted); text-align:center; }
+.qrow.running .qmark { color:var(--teal); }
+.qrow.failed .qmark, .qrow.warning .qmark { color:var(--warn); }
+.qname { flex:0 1 auto; min-width:0; font-weight:600; overflow-wrap:anywhere; }
+.qtext { flex:0 1 auto; min-width:0; color:var(--muted); overflow-wrap:anywhere; }
+.qrow.failed .qtext { color:var(--warn); }
+.qdetail { flex:1 1 100%; min-width:0; font-size:12px; color:var(--muted); overflow-wrap:anywhere; }
+.qbtns { display:flex; flex:none; gap:.3rem; margin-left:auto; }
+.qbtns .btn { padding:.15rem .55rem; font-size:12px; }
+.qx { min-width:1.6rem; padding:.15rem .4rem; }
+.hnote-wait { color:var(--teal); }
+@media (max-width:560px) {
+  .qname, .qtext { flex:1 1 100%; }
+  .qbtns { margin-left:0; }
+}
