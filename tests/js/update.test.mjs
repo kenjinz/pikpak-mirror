@@ -20,7 +20,7 @@ const settle = () => new Promise(r => setImmediate(r));
 
 // A stand-in for the Rust commands. Like Tauri it rejects with a plain string, a cancelled download rejects, and it
 // refuses to install what it has not downloaded.
-function fakeApp(over = {}) {
+function fakeApp(over = {}, listBusy) {
   let clock = START;
   let downloaded = null;
   let abort = null;
@@ -46,6 +46,7 @@ function fakeApp(over = {}) {
     say: (...message) => said.push(message),
     confirmBox: async () => true,
     now: () => clock,
+    ...(listBusy && { listBusy }),
   };
   const updates = createUpdates(deps);
   return {
@@ -257,4 +258,35 @@ test('app start reports a working version after the engine answers, not after a 
     await new Function(...Object.keys(stubs), body + '\nreturn start();')(...Object.values(stubs));
     assert.equal(sent.filter(c => c === 'update_started').length, told, String(code));
   }
+});
+
+test('a downloaded update waits for the folder changes', async t => {
+  const at = fakePage(t);
+  globalThis.window = {};
+  t.after(() => { delete globalThis.window; });
+  const app = fakeApp({}, () => true);
+  const waits = 'Update to 0.5.0 will start when your folder changes are finished.';
+  await app.poll();
+  await app.updates.update('0.5.0');
+  await settle();
+  assert.equal(app.count('update_download'), 1);
+  assert.equal(app.count('update_install'), 0, 'not right after the download');
+  assert.equal(at('updateBannerNote').textContent, waits);
+  await app.poll();
+  assert.equal(app.count('update_install'), 0, 'not at an idle status');
+  assert.equal(at('updateBannerNote').textContent, waits);
+});
+
+test('it installs at the first idle status after the list is empty', async () => {
+  let busy = true;
+  const app = fakeApp({}, () => busy);
+  await app.poll();
+  await app.updates.update('0.5.0');
+  await settle();
+  await app.poll();
+  busy = false;
+  await app.poll(busyStatuses[0][1]);
+  assert.equal(app.count('update_install'), 0);
+  await app.poll();
+  assert.equal(app.count('update_install'), 1);
 });

@@ -1,7 +1,7 @@
 // The Home page checks in headless Edge, on fake data only (preview.mjs): no Tauri, PowerShell, config or PikPak.
 // Usage, from the repo root: node tests/browser/run.mjs [ui folder, default gui/ui] [--shots]
 // Exit 0 only when every check passed and every session finished, 1 otherwise, 2 when Edge or the UI folder is missing.
-// The EDGE variable names another msedge.exe. --shots keeps screenshots; a failure is pictured without it. One to two minutes.
+// The EDGE variable names another msedge.exe. --shots keeps screenshots; a failure is pictured without it. Two and a half to three minutes.
 import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,10 +13,11 @@ import keyboard from './keyboard.mjs';
 import reveal from './reveal.mjs';
 import browsing from './browsing.mjs';
 import press from './press.mjs';
+import folderChanges from './queue.mjs';
 
 const DEADLINE_MS = 240000;
 // The long sessions first. Half the processors, at most six browsers, so the computer stays usable.
-const CHECKS = [...menus, ...rows, ...reveal, ...keyboard, ...browsing, ...press];
+const CHECKS = [...menus, ...rows, ...folderChanges, ...reveal, ...keyboard, ...browsing, ...press];
 const AT_ONCE = Math.max(2, Math.min(6, Math.floor(availableParallelism() / 2)));
 
 const args = process.argv.slice(2);

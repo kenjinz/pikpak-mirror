@@ -17,7 +17,7 @@ BeforeAll {
             Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
             LocalHolding = 'D:\.pikpak-holding'; StateDir = 'C:\State\PikPakMirror'
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
+            StaleRunDays = 3; LogKeepDays = 60
             PrivatePaths = @(); Pairs = @()
         }
         foreach ($k in $Override.Keys) { $c[$k] = $Override[$k] }
@@ -536,8 +536,8 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
     }
 
     It 'I3: <Key> = <Value> is not a positive integer' -TestCases @(
+        @{ Key = 'HoldingDays'; Value = 0 }
         foreach ($k in 'DailyBudgetGB', 'MonthlyBudgetGB', 'HoldingDays') {
-            @{ Key = $k; Value = 0 }
             @{ Key = $k; Value = -3 }
             @{ Key = $k; Value = 1.5 }
             @{ Key = $k; Value = '8' }
@@ -545,7 +545,11 @@ Describe 'Test-MirrorConfig hardening (I2, I3, M9)' {
         }
     ) {
         param($Key, $Value)
-        (Get-Errors @{ $Key = $Value } -join "`n") | Should -BeLike "*$Key*positive whole number*"
+        (Get-Errors @{ $Key = $Value } -join "`n") | Should -BeLike "*$Key*whole number*"
+    }
+    It 'accepts <Key> = 0: no transfer limit' -TestCases @(@{ Key = 'DailyBudgetGB' }, @{ Key = 'MonthlyBudgetGB' }) {
+        param($Key)
+        @(Get-Errors @{ $Key = 0 }).Count | Should -Be 0
     }
 }
 
@@ -560,14 +564,14 @@ Describe 'Daily budget setting' {
         $c = New-ValidConfig; $c.Remove('DailyBudgetGB'); $c.Remove('RunBudgetGB')
         $e = @(Test-MirrorConfig -Config $c)
         $e.Count | Should -Be 1
-        $e[0] | Should -BeLike '*DailyBudgetGB*positive whole number*'
+        $e[0] | Should -BeLike '*DailyBudgetGB*whole number*'
     }
     It 'checks the old RunBudgetGB when it is the only key' {
-        $c = New-ValidConfig; $c.Remove('DailyBudgetGB'); $c['RunBudgetGB'] = 0
-        (@(Test-MirrorConfig -Config $c) -join "`n") | Should -BeLike '*RunBudgetGB*positive whole number*'
+        $c = New-ValidConfig; $c.Remove('DailyBudgetGB'); $c['RunBudgetGB'] = -1
+        (@(Test-MirrorConfig -Config $c) -join "`n") | Should -BeLike '*RunBudgetGB*whole number*'
     }
     It 'ignores an invalid old RunBudgetGB when DailyBudgetGB is set' {
-        $c = New-ValidConfig; $c['RunBudgetGB'] = 0
+        $c = New-ValidConfig; $c['RunBudgetGB'] = -1
         @(Test-MirrorConfig -Config $c).Count | Should -Be 0
     }
 }

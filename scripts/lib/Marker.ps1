@@ -473,8 +473,7 @@ function Invoke-EncryptedFolderCopy {
         $place = Join-RemotePath ([string]$Config.Remote) @([string]$Config.MirrorRoot, $RawPath)
         $source = '{0},remote={1}:' -f [string]$Config.PrivateRemote, (ConvertTo-RcloneQuoted $place)
         $args2 = [string[]]@('copy', $source, $Target,
-            '--exclude', ('/' + $script:MarkerEncryptedName), '--exclude', '/RCLONE_TEST', '--exclude', '.pikpak-id',
-            '--max-transfer', ('{0}B' -f $budget), '--cutoff-mode', 'soft',
+            '--exclude', ('/' + $script:MarkerEncryptedName), '--exclude', '/RCLONE_TEST', '--exclude', '.pikpak-id') + [string[]]@(New-MaxTransferArgs -BudgetBytes $budget -CutoffMode 'soft') + [string[]]@(
             '--use-json-log', '--stats', '30s', '--stats-log-level', 'NOTICE', '--log-level', 'INFO', '--log-file', $log)
         try { Write-MirrorLog -Config $Config -Message ('Downloading the encrypted folder at {0} to {1} (log {2})' -f $place, $Target, $log) } catch { }
         $r = Invoke-Rclone -Arguments $args2

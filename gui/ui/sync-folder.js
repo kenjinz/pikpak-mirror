@@ -1,10 +1,3 @@
-export function scopeText(answer) {
-  const { name, partOf } = answer.scope;
-  if (answer.queued) return `${name} is queued for sync.`;
-  const scope = partOf ? `${name}, which ${partOf} is part of` : name;
-  return `Syncing ${scope}. It runs in the background.`;
-}
-
 const detectionReasons = {
   'too-large': 'the folder takes too long to scan',
   'list-failed': 'the folder could not be read',

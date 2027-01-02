@@ -23,7 +23,7 @@ function Get-RegionInventory {
     $failure = @{ Complete = $false; Reason = 'list-failed'; Dirs = @{}; Files = 0; Ms = 0 }
     try {
         $args1 = @('lsf', '-R', '--csv', '--format', 'pst', '--time-format', 'unixnano', '--filter-from', $FilterPath, '--ignore-case')
-        $args1 += @(Get-RegionExcludeIfPresentArgs -Folder $Region)
+        $args1 += @(Get-RegionFilterArgs -Folder $Region)
         $args1 += [string]$Region.Local
         $listing = Invoke-RcloneOutput -Arguments $args1 -TimeoutSeconds $TimeoutSeconds
         if ($listing.TimedOut) { $failure.Reason = 'too-large'; return $failure }

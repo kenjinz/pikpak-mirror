@@ -121,7 +121,7 @@ Describe 'StopStartIntegration: stopped folders with real rclone' -Skip:$script:
             LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = (Join-Path $TestDrive 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+            StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
             Pairs = @(
                 @{ Name = 'Top'; Local = $script:Top; Remote = (Get-PlainPlace -Path $script:Top); Priority = 1 },
                 @{ Name = 'Kept'; Local = $script:Kept; Remote = (Get-PlainPlace -Path $script:Kept); Priority = 2 },

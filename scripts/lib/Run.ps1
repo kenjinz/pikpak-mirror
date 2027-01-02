@@ -589,6 +589,7 @@ function Invoke-MirrorRun {
 
         # 4. Budget.
         $left = Get-BudgetLeft -State $state -Config $Config -Now $Now
+        $pause = Get-BudgetPause -State $state -Config $Config -Now $Now
         if ($left.Month -le 0) {
             if (-not $state.BudgetPauseNotified) {
                 Send-MirrorToast -Title $title -Message 'Monthly PikPak transfer budget used up; syncing paused until next month.' -Config $Config
@@ -598,14 +599,14 @@ function Invoke-MirrorRun {
             $monthPaused = $true
             return (& $result)
         }
-        if ($state.MonthStopped -eq (Get-MonthKey -Now $Now)) {
+        if ($pause -eq 'month') {
             # A run was stopped by the monthly limit: the rest of the month is paused, quietly (no toast).
             Write-MirrorLog -Config $Config -Message 'this month''s transfer budget is used up; syncing continues next month'
             $skipped.Add('budget')
             $monthPaused = $true
             return (& $result)
         }
-        if ($left.Day -le 0 -or $state.DayStopped -eq (Get-DayKey -Now $Now)) {
+        if ($pause -eq 'day') {
             # Today's share is used up (or a run was stopped by it; rclone stops before the limit, so bytes left
             # stay above 0): wait quietly for tomorrow (no toast, not a failure, not a success).
             Write-MirrorLog -Config $Config -Message "today's transfer budget is used up; syncing continues tomorrow"
@@ -1041,7 +1042,7 @@ function Invoke-MirrorRun {
                 }
                 $ps['LastOutcome'] = $folderOutcome
                 Add-TransferredBytes -State $state -Bytes $r.Bytes -Now $Now
-                $remaining -= [long]$r.Bytes
+                if ($remaining -ne [long]::MaxValue) { $remaining -= [long]$r.Bytes }   # MaxValue: no limit
                 $ps['LastExit'] = $r.ExitCode
                 $ps['LastRun'] = $Now.ToString('o')
                 if ($ps.ContainsKey('AcceptRemoteId') -and -not ($r.ExitCode -eq 8 -or $r.BudgetHit)) { $ps.Remove('AcceptRemoteId') }

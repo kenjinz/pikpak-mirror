@@ -40,12 +40,13 @@ function fake() {
   const status = {
     Situation: 'attention', Tone: 'warn', Title: '2 folders need attention', Detail: 'Fake data for a look at the page.', SyncRunning: false,
     Space: { UsedBytes: 3e9, TotalBytes: 6e9 }, ChangeDetection: { CanQueue: true },
+    RunId: 'run-0', RunKind: 'finished', RunStamp: '2027-01-01T08:00:00.000Z', ConversionActive: false, ConversionStamp: '',
     Folders: [
       row('D:\\Photos', { StoppedInside: 1 }),
       row('D:\\Photos\\Raw files', { ...inner, Pill: 'Stopped', PillTone: 'wait', Stopped: true, OwnStopped: true }),
       row('D:\\Photos\\Private', { ...inner, Private: true, CoverageName: null, OldCopyPending: true }),
       row('D:\\Photos\\Private\\Scans', { ...inner, Private: true, Pill: 'Included in Private', PillTone: 'neutral', CoverageName: 'Private' }),
-      row('D:\\Work', { Private: true, Pill: 'First sync incomplete', PillTone: 'wait', ProgressDetail: 'A transfer limit stopped this folder.', LastSynced: null }),
+      row('D:\\Work', { StoppedInside: 1, Private: true, Pill: 'First sync incomplete', PillTone: 'wait', ProgressDetail: 'A transfer limit stopped this folder.', LastSynced: null }),
       row('D:\\Work\\Clients\\Acme\\Invoices', { ...inner, Private: true, Pill: 'Folder not found', PillTone: 'warn', Missing: 'folder', IssueKind: 'folder-missing', Issue: 'If you moved this folder, use Locate to show where it went.' }),
       row('D:\\Work\\Clients\\Globex\\Reports', { ...inner, Private: true, Pill: 'Needs attention', PillTone: 'bad', IssueKind: 'needs-repair', Issue: 'This folder needs a repair run.' }),
       row('D:\\Work\\Gone\\Deep\\Kept', { ...inner, Private: false, Pill: 'Stopped', PillTone: 'wait', Stopped: true, OwnStopped: true }),
@@ -72,8 +73,11 @@ function fake() {
       })
     };
   };
-  // For tests and the console: fake.pc, fake.status, fake.calls, fake.done (calls answered), fake.delay (ms), fake.fail (paths that answer an error).
-  const state = window.fake = { pc, status, calls: [], done: 0, delay: 150, fail: new Set(), find };
+  // For tests and the console: fake.pc, fake.status, fake.calls, fake.done (calls answered), fake.delay (ms), fake.fail (paths
+  // that answer an error), fake.emit(name, payload) (an event from the app), fake.remoteError (why a PikPak copy stays).
+  const state = window.fake = { pc, status, calls: [], done: 0, delay: 150, fail: new Set(), remoteError: '', find };
+  const heard = {};
+  state.emit = (name, payload) => { for (const f of heard[name] || []) f({ event: name, payload }); };
   const actions = {
     status: () => structuredClone(status),
     about: () => ({ usedBytes: 3e9, totalBytes: 6e9 }),
@@ -81,22 +85,51 @@ function fake() {
     'folders.tree': a => { if (state.fail.has(a.path)) throw new Error("That folder couldn't be read."); return level(a.path); },
     'private.pikpakNames': a => ({ folders: a.names.map(name => ({ name, pikpak: 'PC-Mirror/D/x7f3k2-' + name.length })) })
   };
-  // Changes only this page's fake status: enough to see a new row, a stopped one and one taken off the list.
+  // Changes only this page's fake status, as the engine would: a new row, one taken off the list, and who is stopped or
+  // paused afterwards.
   const put = (Local, over) => {
     status.Folders = status.Folders.filter(r => r.Local !== Local);
     status.Folders.push(row(Local, { TopLevel: !status.Folders.some(r => Local.startsWith(r.Local + '\\')), ...over }));
     return {};
   };
+  const under = (path, base) => path.toLowerCase().startsWith(base.toLowerCase() + '\\');
+  const named = a => status.Folders.find(r => r.Name === a.name && r.Private === !!a.private);
+  const inside = f => status.Folders.filter(r => under(r.Local, f.Local));
+  // Sets on the rows, then reads off them who is stopped, by which folder around it, and what each pill says.
+  const change = (rows, set) => {
+    for (const r of rows) Object.assign(r, set);
+    for (const r of rows) {
+      const by = status.Folders.filter(x => x.OwnStopped && under(r.Local, x.Local)).sort((a, b) => a.Local.length - b.Local.length)[0];
+      Object.assign(r, { Stopped: r.OwnStopped || !!by, StoppedBy: by ? by.Local : null });
+      const [Pill, PillTone] = r.Stopped ? ['Stopped', 'wait'] : r.Paused ? ['Paused', 'wait'] : ['Up to date', 'ok'];
+      Object.assign(r, { Pill, PillTone });
+    }
+    for (const r of status.Folders) {
+      if (rows.some(x => x === r || under(x.Local, r.Local))) r.StoppedInside = inside(r).filter(x => x.OwnStopped).length;
+    }
+    return {};
+  };
+  const tree = f => [f, ...inside(f)];
   state.pick = 'D:\\Photos\\Family\\Kids'; // what the folder picker answers
   Object.assign(actions, {
-    'folders.stopInside': a => put(a.path, { Pill: 'Stopped', PillTone: 'wait', Stopped: true, OwnStopped: true }),
+    'folders.stopInside': a => { put(a.path, {}); return change([status.Folders.at(-1)], { OwnStopped: true }); },
     'folders.identify': a => ({ case: 'new', path: a.path, kind: a.encrypted ? 'encrypted' : 'synced' }),
     'private.review': () => ({ plainCopy: { found: false, verified: true } }),
     'folders.add': a => put(a.path, { Private: !!a.encrypted }),
-    'folders.forget': a => { status.Folders = status.Folders.filter(r => r.Name !== a.name || r.Private !== a.private); return {}; }
+    'folders.pause': a => change(tree(named(a)), { Paused: true }),
+    'folders.resume': a => change(tree(named(a)), { Paused: false }),
+    'folders.stop': a => {
+      change(tree(named(a)), { OwnStopped: true });
+      return a.deleteRemote ? { remote: state.remoteError ? { error: state.remoteError } : { deleted: true } } : {};
+    },
+    'folders.start': a => { const f = named(a); return change(a.all ? tree(f) : [f], { OwnStopped: false }); },
+    'folders.forget': a => { status.Folders = status.Folders.filter(r => r.Name !== a.name || r.Private !== a.private); return {}; },
+    'folders.deleteRemote': () => ({ deleted: true }),
+    'sync.folder': () => ({ queued: true })
   });
-  window.__TAURI__ = { event: { listen: async () => () => {} }, core: { invoke: async (cmd, args) => {
-    if (cmd === 'app_info') return { preview_setup: false, version: '0.0.0', pc_name: 'FAKE', app_name: 'PikPak Sync (fake data)' };
+  const listen = async (name, f) => { (heard[name] ||= []).push(f); return () => { heard[name] = heard[name].filter(x => x !== f); }; };
+  window.__TAURI__ = { event: { listen }, core: { invoke: async (cmd, args) => {
+    if (cmd === 'app_info') return { preview_setup: false, version: '0.0.0', pc_name: 'FAKE', app_name: 'PikPak Sync (fake data)', quit_epoch: 0 };
     if (cmd === 'plugin:dialog|open') return state.pick;
     if (cmd !== 'gui_action') return null;
     state.calls.push([args.action, args.args]);

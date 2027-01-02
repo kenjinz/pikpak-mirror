@@ -510,6 +510,16 @@ Describe 'Get-GuiStatus' {
         $info = @{ Started = (Get-Ago 2); Finished = (Get-Ago 1); Result = 'day-paused'; Issues = @() }
         (Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 30) $info) -Now $Now -Facts $facts).Detail | Should -Match 'Your limit is 5 GB a day'
     }
+    It 'no limits (0): nothing is paused, and Day and Month have no budget' {
+        $cfg.DailyBudgetGB = 0; $cfg.MonthlyBudgetGB = 0
+        foreach ($res in 'day-paused', 'month-paused') {
+            $info = @{ Started = (Get-Ago 2); Finished = (Get-Ago 1); Result = $res; Issues = @() }
+            $r = Get-GuiStatus -Config $cfg -State (New-GuiState (Get-Ago 30) $info -Bytes 5GB) -Now $Now -Facts $facts
+            $r.Situation | Should -Be 'waiting'
+            $r.Day.BudgetGB | Should -BeNullOrEmpty
+            $r.Month.BudgetGB | Should -BeNullOrEmpty
+        }
+    }
     It 'F2: a paused run keeps the last real run''s problem as the headline, row and issue kind' {
         $iss = @(@{ Pair = 'Alpha'; Kind = 'delete-safety'; Message = 'Alpha: too many deletes'; Log = $null; Private = $false })
         foreach ($res in 'day-paused', 'month-paused') {

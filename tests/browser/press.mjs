@@ -143,7 +143,7 @@ async function endings(t) {
   const more = h.rowPart(W, '.more');
   // The release an ending leaves to be sent, outside the page so that it clicks nothing.
   const away = () => h.mouse('mouseReleased', -50, -50);
-  const other = q('#s-home h4.section'), off = q('#openPikpak');
+  const other = q('#s-home h4.section:not(#queueTitle)'), off = q('#openPikpak');
   for (const [label, end, cleanUp] of [
     ['released outside the window', away],
     ['released on another element', async () => { const p = await h.point(other); ok('there is another element to release on', !!p, p); if (p) await h.mouse('mouseReleased', p.x, p.y); else await away(); }],
@@ -264,7 +264,7 @@ async function overlaps(t) {
 
   // Released on another element, so there is no click and no menu to hold the list.
   const chord = 'the left button released while the right one is down';
-  const other = await h.point(q('#s-home h4.section'));
+  const other = await h.point(q('#s-home h4.section:not(#queueTitle)'));
   ok(`${chord}: there is another element to release on`, !!other, other);
   await esc();
   p = other && await h.down(chord, more);

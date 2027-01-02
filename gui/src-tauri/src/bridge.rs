@@ -2,6 +2,7 @@
 //! Thin on purpose: build the request, start PowerShell without a console
 //! window, hand back the one JSON envelope it prints. No business logic here.
 
+use crate::quit::{self, Gate};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -259,14 +260,54 @@ pub fn run_child(mut cmd: Command, input: &[u8], deadline: Duration) -> std::io:
 /// password) is never logged.
 /// For plain threads (the tray): a write action waits for the write lock here.
 pub fn run(repo_root: Option<&Path>, action: &str, args: &Value, preview: bool) -> Result<Value, String> {
-    let _write = is_write_action(action).then(|| WRITE_LOCK.blocking_lock());
+    run_on(&quit::GATE, repo_root, action, args, preview)
+}
+
+/// Like `run`, with the gate the quit check asks. A refused write answers the quitting envelope; it isn't logged.
+pub fn run_on(
+    gate: &Gate,
+    repo_root: Option<&Path>,
+    action: &str,
+    args: &Value,
+    preview: bool,
+) -> Result<Value, String> {
+    if !is_write_action(action) {
+        return run_with_deadline(repo_root, action, args, preview, action_timeout(action, args));
+    }
+    let asked = gate.epoch();
+    let _write = WRITE_LOCK.blocking_lock();
+    let Some(_pass) = gate.enter(action, asked) else {
+        return Ok(quit::refusal());
+    };
     run_with_deadline(repo_root, action, args, preview, action_timeout(action, args))
 }
 
 /// `run` for the page's commands: a write action awaits the write lock without holding a
 /// thread, then the child runs on the blocking pool with the lock held until it ends.
-pub async fn run_async(repo_root: Option<PathBuf>, action: String, args: Value, preview: bool) -> Result<Value, String> {
-    let _write = if is_write_action(&action) { Some(WRITE_LOCK.lock().await) } else { None };
+pub async fn run_async(
+    gate: &'static Gate,
+    repo_root: Option<PathBuf>,
+    action: String,
+    args: Value,
+    preview: bool,
+    epoch: Option<u64>,
+) -> Result<Value, String> {
+    if !is_write_action(&action) {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let deadline = action_timeout(&action, &args);
+            run_with_deadline(repo_root.as_deref(), &action, &args, preview, deadline)
+        })
+        .await
+        .map_err(|e| {
+            log(&format!("bridge task failed: {e}"));
+            "internal: the app couldn't finish that request".to_string()
+        })?;
+    }
+    let asked = epoch.unwrap_or_else(|| gate.epoch());
+    let _write = WRITE_LOCK.lock().await;
+    let Some(_pass) = gate.enter(&action, asked) else {
+        return Ok(quit::refusal());
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let deadline = action_timeout(&action, &args);
         run_with_deadline(repo_root.as_deref(), &action, &args, preview, deadline)
@@ -608,8 +649,8 @@ mod tests {
     fn run_two_at_once(base: &Path, action: &str) {
         let root = base.to_path_buf();
         let (a, b) = tauri::async_runtime::block_on(async {
-            let a = tauri::async_runtime::spawn(run_async(Some(root.clone()), action.to_string(), json!({}), false));
-            let b = tauri::async_runtime::spawn(run_async(Some(root.clone()), action.to_string(), json!({}), false));
+            let a = tauri::async_runtime::spawn(run_async(&quit::GATE, Some(root.clone()), action.to_string(), json!({}), false, None));
+            let b = tauri::async_runtime::spawn(run_async(&quit::GATE, Some(root.clone()), action.to_string(), json!({}), false, None));
             (a.await.unwrap(), b.await.unwrap())
         });
         assert_eq!(a.unwrap()["ok"], true);

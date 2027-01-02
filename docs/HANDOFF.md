@@ -108,7 +108,23 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
 - Home's **Add folder** offers standard and encrypted sync. The folder menu keeps the sync controls and the encrypted
   name tooltip remains on the row. **Stop sync** can also delete the PikPak copy on the tree layout. The engine saves
   the stop first, checks other configured folders' places and markers, then purges the remote path. If deletion fails
-  after saving, Home shows that the folder is stopped and offers one immediate retry of the deletion.
+  after saving, Home shows a failed line saying the PikPak copy couldn't be deleted, with a **Delete again** button
+  instead of a retry box; it never retries by itself, goes away once the folder is started again or removed from the
+  list, and counts as a failure for later items on that folder.
+- **Folder action queue (2027-01-01):** Home's folder actions join a list and run one at a time. The list, its rules,
+  texts, hold reasons and runner live in `gui/ui/action-queue.js` (no page or Tauri code; `node --test`); asking and
+  checking/running one item live in `gui/ui/folders.js`; the list UI and wiring are in `gui/ui/app.js`/`index.html`/
+  `app.css`; pending-conversion tracking is in `gui/ui/run-status.js`; updates wait for the list in `gui/ui/update.js`.
+  The Rust quit gate is `gui/src-tauri/src/quit/mod.rs` (`GATE`, `Pass`, `Quit`, `refusal()`), called by `bridge.rs`
+  `run_on`/`run_async` after `WRITE_LOCK` and before the child starts; `tray.rs` requests Quit, hides the window,
+  sets the tooltip and emits `quit-state {quitting, epoch}`, and opening the window cancels it; `main.rs` wires
+  `AppInfo.quit_epoch`, `gui_action`'s optional `epoch` and the exit function. Folder-action calls carry the page's
+  epoch (`bridge.js` `call`/`callFull` option `{ epoch }`, added to `gui_action` arguments only when a number); Quit
+  raises the epoch and the page takes it only after emptying its list. Hidden-window note (D2): the list needs timers
+  only to notice a sync ended; Chromium throttles chained timers of long-hidden pages to once a minute (today's
+  slowest poll), hiding the window does not suspend the WebView (wry/tauri-runtime-wry have no `TrySuspend` call),
+  and Tauri's `backgroundThrottling` is unsupported on Windows. This was from documentation/source; owner check V40
+  confirmed it on 2027-01-02.
 - **To try on the dev build (small test folders under 1 MB, never the live data):** stop a folder, delete a file on the
   PC, sync, then **Start sync** and see the file come back; stop a parent holding a set-up folder and use **Start sync
   for all subfolders**; add a parent over a folder you set up as the other kind and read the add box's list; try
@@ -160,7 +176,7 @@ folders the same on the PC and in PikPak, in both directions, by itself. Design:
   same key, reach the PC.
 - **Every hour by default** (`SyncIntervalMinutes`, Settings: **How often to sync**), plus 15 minutes after logon.
 - **Limit per day** (`DailyBudgetGB`) and per month (`MonthlyBudgetGB`). An old `RunBudgetGB` is still read as the
-  daily limit. When today's limit is reached, syncing pauses quietly until tomorrow.
+  daily limit. When today's limit is reached, syncing pauses quietly until tomorrow. 0 means no limit, for either one.
 - **A lasting problem notifies once a day at most.** Home always shows the current problems.
 - **Deleted files kept 30 days**, for both kinds of folder, restored in the app (**Get back a deleted file**).
   Synced folders: deleted on the PC, kept in `PC-Holding/<date>/<Name>`. Encrypted folders (since `mirror-tree`):

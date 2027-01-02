@@ -44,7 +44,7 @@ BeforeAll {
             LocalHolding = (Join-Path $Root 'holding'); StateDir = (Join-Path $Root 'state')
             GlobalFiltersFile = $global
             HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-            StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'
+            StaleRunDays = 3; LogKeepDays = 60
             PrivatePaths = @($PrivatePaths); Pairs = $pairList; Layout = 'tree'
         }
     }
@@ -447,6 +447,21 @@ Describe 'Invoke-MirrorRun' {
         $bis = @($script:calls | Where-Object { $_[0] -eq 'bisync' -and $_[2] -notlike 'private,*' })[0]
         Get-ArgValue $sync '--max-transfer' | Should -Be ([string](8 * $script:GB) + 'B')
         Get-ArgValue $bis '--max-transfer' | Should -Be ([string](8 * $script:GB - 1000) + 'B')
+    }
+
+    It 'limits of 0 sync everything with no --max-transfer, also after a stop earlier today' {
+        $root = New-TestRoot
+        $secret = Join-Path $root 'secret'
+        New-Item -ItemType Directory -Path $secret -Force | Out-Null
+        $cfg = New-TestConfig -Root $root -PrivatePaths @(@{ Path = $secret; Name = 'Secret' })
+        $cfg.DailyBudgetGB = 0; $cfg.MonthlyBudgetGB = 0
+        Set-Confirmed $cfg { param($s) $s.DayStopped = Get-DayKey -Now $script:Now; $s.MonthStopped = Get-MonthKey -Now $script:Now }
+        $script:responder = { param($a) if ($a[0] -eq 'bisync') { @{ ExitCode = 0; Bytes = 500 * 1073741824 } } }
+        $r = Invoke-MirrorRun -Config $cfg -Now $script:Now
+        @($r.Skipped) | Should -Not -Contain 'budget'
+        $b = @($script:calls | Where-Object { $_[0] -eq 'bisync' })
+        $b.Count | Should -BeGreaterThan 1
+        foreach ($c in $b) { $c | Should -Not -Contain '--max-transfer' }
     }
 
     It 'filter change forces resync and warns' {

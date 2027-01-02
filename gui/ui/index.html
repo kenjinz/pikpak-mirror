@@ -176,6 +176,16 @@
     </div>
     <div class="home-grid">
       <div>
+        <section id="queue" aria-labelledby="queueTitle" hidden>
+          <div class="qhead">
+            <h4 class="section" id="queueTitle" tabindex="-1"></h4>
+            <button class="btn btn-quiet" id="queueCancel" type="button">Cancel waiting</button>
+          </div>
+          <p class="small" id="queueNote" hidden>They start when the sync has finished.</p>
+          <div class="folders" id="queueList"></div>
+        </section>
+        <p class="msg" id="queueMsg" aria-live="polite" hidden></p>
+        <p class="visually-hidden" id="queueLive" aria-live="polite"></p>
         <h4 class="section" style="margin-top:0">Synced folders</h4>
         <div class="pathbar">
           <nav class="crumbs" id="homePath" aria-label="Folder path"></nav>
@@ -195,13 +205,13 @@
           <h5>Uploaded today</h5>
           <div class="bar" id="dayBar"><i id="dayFill" style="width:0%"></i></div>
           <div class="space-text"><span id="dayText">Checking&hellip;</span></div>
-          <p class="small" style="margin:.35rem 0 0">This is the daily limit you set, not PikPak's own. Syncing waits for tomorrow if you reach it. Change it in Settings, under Advanced.</p>
+          <p class="small" id="dayNote" style="margin:.35rem 0 0">This is the daily limit you set, not PikPak's own. Syncing waits for tomorrow if you reach it. Change it in Settings, under Advanced.</p>
         </div>
         <div class="panel">
           <h5>Uploaded this month</h5>
           <div class="bar" id="monthBar"><i id="monthFill" style="width:0%"></i></div>
           <div class="space-text"><span id="monthText">Checking&hellip;</span></div>
-          <p class="small" style="margin:.35rem 0 0">This is the monthly limit you set, kept under what PikPak allows apps. Syncing waits for the 1st if you reach it.</p>
+          <p class="small" id="monthNote" style="margin:.35rem 0 0">This is the monthly limit you set, kept under what PikPak allows apps. Syncing waits for the 1st if you reach it.</p>
         </div>
         <div class="panel">
           <h5>Shortcuts</h5>
@@ -239,7 +249,6 @@
           <option value="180">Every 3 hours</option><option value="360">Every 6 hours</option><option value="0">Once a day</option></select></div>
         <div class="srow" id="setTimeRow" hidden><label for="setTime"><span>What time of day</span></label><select id="setTime"></select></div>
         <div class="srow"><label for="setLogon"><span>Also sync soon after I turn on my PC<span class="small">15 minutes after you sign in to Windows.</span></span></label><input type="checkbox" class="switch" id="setLogon"></div>
-        <div class="srow"><label for="setBw"><span>Go easy on my internet in the evening<span class="small" id="setBwNote">Uploads slowly in the evening so videos and calls don't stutter.</span></span></label><input type="checkbox" class="switch" id="setBw"></div>
       </div>
       <p class="msg" id="setMsg" aria-live="polite" hidden></p>
 
@@ -304,12 +313,10 @@
       <details class="adv" id="setAdv">
         <summary>Advanced</summary>
         <div class="set" style="margin-top:.6rem">
-          <div class="srow"><label for="advRun"><span>Transfer limit per day (GB)</span></label><input class="num" id="advRun" inputmode="numeric" autocomplete="off"></div>
-          <div class="srow"><label for="advMonth"><span>Transfer limit per month (GB)</span></label><input class="num" id="advMonth" inputmode="numeric" autocomplete="off"></div>
+          <div class="srow"><label for="advRun"><span>Transfer limit per day (GB)<span class="small">0 or blank: no limit</span></span></label><input class="num" id="advRun" inputmode="numeric" autocomplete="off"></div>
+          <div class="srow"><label for="advMonth"><span>Transfer limit per month (GB)<span class="small">0 or blank: no limit. PikPak's own limit still applies.</span></span></label><input class="num" id="advMonth" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDays"><span>Keep deleted files for (days)</span></label><input class="num" id="advDays" inputmode="numeric" autocomplete="off"></div>
           <div class="srow"><label for="advDelete"><span>Stop and ask me if a sync would delete more than (% of a folder)</span></label><input class="num" id="advDelete" inputmode="numeric" autocomplete="off"></div>
-          <div class="srow"><label for="advBwFrom"><span>Go easy on my internet from<span class="small" id="advBwNote"></span></span></label><input class="num" id="advBwFrom" placeholder="18:00" autocomplete="off"></div>
-          <div class="srow"><label for="advBwTo"><span>until</span></label><input class="num" id="advBwTo" placeholder="23:00" autocomplete="off"></div>
           <div class="srow"><label for="advHolding"><span>Folder for deleted files on this PC</span></label><span class="pathfield"><input id="advHolding" autocomplete="off" spellcheck="false"><button class="btn" id="advHoldingBrowse">Browse&hellip;</button></span></div>
         </div>
         <div class="row-actions" style="margin-top:.6rem"><button class="btn btn-primary" id="advSave">Save changes</button></div>

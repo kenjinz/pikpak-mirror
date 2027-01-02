@@ -3857,7 +3857,7 @@ function New-GuiSetupConfig {
         Remote = 'pikpak'; PrivateRemote = 'private'; MirrorRoot = 'PC-Mirror'; HoldingRoot = 'PC-Holding'
         LocalHolding = $Holding; StateDir = '%LOCALAPPDATA%\PikPakMirror'; GlobalFiltersFile = 'filters.txt'
         HoldingDays = 30; MaxDeletePercent = 10; DailyBudgetGB = [int]$Preset.DailyBudgetGB; MonthlyBudgetGB = [int]$Preset.MonthlyBudgetGB
-        QuotaWarnPercent = 90; StaleRunDays = 3; LogKeepDays = 60; BwLimit = '18:00,2M:off 23:00,off'
+        QuotaWarnPercent = 90; StaleRunDays = 3; LogKeepDays = 60
         SyncTime = '20:00'; SyncIntervalMinutes = 60; SyncAtLogon = $true
         PrivatePaths = @(); Pairs = @()
         # A new install starts on the folder-tree layout (a folder's PikPak place follows its path, so New-MirrorPair

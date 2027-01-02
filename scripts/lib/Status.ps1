@@ -59,13 +59,16 @@ function Get-MirrorStatus {
     if (-not $SkipPrivateConfirmation) {
         $privateConfirmed = ($State.PrivateConfirmedHash -eq (Get-PrivatePathsHash -Config $Config))
     }
+    # A limit that is off (0) is reported as $null: nothing to compare the use with.
+    $monthBudget = $Config['MonthlyBudgetGB']; if (Test-LimitOff $monthBudget) { $monthBudget = $null }
+    $dayBudget = Get-DailyBudgetGB -Config $Config; if (Test-LimitOff $dayBudget) { $dayBudget = $null }
     [pscustomobject]@{
         LastSuccess      = $State.LastSuccess
         Month            = $State.Month
         UsedGB           = $usedGB
-        BudgetGB         = $Config['MonthlyBudgetGB']
+        BudgetGB         = $monthBudget
         DayUsedGB        = $dayUsedGB
-        DayBudgetGB      = (Get-DailyBudgetGB -Config $Config)
+        DayBudgetGB      = $dayBudget
         PrivateConfirmed = $privateConfirmed
         # The config is still on the older flat PikPak layout: nothing syncs until the migration has been done.
         LayoutMigrationNeeded = ([string]$Config['Layout'] -cne 'tree')

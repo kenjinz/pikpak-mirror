@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addFolder, initFolderBoxes, locateFolder, startFolder } from '../../gui/ui/folders.js';
+import { addFolder, initFolderBoxes, locateFolder, runAction, startFolder } from '../../gui/ui/folders.js';
 
 const path = 'D:\\Docs';
 
@@ -16,6 +16,8 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
   }
   const msg = new Element();
   const calls = [];
+  const requests = [];
+  const launchedBusy = [];   // whether the config lock was held at each launch
   t.mock.method(globalThis, 'setTimeout', () => 0);
   globalThis.Node = Element;
   globalThis.document = {
@@ -50,6 +52,13 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
   });
   let busy = false;
   initFolderBoxes({
+    enqueue: request => { requests.push(request); },
+    outsideWhy: () => null,
+    alreadyAdding: () => null,
+    freshStatus: async () => ({ Situation: 'ok', Folders: [] }),
+    expectedRows: () => [],
+    rows: () => [],
+    epoch: () => 1,
     ...(reveal ? { reveal: at => { calls.push(['reveal', at]); } } : {}),
     isBusy: () => busy,
     setBusy: value => { busy = value; },
@@ -59,7 +68,7 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
     },
     startSync: async () => { calls.push(['sync.start']); return launch; },
     startTargetedSync: async keys => {
-      assert.equal(busy, true);
+      launchedBusy.push(busy);
       calls.push(['sync.startTargets', keys]);
       if (launchError) throw launchError;
       return launch;
@@ -73,49 +82,62 @@ function setup(t, { save = { ok: true, data: { syncTargets: ['Docs'] } }, launch
     },
     chooseBox: async () => choices.shift()
   });
-  return { calls, msg };
+  /** Clicks Add folder; when that adds an item to the list, runs it. Resolves its outcome, or null. */
+  const add = async () => {
+    await addFolder();
+    return requests.length ? runAction(requests.at(-1)) : null;
+  };
+  /** Clicks Start sync on the Docs row and runs the item it adds. */
+  const start = async (all = false) => {
+    await startFolder({ Name: 'Docs', Local: path }, all);
+    return runAction(requests.at(-1));
+  };
+  return { calls, msg, requests, add, start, launchedBusy };
 }
 
 for (const all of [false, true]) {
   test(`Start sync saves ${all ? 'all' : 'one'} before launching the returned roots once`, async t => {
     const keys = all ? ['Docs', 'private:Vault', 'Owned child'] : ['Docs'];
-    const { calls, msg } = setup(t, { save: { ok: true, data: { syncTargets: keys } } });
-    await startFolder({ Name: 'Docs' }, all);
+    const { calls, start } = setup(t, { save: { ok: true, data: { syncTargets: keys } } });
+    const outcome = await start(all);
     assert.deepEqual(calls, [['folders.start', { name: 'Docs', private: false, all }], ['refresh'], ['sync.startTargets', keys]]);
-    assert.match(msg.textContent, /A sync has started.*merges both sides and deletes nothing/);
+    assert.equal(outcome.result, 'done');
+    assert.equal(outcome.warning, undefined);
   });
 }
 
 for (const encrypted of [false, true]) {
   test(`Home adds a ${encrypted ? 'new encrypted' : 'plain'} folder and syncs its returned key`, async t => {
     const keys = [encrypted ? 'private:Vault' : 'Docs & Media'];
-    const { calls, msg } = setup(t, { encrypted, save: { ok: true, data: { syncTargets: keys } } });
-    await addFolder();
+    const { calls, add } = setup(t, { encrypted, save: { ok: true, data: { syncTargets: keys } } });
+    const outcome = await add();
     assert.deepEqual(calls, [['folders.add', { path, encrypted }], ['refresh'], ['sync.startTargets', keys]]);
-    assert.match(msg.textContent, /is added.*A sync has started/);
+    assert.equal(outcome.result, 'done');
+    assert.equal(outcome.warning, undefined);
   });
 }
 
 test('reconnecting a PikPak folder starts one sync after the save', async t => {
-  const { calls } = setup(t, {
+  const { calls, add } = setup(t, {
     identified: { case: 'reconnect', pikpak: { name: 'Old Docs', matches: true } },
     choices: ['reconnect']
   });
-  await addFolder();
+  await add();
   assert.deepEqual(calls, [['folders.add', { path, encrypted: false, remote: 'Old Docs' }], ['refresh'], ['sync.startTargets', ['Docs']]]);
 });
 
 test('Keep both starts a sync after adding the copy with a new ID', async t => {
-  const { calls } = setup(t, {
+  const { calls, launchedBusy } = setup(t, {
     identified: { case: 'copy', configured: { path: 'D:\\Old', name: 'Old', exists: true } },
     choices: ['both']
   });
   await addFolder();
   assert.deepEqual(calls, [['folders.add', { path, encrypted: false, newId: true }], ['refresh'], ['sync.startTargets', ['Docs']]]);
+  assert.deepEqual(launchedBusy, [true]);
 });
 
 test('Keep both after Locate launches only the new-ID Add result', async t => {
-  const { calls } = setup(t, {
+  const { calls, launchedBusy } = setup(t, {
     identified: { case: 'copy', configured: { path: 'D:\\Old', name: 'Old', exists: true } },
     choices: ['both'],
     keeper: 'b',
@@ -129,12 +151,13 @@ test('Keep both after Locate launches only the new-ID Add result', async t => {
     ['refresh'],
     ['sync.startTargets', ['Old (2)']]
   ]);
+  assert.deepEqual(launchedBusy, [true]);
 });
 
 test('Locate relinks the selected encrypted descendant and launches the saved keys once after refresh', async t => {
   const inner = path + '\\Inner';
   const keys = ['Gone', 'private:Inner'];
-  const { calls, msg } = setup(t, {
+  const { calls, msg, launchedBusy } = setup(t, {
     locate: { ok: true, data: { saved: true, syncTargets: keys } },
     review: { match: 'same', oldPath: 'D:\\Old', nested: [
       { kind: 'encrypted', path: inner, configured: { name: 'Inner', private: true, exists: false } },
@@ -150,6 +173,7 @@ test('Locate relinks the selected encrypted descendant and launches the saved ke
   ]);
   assert.match(msg.textContent, /Gone now uses.*A sync has started\./);
   assert.equal(msg.className, 'msg done');
+  assert.deepEqual(launchedBusy, [true]);
 });
 
 test('Locate keeps a paused save and displays the deferred reason without launching', async t => {
@@ -163,50 +187,53 @@ test('Locate keeps a paused save and displays the deferred reason without launch
 });
 
 test('a cancelled add does not save or start syncing', async t => {
-  const { calls } = setup(t, { confirm: false });
-  await addFolder();
+  const { calls, requests, add } = setup(t, { confirm: false });
+  await add();
+  assert.deepEqual(requests, []);
   assert.deepEqual(calls, []);
 });
 
 test('a refused folder start cannot trigger a sync', async t => {
-  const { calls, msg } = setup(t, { save: { ok: false, error: { message: 'Folder is busy.' } } });
-  await startFolder({ Name: 'Docs' }, false);
+  const { calls, start } = setup(t, { save: { ok: false, error: { message: 'Folder is busy.' } } });
+  const outcome = await start();
   assert.deepEqual(calls.map(([action]) => action), ['folders.start']);
-  assert.equal(msg.textContent, 'Folder is busy.');
+  assert.deepEqual([outcome.result, outcome.text], ['failed', 'Folder is busy.']);
 });
 
 test('a refused launch preserves the saved change and its warning', async t => {
-  const { calls, msg } = setup(t, {
+  const { calls, start } = setup(t, {
     save: { ok: true, data: { syncTargets: ['Docs'] }, warning: 'Remote check was unavailable.' },
     launch: { started: false, message: 'Syncing is paused. Turn it back on in Settings first.' }
   });
-  await startFolder({ Name: 'Docs' }, false);
+  const outcome = await start();
   assert.deepEqual(calls.map(([action]) => action), ['folders.start', 'refresh', 'sync.startTargets']);
-  assert.match(msg.textContent, /Docs is started.*Syncing is paused\..*Remote check was unavailable\./);
-  assert.equal(msg.className, 'msg problem');
+  assert.equal(outcome.result, 'done');
+  assert.match(outcome.warning, /^Started\. .*Syncing is paused\..*Remote check was unavailable\./);
 });
 
 test('an unexpected launch rejection reports the saved add and an unconfirmed sync', async t => {
-  const { calls, msg } = setup(t, { launchError: new Error('Unexpected launch error') });
-  await addFolder();
+  const { calls, add } = setup(t, { launchError: new Error('Unexpected launch error') });
+  const outcome = await add();
   assert.deepEqual(calls.map(([action]) => action), ['folders.add', 'refresh', 'sync.startTargets']);
-  assert.match(msg.textContent, /Docs is added\. PikPak Sync couldn't confirm that the sync started\. Check the status\./);
-  assert.equal(msg.className, 'msg problem');
+  assert.equal(outcome.result, 'done');
+  assert.match(outcome.warning, /^Added\. PikPak Sync couldn't confirm that the sync started\. Check the status\./);
 });
 
 test('a failed refresh does not suppress the launch after a successful save', async t => {
-  const { calls, msg } = setup(t, { refreshError: new Error('Status unavailable') });
-  await startFolder({ Name: 'Docs' }, false);
+  const { calls, start } = setup(t, { refreshError: new Error('Status unavailable') });
+  const outcome = await start();
   assert.deepEqual(calls.map(([action]) => action), ['folders.start', 'refresh', 'sync.startTargets']);
-  assert.match(msg.textContent, /Docs is started.*A sync has started/);
+  assert.equal(outcome.result, 'done');
+  assert.equal(outcome.warning, undefined);
 });
 
 test('a preview uses the engine wording without requesting or inventing a full launch', async t => {
-  const { calls, msg } = setup(t, { save: { ok: true, data: { preview: ['Would start Docs.', 'Would wait for the next sync.'], syncTargets: ['Docs'] } } });
-  await startFolder({ Name: 'Docs' }, false);
+  const { calls, start } = setup(t, { save: { ok: true, data: { preview: ['Would start Docs.', 'Would wait for the next sync.'], syncTargets: ['Docs'] } } });
+  const outcome = await start();
   assert.deepEqual(calls.map(([action]) => action), ['folders.start']);
-  assert.match(msg.textContent, /Preview: Would start Docs\. Would wait for the next sync\./);
-  assert.doesNotMatch(msg.textContent, /Would start a sync now/);
+  assert.deepEqual([outcome.result, outcome.preview], ['done', true]);
+  assert.match(outcome.warning, /Preview: Would start Docs\. Would wait for the next sync\./);
+  assert.doesNotMatch(outcome.warning, /Would start a sync now/);
 });
 
 for (const [name, data] of Object.entries({
@@ -215,40 +242,42 @@ for (const [name, data] of Object.entries({
   nonarray: { syncTargets: 'Docs' }
 })) {
   test(`a save with ${name} targets never requests any sync`, async t => {
-    const { calls, msg } = setup(t, { save: { ok: true, data } });
-    await addFolder();
+    const { calls, add } = setup(t, { save: { ok: true, data } });
+    const outcome = await add();
     assert.deepEqual(calls.map(([action]) => action), ['folders.add', 'refresh']);
-    assert.match(msg.textContent, /Docs is added/);
-    assert.doesNotMatch(msg.textContent, /has started/);
+    assert.equal(outcome.result, 'done');
+    assert.equal(outcome.warning, undefined);
   });
 }
 
 test('a deferred save explains the pause and does not launch anything', async t => {
-  const { calls, msg } = setup(t, { save: { ok: true, data: {
+  const { calls, start } = setup(t, { save: { ok: true, data: {
     syncTargets: [], syncDeferred: [{ name: 'Docs', reason: "Syncs when 'Parent' is resumed." }]
   } } });
-  await startFolder({ Name: 'Docs' }, false);
+  const outcome = await start();
   assert.deepEqual(calls.map(([action]) => action), ['folders.start', 'refresh']);
-  assert.match(msg.textContent, /Docs is started.*Parent.*resumed/);
+  assert.match(outcome.warning, /^Started\. .*Parent.*resumed/);
 });
 
 test('Start all launches eligible roots and also reports a deferred branch', async t => {
   const keys = ['Docs', 'private:Vault'];
-  const { calls, msg } = setup(t, { save: { ok: true, data: {
+  const { calls, start } = setup(t, { save: { ok: true, data: {
     syncTargets: keys, syncDeferred: [{ name: 'Paused branch', reason: 'Syncs when the folder is resumed.' }]
   } } });
-  await startFolder({ Name: 'Docs' }, true);
+  const outcome = await start(true);
   assert.deepEqual(calls.at(-1), ['sync.startTargets', keys]);
-  assert.match(msg.textContent, /Paused branch.*resumed/);
+  assert.match(outcome.warning, /Paused branch.*resumed/);
 });
 
 const reveals = calls => calls.filter(([action]) => action === 'reveal').map(([, at]) => at);
 
-test('an add reveals the added folder once, after its sync is launched', async t => {
-  const { calls } = setup(t, { reveal: true });
-  await addFolder();
-  assert.deepEqual(calls.map(([action]) => action), ['folders.add', 'refresh', 'sync.startTargets', 'reveal']);
-  assert.deepEqual(reveals(calls), [path]);
+test('an add names the folder to reveal, after its sync is launched', async t => {
+  const { calls, add } = setup(t, { reveal: true });
+  const outcome = await add();
+  assert.deepEqual(calls.map(([action]) => action), ['folders.add', 'refresh', 'sync.startTargets']);
+  assert.equal(outcome.reveal, path);
+  // The list reveals it, and only when nothing else waits.
+  assert.deepEqual(reveals(calls), []);
 });
 
 test('a locate reveals the located folder, after its sync is launched', async t => {
@@ -285,15 +314,17 @@ test('Keep both after Locate reveals the added copy only', async t => {
 });
 
 test('a cancelled add or locate reveals nothing', async t => {
-  const { calls } = setup(t, { reveal: true, confirm: false });
-  await addFolder();
+  const { calls, add } = setup(t, { reveal: true, confirm: false });
+  await add();
   await locateFolder({ Name: 'Gone' });
   assert.deepEqual(reveals(calls), []);
 });
 
 test('a refused add reveals nothing', async t => {
-  const { calls } = setup(t, { reveal: true, save: { ok: false, error: { message: 'Folder is busy.' } } });
-  await addFolder();
+  const { calls, add } = setup(t, { reveal: true, save: { ok: false, error: { message: 'Folder is busy.' } } });
+  const outcome = await add();
+  assert.equal(outcome.result, 'failed');
+  assert.equal(outcome.reveal, undefined);
   assert.deepEqual(calls.map(([action]) => action), ['folders.add']);
 });
 

@@ -4,7 +4,7 @@ function Get-GuardedResyncListing {
     param([string]$Path, [hashtable]$Folder, [string]$FilterFile, [switch]$AllowMissing)
     $records = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
     $args1 = @('lsjson', $Path, '-R', '--filter-from', $FilterFile, '--ignore-case') +
-        @(Get-RegionExcludeIfPresentArgs -Folder $Folder)
+        @(Get-RegionFilterArgs -Folder $Folder)
     $result = Invoke-RcloneOutput -Arguments $args1
     $json = (@($result.Output) -join "`n").Trim()
     if ($AllowMissing -and $result.ExitCode -eq 3 -and $json -match '^(?:\[\s*\]?)?$') {

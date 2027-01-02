@@ -2,30 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 // Import within the tests so a missing feature module leaves test discovery intact.
-test('scopeText names the region that is syncing', async () => {
-  const { scopeText } = await import('../../gui/ui/sync-folder.js');
-  assert.equal(
-    scopeText({ started: true, scope: { name: 'Docs', private: false, partOf: null } }),
-    'Syncing Docs. It runs in the background.',
-  );
-});
-
-test('scopeText explains that a child syncs with its owning region', async () => {
-  const { scopeText } = await import('../../gui/ui/sync-folder.js');
-  assert.equal(
-    scopeText({ started: true, scope: { name: 'Docs', private: false, partOf: 'Invoices' } }),
-    'Syncing Docs, which Invoices is part of. It runs in the background.',
-  );
-});
-
-test('scopeText names a queued region', async () => {
-  const { scopeText } = await import('../../gui/ui/sync-folder.js');
-  assert.equal(
-    scopeText({ queued: true, scope: { name: 'Docs', private: false, partOf: null } }),
-    'Docs is queued for sync.',
-  );
-});
-
 test('detectionText stays quiet when inventory coverage is healthy', async () => {
   const { detectionText } = await import('../../gui/ui/sync-folder.js');
   assert.equal(detectionText({ Mode: 'inventory', Pending: 2, Untrusted: [], LastError: null }), null);

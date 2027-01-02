@@ -209,7 +209,7 @@ Describe 'ConvertIntegration: a change of kind with real rclone' -Skip:$script:N
                 LocalHolding = (Join-Path $TestDrive 'holding'); StateDir = $script:StateDir
                 GlobalFiltersFile = $global
                 HoldingDays = 30; MaxDeletePercent = 50; DailyBudgetGB = 8; MonthlyBudgetGB = 250; QuotaWarnPercent = 90
-                StaleRunDays = 3; LogKeepDays = 60; BwLimit = 'off'; Layout = 'tree'
+                StaleRunDays = 3; LogKeepDays = 60; Layout = 'tree'
                 Pairs = @(
                     @{ Name = 'Top'; Local = $script:Top; Remote = (Get-PlainPlace -Path $script:Top); Priority = 1; Id = $script:Ids.Top },
                     @{ Name = 'Kept'; Local = $script:Kept; Remote = (Get-PlainPlace -Path $script:Kept); Priority = 2; Id = $script:Ids.Kept }

@@ -43,7 +43,8 @@ is your job: this app does not manage the other app.
 
 Leave the file `RCLONE_TEST` alone. It appears in every synced and encrypted folder, and
 the sync uses it to check that the right folder is on both sides. If it is deleted on the PikPak side, that folder
-stops syncing until you press **Repair**.
+stops syncing until you press **Repair**. Only the one at the top of the folder counts. One left in a subfolder
+that you used to sync on its own is ignored: it is not copied or deleted.
 
 ## The app (PikPak Sync)
 
@@ -104,7 +105,11 @@ This produces:
 - **Try the setup without changing anything:** `pikpak-backup.exe --preview-setup`. It walks through every setup
   screen and changes nothing on this PC or in PikPak.
 - Close the window and the app keeps running in the tray (next to the clock). Right-click the tray icon for
-  **Open**, **Sync now**, **Pause syncing** (or **Resume syncing**) and **Quit**.
+  **Open**, **Sync now**, **Pause syncing** (or **Resume syncing**) and **Quit**. **Quit** drops any folder change
+  that is still waiting, without a warning, and nothing is restored at the next start. A folder change that has
+  already begun is allowed to finish: the window hides, the tray tooltip says "Finishing a folder change, then
+  closing", and the app exits when it ends. Opening the app meanwhile cancels that quit and keeps it open; the
+  dropped changes don't come back.
 - Every time the app starts, it runs a **one-time cleanup** of what older versions left on this PC (see
   *Cleaning up after the old version*). It writes what it did to the log.
 
@@ -134,8 +139,43 @@ For developers: the app talks to the scripts through `scripts\Invoke-GuiAction.p
 
 On Home, open a folder's **…** menu and choose **Sync this folder**. PikPak Sync checks both the PC and
 PikPak for that folder's sync region. If you pick a subfolder that syncs with a larger folder, Home names
-the larger folder. A move may need both regions, and Home shows when a move has to wait. If a run is
-already active, the Windows watch task can pick up the queued request afterwards.
+the larger folder. A move may need both regions, and Home shows when a move has to wait. While a sync is
+running, **Sync this folder** waits on Home in the list of folder changes (see *Folder changes*). If you
+quit before it runs, it is dropped with the other waiting changes and is not restored at the next start.
+If a run is already active, the Windows watch task can pick up the queued request afterwards.
+
+## Folder changes
+
+Folder actions on Home join a list of folder changes, shown above **Synced folders** while anything is running,
+waiting or failed. **Add folder**, **Pause syncing** / **Resume**, **Stop sync** (also on a subfolder that is not
+set up), **Start sync**, **Start sync for all subfolders**, **Remove from list** and **Sync this folder** all go
+through it. They keep the order you clicked them in and run one at a time; confirmation boxes still show at the
+click. A folder waiting to be added has no row yet; its line names the path.
+
+- While a sync runs you can still click these actions. They wait and start when the sync ends, also with the
+  window hidden in the tray; the list says "They start when the sync has finished." Nothing is changed in the
+  middle of a sync.
+- **Cancel waiting** and the **×** on a line remove a waiting change or dismiss a failed line. Clicking the
+  opposite action on the same folder (**Pause syncing** and **Resume**, or **Start sync** and **Stop sync** without
+  deleting) takes the waiting one back. The same action is not added twice for one folder. Menus and row buttons
+  follow what the folder will be once its waiting changes have run; the row shows a short note such as
+  "Stop waiting".
+- Just before a change runs, Home reads the folder list again. If the folder changed (a different name, kind or
+  path) or the status can't be read, the line fails with "This folder has changed since you chose this." or
+  "The folder couldn't be checked." An **Add folder** is recognized again with the same choice, so a box that
+  no longer matches what would be added is not run.
+- A failed line stays with its reason until dismissed. Waiting changes for that folder or for folders inside or
+  around it are not run and say "Not run: an earlier change failed."; unrelated changes carry on. If **Stop
+  sync** worked but its PikPak copy couldn't be deleted, the line has a **Delete again** button instead of a retry
+  box; it adds one more delete and never runs by itself. **Delete again** goes away once the folder is started
+  again or removed from the list. Nothing is retried without your click.
+- When the last change ends, a line says how many changes were made. A success with a warning stays until
+  dismissed.
+- While the list is busy, the Home controls that stay outside it are off with "Waiting for your folder changes to
+  finish.": **Repair**, **Make encrypted**, **Remove encryption**, **Locate...**, **Use this folder anyway**,
+  **Choose...**, **Reorganise...** and **Sync now**. App updates also wait for the list to be empty.
+- The list is not saved to disk. **Quit** drops what is waiting (see *Start it* above), and a restart starts
+  with an empty list.
 
 While syncing is enabled, the watch task checks this PC every five minutes, even with the app closed.
 It aims to scan each eligible region about every 15 minutes and prioritizes folders that changed.
@@ -273,7 +313,8 @@ warns, without refusing, when a path is so long that rclone's record file name w
 *Known limits*).
 
 **Stop sync, Start sync.** On Home, the **...** button on a folder's row has **Stop sync**. A box asks you to confirm.
-Nothing is deleted on the PC or in PikPak. It is offered when no sync is running. The folder
+Nothing is deleted on the PC or in PikPak. It can be clicked at any time, also while a sync runs; it joins the
+list of folder changes and runs when the sync has finished. The folder
 stays on Home, greyed, with a **Stopped** label and a **Start sync** icon (a triangle), and the sync leaves it alone on both
 sides (new and changed files are not copied either way, and a file deleted on the PC while it is stopped is not
 deleted in PikPak). Stopping a folder stops the set-up folders inside it too. It is offered for every folder,
@@ -286,10 +327,11 @@ offered on it (start it first).
 no icon of its own (its row says which folder it is inside); start the outer folder, or the one above it.
 Nothing needs a confirmation: the first sync after **Start sync** is a merge of both sides, so only what is missing
 on either side is copied, and a file that was deleted on the PC while the folder was stopped comes back from PikPak.
-If a sync is running when you press it, or the app cannot save its records, the folder stays stopped and nothing
-changes.
+It can be clicked during a sync and waits its turn in the list of folder changes; if the app cannot save its
+records, the folder stays stopped and the line says why.
 
-**Remove from list.** In the menu of a stopped folder that is not inside another folder on Home. It takes the
+**Remove from list.** In the menu of a stopped folder that is not inside another folder on Home. It can be
+clicked during a sync and waits its turn in the list of folder changes. It takes the
 folder off Home; nothing is deleted on the PC or in PikPak, and the ID files and the markers stay where they are,
 so adding the folder again later keeps its kind (and its sync starts as a merge). Folders that were inside it stay
 on Home, still stopped, as folders of their own. (The manual way of stopping: set `Stopped = $true` on its line in
@@ -523,15 +565,15 @@ everything to about 100 KB/s for weeks. So there are two limits. Uploads and dow
   because files already uploading may finish past the limit). **This PC uses 30 GB.** At **90%** of the month you
   get a warning. When the month is used up, syncing pauses (one notification) and resumes automatically on the 1st;
   Repair and Sync now are refused until then too.
-- In the evening (18:00-23:00) uploads are limited to 2 MB/s, so gaming and browsing stay smooth
-  (`BwLimit`; Settings: **Go easy on my internet in the evening**).
+- **No limit:** set either one to **0**, or leave it blank in Settings. Syncing that this limit had paused can go on
+  at once. PikPak's own limit still applies, so with no monthly limit a big upload can get the account slowed down.
 - If nothing has synced successfully for **3 days**, you get a notification.
 - **A lasting problem notifies once a day at most.** If the same problem is still there at the next sync, you
   are not told again until the next day. It notifies again if it comes back after being solved. **Home always
   shows the current problems.**
 
 The numbers live in `config\mirror.config.psd1`; the app shows them under **Settings**, **Advanced** (**Transfer
-limit per day (GB)**, **Transfer limit per month (GB)**, `BwLimit`, ...).
+limit per day (GB)**, **Transfer limit per month (GB)**, ...).
 
 ## Moving a folder (Locate)
 
