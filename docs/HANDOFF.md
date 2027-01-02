@@ -123,8 +123,8 @@ under `superpowers/notes/`. The live account was reorganised on 2026-11-25.
   raises the epoch and the page takes it only after emptying its list. Hidden-window note (D2): the list needs timers
   only to notice a sync ended; Chromium throttles chained timers of long-hidden pages to once a minute (today's
   slowest poll), hiding the window does not suspend the WebView (wry/tauri-runtime-wry have no `TrySuspend` call),
-  and Tauri's `backgroundThrottling` is unsupported on Windows. This is from documentation/source, not measured in
-  the app; owner check V40 confirms it.
+  and Tauri's `backgroundThrottling` is unsupported on Windows. This was from documentation/source; owner check V40
+  confirmed it on 2027-01-02.
 - **To try on the dev build (small test folders under 1 MB, never the live data):** stop a folder, delete a file on the
   PC, sync, then **Start sync** and see the file come back; stop a parent holding a set-up folder and use **Start sync
   for all subfolders**; add a parent over a folder you set up as the other kind and read the add box's list; try

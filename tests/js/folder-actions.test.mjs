@@ -433,6 +433,40 @@ test('a saved start whose sync is refused is done with a warning', async t => {
   }
 });
 
+// The engine's refusal of a first sync while a sync runs: its last two sentences contradict each other.
+const BUSY = 'PikPak Sync is busy right now: a sync is running, or PikPak is being reorganised.';
+const AGAIN = 'Try again when it has finished.';
+const NEXT_RUN = 'The folders will sync with the next run.';
+const FIRST_SYNC_REFUSED = `${BUSY} ${AGAIN} ${NEXT_RUN}`;
+
+test('a refused first sync that will run by itself does not say to try again', async t => {
+  const env = setup(t, { answers: {
+    'folders.add': ok({ syncTargets: ['Docs'] }), 'folders.start': ok({ syncTargets: ['Docs'] })
+  } });
+  const cases = [
+    [FIRST_SYNC_REFUSED, `${BUSY} ${NEXT_RUN}`],
+    // With only one of the two sentences, the message stays word for word.
+    [`${BUSY} ${AGAIN}`, `${BUSY} ${AGAIN}`],
+    [`Syncing is paused. ${NEXT_RUN}`, `Syncing is paused. ${NEXT_RUN}`]
+  ];
+  for (const [kind, done] of [['add', 'Added.'], ['start', 'Started.'], ['startAll', 'Started.']]) {
+    for (const [message, want] of cases) {
+      env.launch = { started: false, message };
+      const got = await runAction(itemOf(kind));
+      assert.deepEqual(pick(got, 'result', 'warning'), { result: 'done', warning: `${done} ${want}` }, `${kind}: ${message}`);
+    }
+  }
+});
+
+test('the line after Locate leaves out try again in the same way', async t => {
+  const path = 'E:\\Docs';
+  const env = setup(t, { rows: [row(DOCS)], picked: path, launch: { started: false, message: FIRST_SYNC_REFUSED }, answers: {
+    'folders.locateReview': ok({ match: 'same', oldPath: DOCS }), 'folders.locate': ok({ syncTargets: ['Docs'] })
+  } });
+  await locateFolder(env.rows[0]);
+  assert.equal(env.msg.textContent, `Docs now uses ${path}. ${BUSY} ${NEXT_RUN}`);
+});
+
 test('moved and same-ID adds wait for the list', async t => {
   const env = setup(t);
   const configured = { name: 'Old', private: false, path: 'D:\\Old' };

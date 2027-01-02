@@ -261,6 +261,11 @@ async function launchSync(result) {
       sync = { started: false, message: "PikPak Sync couldn't confirm that the sync started. Check the status." };
     }
   }
+  // A first sync refused while busy will run by itself; the engine's "try again" sentence contradicts that.
+  if (sync && sync.started === false && typeof sync.message === 'string' &&
+      sync.message.includes('The folders will sync with the next run.')) {
+    sync = { ...sync, message: sync.message.replace(/\s*Try again when it has finished\./, '') };
+  }
   const deferred = [...asList(result?.data?.syncDeferred), ...asList(sync?.syncDeferred), ...asList(sync?.dropped)]
     .filter(item => item?.reason)
     .map(item => [item.name || item.key, item.reason].filter(Boolean).join(': '));
